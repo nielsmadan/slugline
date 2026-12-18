@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "description": "Codex rollouts: an interactive session titled from session_index.jsonl with messages, function calls, reasoning and injected instructions, and an exec run whose prompts are automated.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-codex-main.jsonl": [
+      {
+        "timestamp": "2026-08-10T10:00:00Z",
+        "type": "session_meta",
+        "payload": {
+          "id": "codex-main",
+          "cwd": "/fixture/project",
+          "git": {
+            "branch": "main"
+          },
+          "source": "cli"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:00Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "developer",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "hidden preamble"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:01Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "# AGENTS.md instructions\ninjected"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:02Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "List the files"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:03Z",
+        "type": "response_item",
+        "payload": {
+          "type": "reasoning",
+          "summary": [
+            {
+              "type": "summary_text",
+              "text": "Use ls"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:04Z",
+        "type": "response_item",
+        "payload": {
+          "type": "function_call",
+          "name": "exec",
+          "arguments": "{\"cmd\":\"ls\"}",
+          "call_id": "c1"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:05Z",
+        "type": "response_item",
+        "payload": {
+          "type": "function_call_output",
+          "call_id": "c1",
+          "output": "Cargo.toml\nsrc"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:06Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Two entries"
+            }
+          ]
+        }
+      }
+    ],
+    ".codex/sessions/2026/08/10/rollout-2026-08-10T11-00-00-codex-exec.jsonl": [
+      {
+        "timestamp": "2026-08-10T11:00:00Z",
+        "type": "session_meta",
+        "payload": {
+          "id": "codex-exec",
+          "cwd": "/fixture/project",
+          "source": "exec"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T11:00:01Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Summarize the diff"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T11:00:02Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "No changes"
+            }
+          ]
+        }
+      }
+    ],
+    ".codex/session_index.jsonl": [
+      {
+        "id": "codex-main",
+        "thread_name": "List files",
+        "updated_at": "2026-08-10T10:00:06Z"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "discover finds both rollouts",
+      "op": "discover",
+      "agent": "codex",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "codex",
+              "id": "codex-exec"
+            },
+            "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T11-00-00-codex-exec.jsonl"
+          },
+          {
+            "key": {
+              "agent": "codex",
+              "id": "codex-main"
+            },
+            "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-codex-main.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "codex"
+        ]
+      }
+    },
+    {
+      "name": "interactive session with a native title",
+      "op": "read_session",
+      "key": "codex:codex-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "codex",
+              "id": "codex-main"
+            },
+            "title": "List files",
+            "title_origin": "native",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": "main",
+            "started_at": 1786356000000,
+            "updated_at": 1786356006000,
+            "parent": null,
+            "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-codex-main.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "record:4:0",
+              "timestamp": 1786356002000,
+              "timestamp_raw": "2026-08-10T10:00:02Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "List the files",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "record:5:0",
+              "timestamp": 1786356003000,
+              "timestamp_raw": "2026-08-10T10:00:03Z",
+              "role": "reasoning",
+              "kind": "meta",
+              "origin": "assistant",
+              "subtype": "reasoning",
+              "tool_name": null,
+              "automated": false,
+              "text": "Use ls",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "record:6:0",
+              "timestamp": 1786356004000,
+              "timestamp_raw": "2026-08-10T10:00:04Z",
+              "role": "function_call",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": "function_call",
+              "tool_name": "exec",
+              "automated": false,
+              "text": "exec\n{\"cmd\":\"ls\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "record:7:0",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "function_call_output",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": "function_call_output",
+              "tool_name": null,
+              "automated": false,
+              "text": "Cargo.toml\nsrc",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 4,
+              "source_id": "record:8:0",
+              "timestamp": 1786356006000,
+              "timestamp_raw": "2026-08-10T10:00:06Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Two entries",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 1268
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "exec session prompts are system",
+      "op": "read_session",
+      "key": "codex:codex-exec",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "codex",
+              "id": "codex-exec"
+            },
+            "title": "Summarize the diff",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786359600000,
+            "updated_at": 1786359602000,
+            "parent": null,
+            "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T11-00-00-codex-exec.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "record:2:0",
+              "timestamp": 1786359601000,
+              "timestamp_raw": "2026-08-10T11:00:01Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Summarize the diff",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "record:3:0",
+              "timestamp": 1786359602000,
+              "timestamp_raw": "2026-08-10T11:00:02Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "No changes",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 458
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,730 @@
+{
+  "schema_version": 1,
+  "description": "Entry origin classification and wrapper splitting of user messages (Claude Code records exercise every rule), the automated flag of harness metadata, and Codex's injected context and reasoning events.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".claude/projects/-fixture-project/origins.jsonl": [
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o1",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "cwd": "/fixture/project",
+        "message": {
+          "role": "user",
+          "content": "why does Claude add <system-reminder>foo</system-reminder> here?"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o2",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<system-reminder>\nctx\n</system-reminder>\nPlease fix the bug"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o3",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "Look at this:\n```\n<system-reminder>foo</system-reminder>\n```"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o4",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<system-reminder>outer <system-reminder>inner</system-reminder> end</system-reminder>\nHi"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o5",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<system-reminder>unclosed"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o6",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<command-message>commit</command-message>\n<command-name>/commit</command-name>\n<command-args>--amend</command-args>"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o7",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<local-command-stdout>built</local-command-stdout>"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o8",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<bash-stdout>ok</bash-stdout><bash-stderr>warn</bash-stderr>"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o9",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "<local-command-stderr>failed</local-command-stderr>"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o10",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "origin": {
+          "kind": "peer"
+        },
+        "message": {
+          "role": "user",
+          "content": "message from a peer"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o11",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "origin": {
+          "kind": "task-notification"
+        },
+        "message": {
+          "role": "user",
+          "content": "task finished"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o12",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "origin": {
+          "kind": "hook"
+        },
+        "message": {
+          "role": "user",
+          "content": "from a hook"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o13",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "isCompactSummary": true,
+        "message": {
+          "role": "user",
+          "content": "Summary of the conversation"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o14",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "isSidechain": true,
+        "message": {
+          "role": "user",
+          "content": "sidechain prompt"
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o15",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "origin": {
+          "kind": "human"
+        },
+        "message": {
+          "role": "user",
+          "content": "typed by a human"
+        }
+      },
+      {
+        "type": "assistant",
+        "sessionId": "origins",
+        "uuid": "o16",
+        "timestamp": "2026-08-10T10:00:01Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "answer"
+            },
+            {
+              "type": "tool_use",
+              "id": "t1",
+              "name": "Read",
+              "input": {
+                "path": "a"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "origins",
+        "uuid": "o17",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "t1",
+              "content": "<system-reminder>not split</system-reminder>"
+            }
+          ]
+        }
+      },
+      {
+        "type": "summary",
+        "summary": "Earlier work",
+        "leafUuid": "o16"
+      }
+    ],
+    ".codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-origins.jsonl": [
+      {
+        "timestamp": "2026-08-10T10:00:00Z",
+        "type": "session_meta",
+        "payload": {
+          "id": "codex-origins",
+          "cwd": "/fixture/project",
+          "source": "cli"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:01Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<environment_context>\n  <cwd>/fixture/project</cwd>\n</environment_context>"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:02Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<skill>\n<name>review</name>\n</skill>"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:03Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Fix the bug"
+            }
+          ]
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:04Z",
+        "type": "event_msg",
+        "payload": {
+          "type": "agent_reasoning",
+          "text": "Thinking about the bug"
+        }
+      },
+      {
+        "timestamp": "2026-08-10T10:00:05Z",
+        "type": "response_item",
+        "payload": {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Fixed"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "every origin rule",
+      "op": "read_session",
+      "key": "claude:origins",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "claude",
+              "id": "origins"
+            },
+            "title": "why does Claude add <system-reminder>foo</system-reminder> here?",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356001000,
+            "parent": null,
+            "source": "{home}/.claude/projects/-fixture-project/origins.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "o1:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "why does Claude add <system-reminder>foo</system-reminder> here?",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "o2:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "system_reminder",
+              "tool_name": null,
+              "automated": true,
+              "text": "ctx",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "o2:0.1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Please fix the bug",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "o3:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Look at this:\n```\n<system-reminder>foo</system-reminder>\n```",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "o4:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "system_reminder",
+              "tool_name": null,
+              "automated": true,
+              "text": "outer <system-reminder>inner</system-reminder> end",
+              "searchable": "text"
+            },
+            {
+              "index": 5,
+              "source_id": "o4:0.1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Hi",
+              "searchable": "text"
+            },
+            {
+              "index": 6,
+              "source_id": "o5:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "<system-reminder>unclosed",
+              "searchable": "text"
+            },
+            {
+              "index": 7,
+              "source_id": "o6:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "command",
+              "subtype": "slash_command",
+              "tool_name": null,
+              "automated": false,
+              "text": "/commit --amend",
+              "searchable": "text"
+            },
+            {
+              "index": 8,
+              "source_id": "o7:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "command",
+              "subtype": "command_output",
+              "tool_name": null,
+              "automated": true,
+              "text": "built",
+              "searchable": "text"
+            },
+            {
+              "index": 9,
+              "source_id": "o8:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "command",
+              "subtype": "command_output",
+              "tool_name": null,
+              "automated": true,
+              "text": "ok\nwarn",
+              "searchable": "text"
+            },
+            {
+              "index": 10,
+              "source_id": "o9:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "command",
+              "subtype": "command_output",
+              "tool_name": null,
+              "automated": true,
+              "text": "failed",
+              "searchable": "text"
+            },
+            {
+              "index": 11,
+              "source_id": "o10:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "peer",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "message from a peer",
+              "searchable": "text"
+            },
+            {
+              "index": 12,
+              "source_id": "o11:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": "task_notification",
+              "tool_name": null,
+              "automated": true,
+              "text": "task finished",
+              "searchable": "text"
+            },
+            {
+              "index": 13,
+              "source_id": "o12:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "from a hook",
+              "searchable": "text"
+            },
+            {
+              "index": 14,
+              "source_id": "o13:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Summary of the conversation",
+              "searchable": "text"
+            },
+            {
+              "index": 15,
+              "source_id": "o14:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "sidechain prompt",
+              "searchable": "text"
+            },
+            {
+              "index": 16,
+              "source_id": "o15:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "typed by a human",
+              "searchable": "text"
+            },
+            {
+              "index": 17,
+              "source_id": "o16:0",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "answer",
+              "searchable": "text"
+            },
+            {
+              "index": 18,
+              "source_id": "o16:1",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "Read",
+              "automated": false,
+              "text": "Read\n{\"path\": \"a\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 19,
+              "source_id": "o17:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "<system-reminder>not split</system-reminder>",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 20,
+              "source_id": "record:18:0",
+              "timestamp": null,
+              "timestamp_raw": null,
+              "role": "summary",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "summary",
+              "tool_name": null,
+              "automated": true,
+              "text": "Earlier work",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 3246
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "codex injected context and reasoning events",
+      "op": "read_session",
+      "key": "codex:codex-origins",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "codex",
+              "id": "codex-origins"
+            },
+            "title": "Fix the bug",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356005000,
+            "parent": null,
+            "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-origins.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "record:2:0",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "environment_context",
+              "tool_name": null,
+              "automated": true,
+              "text": "<environment_context>\n  <cwd>/fixture/project</cwd>\n</environment_context>",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "record:3:0",
+              "timestamp": 1786356002000,
+              "timestamp_raw": "2026-08-10T10:00:02Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "skill",
+              "tool_name": null,
+              "automated": true,
+              "text": "<skill>\n<name>review</name>\n</skill>",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "record:4:0",
+              "timestamp": 1786356003000,
+              "timestamp_raw": "2026-08-10T10:00:03Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Fix the bug",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "record:5:0",
+              "timestamp": 1786356004000,
+              "timestamp_raw": "2026-08-10T10:00:04Z",
+              "role": "meta",
+              "kind": "meta",
+              "origin": "assistant",
+              "subtype": "agent_reasoning",
+              "tool_name": null,
+              "automated": false,
+              "text": "Thinking about the bug",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "record:6:0",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Fixed",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 981
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

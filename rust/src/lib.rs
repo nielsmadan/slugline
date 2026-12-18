@@ -1,0 +1,22 @@
+#![doc = "Stateless read-only parsers for local coding-agent session stores."]
+
+mod api;
+mod error;
+mod hex;
+mod model;
+pub(crate) mod origin;
+mod roots;
+pub mod sources;
+
+pub use api::{
+    SessionList, SessionLookup, SessionRead, SessionTranscript, TAIL_CHECK_BYTES, TailCursor,
+    TailRead, discover, discover_agent, find_session, list_sessions, read_from_offset, read_raw,
+    read_session,
+};
+pub use error::{Error, Result};
+pub use model::{
+    Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Kind, Roots, SCHEMA_VERSION,
+    Searchable, Session, SessionKey, Timestamp, TitleOrigin,
+};
+pub use roots::resolve_roots;
+pub use sources::{Discovery, FileIdentity, RawSession};

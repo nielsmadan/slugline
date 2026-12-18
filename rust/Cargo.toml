@@ -1,0 +1,42 @@
+[package]
+name = "slugline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Stateless read-only parsers for local coding-agent session stores"
+repository = "https://github.com/nielsmadan/slugline"
+readme = "README.md"
+include = [
+    "/src",
+    "/tests",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
+
+[features]
+test-hooks = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2"
+sha2 = "0.11"
+jiff = { version = "1.0", features = ["serde"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+tempfile = "3"
+ruzstd = "0.9.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[lints.clippy]
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+redundant_pub_crate = "allow"

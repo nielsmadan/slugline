@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "description": "OpenCode 2's opencode.db: messages with reasoning, text and tool parts, synthetic, shell and compaction messages, and an automated child session.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "databases": {
+    ".local/share/opencode/opencode.db": {
+      "schema_sql": "PRAGMA journal_mode=WAL;\n\nCREATE TABLE session_v2(\n    id TEXT PRIMARY KEY,\n    project_id TEXT,\n    workspace_id TEXT,\n    parent_id TEXT,\n    fork_session_id TEXT,\n    fork_boundary TEXT,\n    slug TEXT,\n    directory TEXT,\n    path TEXT,\n    title TEXT,\n    version TEXT,\n    revert TEXT,\n    time_created INTEGER,\n    time_updated INTEGER,\n    time_compacting INTEGER,\n    time_archived INTEGER\n);\n\nCREATE TABLE session_message(\n    id TEXT PRIMARY KEY,\n    session_id TEXT,\n    type TEXT,\n    seq INTEGER,\n    time_created INTEGER,\n    time_updated INTEGER,\n    data TEXT\n);\nCREATE UNIQUE INDEX session_message_session_seq ON session_message(session_id, seq);\n\nCREATE TABLE session_part(\n    message_id TEXT,\n    session_id TEXT,\n    ordinal INTEGER,\n    type TEXT,\n    call_id TEXT,\n    time_created INTEGER,\n    time_updated INTEGER,\n    data TEXT,\n    PRIMARY KEY(message_id, ordinal)\n);\nCREATE INDEX session_part_session_message ON session_part(session_id, message_id, ordinal);\n\nCREATE TABLE kv(\n    key TEXT PRIMARY KEY,\n    value TEXT,\n    time_created INTEGER,\n    time_updated INTEGER\n);\n\nCREATE TABLE session(\n    id TEXT PRIMARY KEY,\n    directory TEXT,\n    title TEXT,\n    time_created INTEGER,\n    time_updated INTEGER\n);\n",
+      "seed_sql": "INSERT INTO session_v2(id,directory,path,title,time_created,time_updated) VALUES('oc-main', '/fixture/project', '', 'OpenCode title', 1786356000000, 1786356300000);\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('m1','oc-main','user',1,1786356001000,1786356001000,'{\"text\": \"Explain the build café 🦀\", \"time\": {\"created\": 1786356001000}}');\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('m2','oc-main','assistant',2,1786356002000,1786356002000,'{\"time\": {\"created\": 1786356002000}}');\nINSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data) VALUES('m2','oc-main',0,'reasoning',1786356100000,1786356100000,'{\"type\": \"reasoning\", \"text\": \"Look at Cargo.toml\"}');\nINSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data) VALUES('m2','oc-main',1,'text',1786356100001,1786356100001,'{\"type\": \"text\", \"text\": \"It uses cargo\"}');\nINSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data) VALUES('m2','oc-main',2,'tool',1786356100002,1786356100002,'{\"type\": \"tool\", \"name\": \"read\", \"state\": {\"status\": \"completed\", \"input\": {\"path\": \"Cargo.toml\"}, \"content\": [{\"type\": \"text\", \"text\": \"[package]\"}]}}');\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('m3','oc-main','synthetic',3,1786356003000,1786356003000,'{\"text\": \"synthetic context\"}');\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('m4','oc-main','shell',4,1786356004000,1786356004000,'{\"command\": \"echo hi\", \"output\": \"hi\"}');\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('m5','oc-main','compaction',5,1786356005000,1786356005000,'{\"status\": \"completed\", \"summary\": \"compact summary\"}');\nINSERT INTO session_v2(id,parent_id,directory,path,title,time_created,time_updated) VALUES('oc-child', 'oc-main', '/fixture/project', '', 'Child task', 1786356100000, 1786356200000);\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('c1','oc-child','user',1,1786356001000,1786356001000,'{\"text\": \"Investigate the failure\"}');\nINSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('c2','oc-child','assistant',2,1786356002000,1786356002000,'{\"content\": [{\"type\": \"text\", \"text\": \"Found it\"}]}');"
+    }
+  },
+  "cases": [
+    {
+      "name": "discover lists both sessions",
+      "op": "discover",
+      "agent": "opencode",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "oc-child"
+            },
+            "source": "{home}/.local/share/opencode/opencode.db#session=oc-child"
+          },
+          {
+            "key": {
+              "agent": "opencode",
+              "id": "oc-main"
+            },
+            "source": "{home}/.local/share/opencode/opencode.db#session=oc-main"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "opencode"
+        ]
+      }
+    },
+    {
+      "name": "main session",
+      "op": "read_session",
+      "key": "opencode:oc-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "opencode",
+              "id": "oc-main"
+            },
+            "title": "OpenCode title",
+            "title_origin": "native",
+            "source_updated_at": 1786356300000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356300000,
+            "parent": null,
+            "source": "{home}/.local/share/opencode/opencode.db#session=oc-main",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "m1",
+              "timestamp": 1786356001000,
+              "timestamp_raw": null,
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Explain the build café 🦀",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "m2:0",
+              "timestamp": 1786356002000,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "meta",
+              "origin": "assistant",
+              "subtype": "reasoning",
+              "tool_name": null,
+              "automated": false,
+              "text": "Look at Cargo.toml",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "m2:1",
+              "timestamp": 1786356002000,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "It uses cargo",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "m2:2",
+              "timestamp": 1786356002000,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": "tool_call",
+              "tool_name": "read",
+              "automated": false,
+              "text": "read\n{\"path\": \"Cargo.toml\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "m2:2:result",
+              "timestamp": 1786356002000,
+              "timestamp_raw": null,
+              "role": "tool",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": "tool_result",
+              "tool_name": "read",
+              "automated": false,
+              "text": "[package]",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 5,
+              "source_id": "m3",
+              "timestamp": 1786356003000,
+              "timestamp_raw": null,
+              "role": "meta",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "synthetic",
+              "tool_name": null,
+              "automated": true,
+              "text": "synthetic context",
+              "searchable": "text"
+            },
+            {
+              "index": 6,
+              "source_id": "m4",
+              "timestamp": 1786356004000,
+              "timestamp_raw": null,
+              "role": "user",
+              "kind": "tool",
+              "origin": "command",
+              "subtype": "shell",
+              "tool_name": "shell",
+              "automated": false,
+              "text": "echo hi\nhi",
+              "searchable": "text"
+            },
+            {
+              "index": 7,
+              "source_id": "m5",
+              "timestamp": 1786356005000,
+              "timestamp_raw": null,
+              "role": "meta",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "compaction",
+              "tool_name": null,
+              "automated": true,
+              "text": "compact summary",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "child session is automated",
+      "op": "read_session",
+      "key": "opencode:oc-child",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "opencode",
+              "id": "oc-child"
+            },
+            "title": "Child task",
+            "title_origin": "native",
+            "source_updated_at": 1786356200000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356100000,
+            "updated_at": 1786356200000,
+            "parent": {
+              "agent": "opencode",
+              "id": "oc-main"
+            },
+            "source": "{home}/.local/share/opencode/opencode.db#session=oc-child",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "c1",
+              "timestamp": 1786356001000,
+              "timestamp_raw": null,
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Investigate the failure",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "c2:inline-0",
+              "timestamp": 1786356002000,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Found it",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

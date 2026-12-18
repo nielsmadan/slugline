@@ -1,0 +1,143 @@
+use crate::{Agent, Diagnostic, Result, Session, SessionKey};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::Arc};
+
+/// Change-detection signature of a session's dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_mark: Option<String>,
+}
+
+/// A private copy of an agent database and its sidecars.
+#[derive(Debug)]
+pub struct PrivateSnapshot {
+    pub directory: tempfile::TempDir,
+    pub database: PathBuf,
+}
+
+/// A discovered session, ready to parse.
+#[derive(Debug, Clone)]
+pub struct RawSession {
+    pub key: SessionKey,
+    pub source: String,
+    pub dependencies: Vec<PathBuf>,
+    pub fingerprint: Fingerprint,
+    pub snapshot: Option<Arc<PrivateSnapshot>>,
+}
+
+/// Sessions found by one or more sources, with everything that limited coverage.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub sessions: Vec<RawSession>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub advisories: Vec<Diagnostic>,
+    pub complete_agents: BTreeSet<Agent>,
+}
+
+/// A session a caller already knows, keyed by its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSource {
+    pub key: SessionKey,
+    pub dependencies: Vec<PathBuf>,
+    pub fingerprint: Fingerprint,
+}
+
+/// Caller-provided knowledge that lets discovery skip work for unchanged sources.
+pub trait DiscoveryLookup {
+    fn known(&self, source: &str) -> Option<KnownSource>;
+    /// Whether the caller can parse `candidate` without a new private snapshot.
+    fn reuse_snapshot(&self, _source: &str, _candidate: &KnownSource) -> bool {
+        false
+    }
+    /// Optional content-hash reuse check for SQLite stores when caller verifies contents.
+    fn verify_content(&self, _source: &str, _content_hash: &str) -> bool {
+        true
+    }
+    fn wants_content_verify(&self) -> bool {
+        false
+    }
+}
+
+/// Device and inode of a transcript file.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// What a resume must still match before any entry is emitted; a mismatch is
+/// [`crate::Error::ResumeRejected`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeGuard {
+    pub key: SessionKey,
+    pub identity: FileIdentity,
+    pub companions: String,
+}
+
+/// How to parse a session.
+///
+/// The default is a full read from the start that also emits a valid unterminated final line.
+/// A nonzero `start_offset` resumes at a newline boundary; `start_line`, `start_index`,
+/// `start_malformed` and `seed_session` carry the earlier read's counters and session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOptions {
+    pub start_offset: u64,
+    pub start_line: u64,
+    pub start_index: u64,
+    pub start_malformed: u64,
+    pub seed_session: Option<Session>,
+    pub guard: Option<ResumeGuard>,
+    pub emit_torn: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            start_offset: 0,
+            start_line: 0,
+            start_index: 0,
+            start_malformed: 0,
+            seed_session: None,
+            guard: None,
+            emit_torn: true,
+        }
+    }
+}
+
+/// Hooks into a single parse pass over an uncompressed transcript.
+pub trait ParseObserver {
+    /// Called once on the open transcript before reading from `consumed`. An error aborts the
+    /// parse: [`crate::Error::Callback`] is returned unchanged, and any other error is reported as
+    /// [`crate::Error::ResumeRejected`] when resuming (a nonzero offset or a guard).
+    fn verify_prefix(&mut self, _file: &mut File, _consumed: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Called with the raw bytes of every newline-terminated line read.
+    fn on_consumed(&mut self, _bytes: &[u8]) {}
+}
+
+/// The outcome of parsing one session.
+///
+/// `consumed` and `lines` cover newline-terminated lines only and are `None` for sources that
+/// cannot resume. `malformed` counts terminated malformed lines; `torn` reports a nonblank
+/// unterminated final line. `boundary_session` and `boundary_entries` are the session and entry
+/// count at `consumed`, before any native title lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedSession {
+    pub session: Session,
+    pub diagnostics: Vec<Diagnostic>,
+    pub complete: bool,
+    pub recheck: bool,
+    pub consumed: Option<u64>,
+    pub lines: Option<u64>,
+    pub entries: u64,
+    pub malformed: u64,
+    pub torn: bool,
+    pub boundary_session: Option<Session>,
+    pub boundary_entries: Option<u64>,
+    pub file_identity: Option<FileIdentity>,
+    pub companions: Option<String>,
+    pub content_hash: Option<String>,
+}

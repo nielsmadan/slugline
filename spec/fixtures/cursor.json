@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "description": "Cursor agent transcripts with meta.json and a store.db companion: native titles, the timestamp/user_query prompt wrapper, tool calls, and a subagent named from its store.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".cursor/projects/fixture-project/agent-transcripts/cur-main/cur-main.jsonl": [
+      {
+        "role": "user",
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "<timestamp>Monday, Aug 10, 2026, 12:07 PM (UTC+2)</timestamp>\n<user_query>\nFind the needle café 🦀\n</user_query>"
+            }
+          ]
+        }
+      },
+      {
+        "role": "assistant",
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Searching"
+            },
+            {
+              "type": "tool_use",
+              "name": "Shell",
+              "input": {
+                "command": "grep -r needle"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "turn_ended",
+        "status": "success"
+      }
+    ],
+    ".cursor/projects/fixture-project/agent-transcripts/cur-main/subagents/cur-sub.jsonl": [
+      {
+        "role": "user",
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "<user_query>\nCheck the tests\n</user_query>"
+            }
+          ]
+        }
+      },
+      {
+        "role": "assistant",
+        "message": {
+          "content": [
+            {
+              "type": "text",
+              "text": "Tests pass"
+            }
+          ]
+        }
+      }
+    ],
+    ".cursor/chats/hash/cur-main/meta.json": "{\"cwd\": \"/fixture/project\", \"title\": \"Needle hunt\", \"createdAtMs\": 1786356360000, \"updatedAtMs\": 1786356480000}"
+  },
+  "databases": {
+    ".cursor/chats/hash/cur-main/store.db": {
+      "schema_sql": "PRAGMA journal_mode=WAL;\nCREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);",
+      "seed_sql": "INSERT INTO meta VALUES('0', hex('{\"name\":\"Store name\"}'));"
+    },
+    ".cursor/chats/hash/cur-sub/store.db": {
+      "schema_sql": "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);",
+      "seed_sql": "INSERT INTO meta VALUES('0', hex('{\"name\":\"Test checker\",\"subagentInfo\":{\"parent\":\"cur-main\"}}'));"
+    }
+  },
+  "cases": [
+    {
+      "name": "discover finds the chat and its subagent",
+      "op": "discover",
+      "agent": "cursor",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "cursor",
+              "id": "cur-main"
+            },
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/cur-main/cur-main.jsonl"
+          },
+          {
+            "key": {
+              "agent": "cursor",
+              "id": "cur-sub"
+            },
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/cur-main/subagents/cur-sub.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "cursor"
+        ]
+      }
+    },
+    {
+      "name": "main chat",
+      "op": "read_session",
+      "key": "cursor:cur-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "cursor",
+              "id": "cur-main"
+            },
+            "title": "Needle hunt",
+            "title_origin": "native",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356360000,
+            "updated_at": 1786356480000,
+            "parent": null,
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/cur-main/cur-main.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "line:1:0",
+              "timestamp": 1786356420000,
+              "timestamp_raw": "2026-08-10T10:07:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Find the needle café 🦀",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "line:2:0",
+              "timestamp": null,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Searching",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "line:2:1",
+              "timestamp": 1786356480000,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "Shell",
+              "automated": false,
+              "text": "Shell\n{\"command\": \"grep -r needle\"}",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "subagent chat",
+      "op": "read_session",
+      "key": "cursor:cur-sub",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "cursor",
+              "id": "cur-sub"
+            },
+            "title": "Check the tests",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": null,
+            "updated_at": null,
+            "parent": {
+              "agent": "cursor",
+              "id": "cur-main"
+            },
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/cur-main/subagents/cur-sub.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "line:1:0",
+              "timestamp": null,
+              "timestamp_raw": null,
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Check the tests",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "line:2:0",
+              "timestamp": null,
+              "timestamp_raw": null,
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Tests pass",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "description": "Devin's sessions.db: the live message chain with tool calls and results, non-prompt user messages classified as system, and a title derived from the first human prompt.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "databases": {
+    ".local/share/devin/cli/sessions.db": {
+      "schema_sql": "PRAGMA journal_mode=WAL;\n\nCREATE TABLE sessions(\n    id TEXT PRIMARY KEY,\n    working_directory TEXT,\n    title TEXT,\n    created_at INTEGER,\n    last_activity_at INTEGER,\n    main_chain_id INTEGER,\n    hidden INTEGER\n);\n\nCREATE TABLE message_nodes(\n    row_id INTEGER PRIMARY KEY,\n    session_id TEXT,\n    node_id INTEGER,\n    parent_node_id INTEGER,\n    chat_message TEXT,\n    created_at INTEGER,\n    metadata TEXT\n);\n\nCREATE TABLE subagent_heads(\n    session_id TEXT,\n    agent_id TEXT,\n    chain_node_id INTEGER,\n    updated_at INTEGER,\n    PRIMARY KEY(session_id, agent_id)\n) WITHOUT ROWID;\n",
+      "seed_sql": "INSERT INTO sessions VALUES('devin-main', '/fixture/project', 'Devin title', 1786356000, 1786356300, 5, 0);\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',0,NULL,'{\"role\": \"system\", \"content\": \"System prompt\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"sysprompt\"}}}',1786356000,'{\"is_system_prefix\": true}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',1,0,'{\"role\": \"user\", \"content\": \"Run the linter café\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": true, \"telemetry\": {\"source\": \"user\"}}}',1786356001,'{}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',2,1,'{\"role\": \"assistant\", \"content\": \"\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"assistant\"}}, \"tool_calls\": [{\"id\": \"t1\", \"name\": \"exec\", \"arguments\": {\"command\": \"just lint\"}}]}',1786356002,'{}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',3,2,'{\"role\": \"tool\", \"content\": \"lint clean\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"tool_result\"}}, \"tool_call_id\": \"t1\"}',1786356003,'{}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',4,3,'{\"role\": \"user\", \"content\": \"Skill context\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"skill_invocation\"}}}',1786356004,'{}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-main',5,4,'{\"role\": \"assistant\", \"content\": \"All clean\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"assistant\"}}}',1786356005,'{}');\nINSERT INTO sessions VALUES('devin-untitled', '/fixture/other', NULL, 1786356400, 1786356500, 11, 0);\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-untitled',10,NULL,'{\"role\": \"user\", \"content\": \"Untitled   prompt\\nbecomes the title\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": true, \"telemetry\": {\"source\": \"user\"}}}',1786356010,'{}');\nINSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('devin-untitled',11,10,'{\"role\": \"assistant\", \"content\": \"Done\", \"metadata\": {\"created_at\": \"2026-08-10T10:00:00Z\", \"is_user_input\": null, \"telemetry\": {\"source\": \"assistant\"}}}',1786356011,'{}');"
+    }
+  },
+  "cases": [
+    {
+      "name": "discover lists both sessions",
+      "op": "discover",
+      "agent": "devin",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "devin",
+              "id": "devin-main"
+            },
+            "source": "{home}/.local/share/devin/cli/sessions.db#session=devin-main"
+          },
+          {
+            "key": {
+              "agent": "devin",
+              "id": "devin-untitled"
+            },
+            "source": "{home}/.local/share/devin/cli/sessions.db#session=devin-untitled"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "devin"
+        ]
+      }
+    },
+    {
+      "name": "titled session",
+      "op": "read_session",
+      "key": "devin:devin-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "devin",
+              "id": "devin-main"
+            },
+            "title": "Devin title",
+            "title_origin": "native",
+            "source_updated_at": 1786356300000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356300000,
+            "parent": null,
+            "source": "{home}/.local/share/devin/cli/sessions.db#session=devin-main",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "node:1:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Run the linter café",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "node:2:2",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": "tool_call",
+              "tool_name": "exec",
+              "automated": false,
+              "text": "exec\n{\"command\": \"just lint\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "node:3:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "tool",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": "tool_result",
+              "tool_name": null,
+              "automated": false,
+              "text": "lint clean",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 3,
+              "source_id": "node:4:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Skill context",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "node:5:1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "All clean",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "untitled session derives its title",
+      "op": "read_session",
+      "key": "devin:devin-untitled",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "devin",
+              "id": "devin-untitled"
+            },
+            "title": "Untitled prompt becomes the title",
+            "title_origin": "derived",
+            "source_updated_at": 1786356500000,
+            "cwd": "/fixture/other",
+            "branch": null,
+            "started_at": 1786356400000,
+            "updated_at": 1786356500000,
+            "parent": null,
+            "source": "{home}/.local/share/devin/cli/sessions.db#session=devin-untitled",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "node:10:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Untitled   prompt\nbecomes the title",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "node:11:1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Done",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": null
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

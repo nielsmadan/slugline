@@ -1,0 +1,331 @@
+{
+  "schema_version": 1,
+  "description": "Coverage diagnostics: missing stores, a malformed transcript that discovery accepts but parsing reports, malformed Droid settings, an OpenCode 1.x store and a legacy Cursor text transcript, and tail reads of an old transcript with a torn final line.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".claude/projects/-fixture-project/broken.jsonl": [
+      "{\"type\":\"user\",\"sessionId\":\"broken\",\"uuid\":\"b1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Still readable\"}}",
+      "{this is not json",
+      "[1, 2, 3]"
+    ],
+    ".factory/sessions/-fixture-project/droid-bad.jsonl": [
+      "{\"type\":\"session_start\",\"id\":\"droid-bad\",\"cwd\":\"/fixture/project\"}"
+    ],
+    ".factory/sessions/-fixture-project/droid-bad.settings.json": "[]",
+    ".local/share/opencode/storage/session/info/ses_legacy.json": "{}",
+    ".cursor/projects/fixture-project/agent-transcripts/legacy/legacy.txt": "user: hello\n",
+    "tail/old.jsonl": "{\"type\":\"user\",\"sessionId\":\"old\",\"uuid\":\"o1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Old prompt\"}}\n{\"type\":\"user\",\"sessionId\":\"old\",\"uuid\":\"o2\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Torn prompt\"}}"
+  },
+  "cases": [
+    {
+      "name": "discovery reports every missing or unsupported store",
+      "op": "discover",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "broken"
+            },
+            "source": "{home}/.claude/projects/-fixture-project/broken.jsonl"
+          },
+          {
+            "key": {
+              "agent": "droid",
+              "id": "droid-bad"
+            },
+            "source": "{home}/.factory/sessions/-fixture-project/droid-bad.jsonl"
+          }
+        ],
+        "diagnostics": [
+          {
+            "agent": "codex",
+            "source": "{home}/.codex/sessions",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          },
+          {
+            "agent": "cursor",
+            "source": "{home}/.cursor/chats",
+            "code": "metadata_unavailable",
+            "message": "Cursor chat metadata could not be enumerated"
+          },
+          {
+            "agent": "cursor",
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/legacy/legacy.txt",
+            "code": "unsupported_transcript",
+            "message": "Legacy Cursor text transcripts are unsupported"
+          },
+          {
+            "agent": "devin",
+            "source": "{home}/.local/share/devin/cli/sessions.db",
+            "code": "source_unavailable",
+            "message": "Devin sessions database could not be read consistently or has an unsupported schema"
+          },
+          {
+            "agent": "opencode",
+            "source": "{home}/.local/share/opencode/opencode.db",
+            "code": "unsupported_legacy_store",
+            "message": "OpenCode 1.x storage is unsupported; start OpenCode 2 once to migrate it"
+          },
+          {
+            "agent": "pi",
+            "source": "{home}/.pi/agent/sessions",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          }
+        ],
+        "advisories": [],
+        "complete_agents": [
+          "claude",
+          "droid"
+        ]
+      }
+    },
+    {
+      "name": "listing removes agents whose sessions parse incompletely",
+      "op": "list_sessions",
+      "expect": {
+        "schema_version": 1,
+        "sessions": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "broken"
+            },
+            "title": "Still readable",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": null,
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356000000,
+            "parent": null,
+            "source": "{home}/.claude/projects/-fixture-project/broken.jsonl",
+            "archived": false
+          },
+          {
+            "key": {
+              "agent": "droid",
+              "id": "droid-bad"
+            },
+            "title": null,
+            "title_origin": null,
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": null,
+            "updated_at": null,
+            "parent": null,
+            "source": "{home}/.factory/sessions/-fixture-project/droid-bad.jsonl",
+            "archived": false
+          }
+        ],
+        "diagnostics": [
+          {
+            "agent": "codex",
+            "source": "{home}/.codex/sessions",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          },
+          {
+            "agent": "cursor",
+            "source": "{home}/.cursor/chats",
+            "code": "metadata_unavailable",
+            "message": "Cursor chat metadata could not be enumerated"
+          },
+          {
+            "agent": "cursor",
+            "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/legacy/legacy.txt",
+            "code": "unsupported_transcript",
+            "message": "Legacy Cursor text transcripts are unsupported"
+          },
+          {
+            "agent": "devin",
+            "source": "{home}/.local/share/devin/cli/sessions.db",
+            "code": "source_unavailable",
+            "message": "Devin sessions database could not be read consistently or has an unsupported schema"
+          },
+          {
+            "agent": "opencode",
+            "source": "{home}/.local/share/opencode/opencode.db",
+            "code": "unsupported_legacy_store",
+            "message": "OpenCode 1.x storage is unsupported; start OpenCode 2 once to migrate it"
+          },
+          {
+            "agent": "pi",
+            "source": "{home}/.pi/agent/sessions",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          },
+          {
+            "agent": "claude",
+            "source": "{home}/.claude/projects/-fixture-project/broken.jsonl",
+            "code": "malformed_records",
+            "message": "2 nonempty records were not valid JSON objects"
+          },
+          {
+            "agent": "droid",
+            "source": "{home}/.factory/sessions/-fixture-project/droid-bad.settings.json",
+            "code": "malformed_metadata",
+            "message": "Settings are not a JSON object"
+          }
+        ],
+        "advisories": [],
+        "complete_agents": []
+      }
+    },
+    {
+      "name": "a malformed transcript reads incompletely",
+      "op": "read_session",
+      "key": "claude:broken",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "claude",
+              "id": "broken"
+            },
+            "title": "Still readable",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": null,
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356000000,
+            "parent": null,
+            "source": "{home}/.claude/projects/-fixture-project/broken.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "b1:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Still readable",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [
+            {
+              "agent": "claude",
+              "source": "{home}/.claude/projects/-fixture-project/broken.jsonl",
+              "code": "malformed_records",
+              "message": "2 nonempty records were not valid JSON objects"
+            }
+          ],
+          "complete": false,
+          "recheck": false,
+          "next_offset": 165
+        },
+        "diagnostics": [
+          {
+            "agent": "claude",
+            "source": "{home}/.claude/projects/-fixture-project/broken.jsonl",
+            "code": "malformed_records",
+            "message": "2 nonempty records were not valid JSON objects"
+          }
+        ],
+        "advisories": [],
+        "complete": false
+      }
+    },
+    {
+      "name": "a missing session is not authoritative when discovery is incomplete",
+      "op": "read_session",
+      "key": "codex:absent",
+      "expect": {
+        "transcript": null,
+        "diagnostics": [
+          {
+            "agent": "codex",
+            "source": "{home}/.codex/sessions",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          }
+        ],
+        "advisories": [],
+        "complete": false
+      }
+    },
+    {
+      "name": "a torn final line sets recheck however old the file",
+      "op": "tail_read",
+      "agent": "claude",
+      "path": "tail/old.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "entries": [
+              {
+                "text": "Old prompt"
+              }
+            ],
+            "next_cursor": {
+              "offset": 130,
+              "line": 1,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": true
+          }
+        },
+        {
+          "append": [
+            ""
+          ],
+          "expect": {
+            "entries": [
+              {
+                "text": "Torn prompt",
+                "index": 1
+              }
+            ],
+            "next_cursor": {
+              "offset": 261,
+              "line": 2,
+              "index": 2,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": "not json",
+          "expect": {
+            "entries": [],
+            "next_cursor": {
+              "offset": 261,
+              "line": 2,
+              "index": 2,
+              "malformed": 0
+            },
+            "diagnostics": [
+              {
+                "agent": "claude",
+                "source": "{home}/tail/old.jsonl",
+                "code": "malformed_records",
+                "message": "1 nonempty records were not valid JSON objects"
+              }
+            ],
+            "complete": false,
+            "recheck": true
+          }
+        }
+      ]
+    }
+  ]
+}

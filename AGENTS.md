@@ -1,0 +1,49 @@
+# Slugline
+
+Slugline is a multi-language library project. Language implementations live in language directories
+(`rust/` today); shared formats and conformance fixtures live in `spec/`. Python and Swift bindings are
+not built yet.
+
+## Commands
+
+- `just check`: fmt, Clippy (`-D warnings`), all tests with fixtures required, rustdoc.
+- `just check-secrets`: gitleaks scan of the whole repository.
+- `just check-package`: package the crate and verify its contents.
+- `just release --dry-run` previews a release. Never release, tag or push unless asked.
+
+## Invariants
+
+- The crate is stateless: no index, persistent cache or resume state. The only memo is a Codex
+  reader's `session_index.jsonl`, keyed by its fingerprint and dropped with the reader.
+- Never silently drop coverage: return diagnostics and completeness on every result.
+- Never open an agent's SQLite database directly; copy it with its sidecars into a private temporary
+  snapshot first.
+- Never write to an agent store. The library prints nothing.
+
+## Conventions
+
+- Tests use synthetic fixtures, never real transcripts, and override every store environment variable.
+- Commits: `feat:`, `fix:` or `chore:`, no scope, one short clause, no body.
+- Comments only for non-obvious invariants.
+- Keep session plans, handoffs and run reports under ignored `.cache/` only.
+
+## Design Decisions & Constraints
+
+- **Indexer hooks without library state:** `Source::discover_with` accepts an optional
+  `&dyn DiscoveryLookup`, `Source::parse` accepts an optional `&mut dyn ParseObserver` and
+  `ResumeGuard` (verifying prefixes and hashing consumed bytes on the same open file handle in one
+  pass), and `Source::content_hashes` batches SQLite row hashing. Downstream indexers such as
+  `slimetrail` own all cache and append state through these hooks.
+- **Entry merging and titles:** Adjacent `Kind::Tool` blocks in one message merge into a single
+  `ToolCall` entry (`Searchable::Text`) to preserve stable entry IDs; all `Message` and `Meta`
+  merges require exact `(kind, origin, subtype, automated)` equality. `derive_title` runs before
+  session-level automated origin upgrades so automated/subagent sessions keep derived titles while
+  `System`, `Peer`, `ToolResult`, and `command_output` entries never hijack titles.
+- **Dependency discipline:** Keep `rust/Cargo.toml` free of CLI/search dependencies (`clap`, `regex`,
+  `toml`). OpenCode placeholder titles use a hand-rolled ASCII-digit matcher instead of `regex`.
+- **Stability and thread safety:** `Source: Send + Sync`. `Agent`, `Kind`, `EntryOrigin`, `Error`,
+  and `DiscoveryContext` are `#[non_exhaustive]`; unknown `EntryOrigin` values deserialize to
+  `EntryOrigin::Unknown`. `SessionLookup` derives `Debug` and `Clone` only (it holds
+  `Option<Arc<PrivateSnapshot>>`).
+- **Future language bindings:** Future `python/` and `swift/` implementations (plus root
+  `Package.swift` when Swift lands) must pass every fixture in `spec/fixtures/`.

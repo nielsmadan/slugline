@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "description": "Droid session transcripts with settings companions: a titled interactive session and an exec-tagged session whose prompts are automated.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".factory/sessions/-fixture-project/droid-main.jsonl": [
+      {
+        "type": "session_start",
+        "id": "droid-main",
+        "cwd": "/fixture/project",
+        "title": "Native title"
+      },
+      {
+        "type": "message",
+        "id": "m1",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Rename the module"
+            }
+          ]
+        }
+      },
+      {
+        "type": "message",
+        "id": "m2",
+        "timestamp": "2026-08-10T10:00:05Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Renaming"
+            },
+            {
+              "type": "tool_use",
+              "id": "t1",
+              "name": "Edit",
+              "input": {
+                "path": "src/a.rs"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "message",
+        "id": "m3",
+        "timestamp": "2026-08-10T10:00:06Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "t1",
+              "content": "edited"
+            }
+          ]
+        }
+      },
+      {
+        "type": "usage",
+        "tokens": 42
+      }
+    ],
+    ".factory/sessions/-fixture-project/droid-main.settings.json": "{\"tags\": []}",
+    ".factory/sessions/-fixture-project/droid-exec.jsonl": [
+      {
+        "type": "session_start",
+        "id": "droid-exec",
+        "cwd": "/fixture/project"
+      },
+      {
+        "type": "message",
+        "id": "e1",
+        "timestamp": "2026-08-10T11:00:00Z",
+        "message": {
+          "role": "user",
+          "content": "Check formatting"
+        }
+      },
+      {
+        "type": "message",
+        "id": "e2",
+        "timestamp": "2026-08-10T11:00:01Z",
+        "message": {
+          "role": "assistant",
+          "content": "Formatted"
+        }
+      }
+    ],
+    ".factory/sessions/-fixture-project/droid-exec.settings.json": "{\"tags\": [{\"name\": \"exec\"}]}"
+  },
+  "cases": [
+    {
+      "name": "discover finds both sessions",
+      "op": "discover",
+      "agent": "droid",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "droid",
+              "id": "droid-exec"
+            },
+            "source": "{home}/.factory/sessions/-fixture-project/droid-exec.jsonl"
+          },
+          {
+            "key": {
+              "agent": "droid",
+              "id": "droid-main"
+            },
+            "source": "{home}/.factory/sessions/-fixture-project/droid-main.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "droid"
+        ]
+      }
+    },
+    {
+      "name": "interactive session",
+      "op": "read_session",
+      "key": "droid:droid-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "droid",
+              "id": "droid-main"
+            },
+            "title": "Native title",
+            "title_origin": "native",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356006000,
+            "parent": null,
+            "source": "{home}/.factory/sessions/-fixture-project/droid-main.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "m1:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Rename the module",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "m2:0",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Renaming",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "m2:1",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "Edit",
+              "automated": false,
+              "text": "Edit\n{\"path\": \"src/a.rs\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "m3:0",
+              "timestamp": 1786356006000,
+              "timestamp_raw": "2026-08-10T10:00:06Z",
+              "role": "user",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "edited",
+              "searchable": "tool_result"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 641
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "exec session",
+      "op": "read_session",
+      "key": "droid:droid-exec",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "droid",
+              "id": "droid-exec"
+            },
+            "title": "Check formatting",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786359600000,
+            "updated_at": 1786359601000,
+            "parent": null,
+            "source": "{home}/.factory/sessions/-fixture-project/droid-exec.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "e1:0",
+              "timestamp": 1786359600000,
+              "timestamp_raw": "2026-08-10T11:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Check formatting",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "e2:0",
+              "timestamp": 1786359601000,
+              "timestamp_raw": "2026-08-10T11:00:01Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Formatted",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 304
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

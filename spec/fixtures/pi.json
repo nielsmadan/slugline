@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "description": "Pi session transcripts: a named session with messages, tool calls and results, and a subagent session.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_pi-main.jsonl": [
+      {
+        "type": "session",
+        "id": "pi-main",
+        "cwd": "/fixture/project",
+        "timestamp": "2026-08-10T10:00:00Z"
+      },
+      {
+        "type": "message",
+        "id": "p1",
+        "timestamp": "2026-08-10T10:00:01Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Count the lines"
+            }
+          ]
+        }
+      },
+      {
+        "type": "message",
+        "id": "p2",
+        "timestamp": "2026-08-10T10:00:02Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Counting"
+            },
+            {
+              "type": "toolCall",
+              "id": "t1",
+              "name": "bash",
+              "arguments": {
+                "command": "wc -l"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "message",
+        "id": "p3",
+        "timestamp": "2026-08-10T10:00:03Z",
+        "message": {
+          "role": "toolResult",
+          "toolCallId": "t1",
+          "toolName": "bash",
+          "content": [
+            {
+              "type": "text",
+              "text": "42"
+            }
+          ]
+        }
+      },
+      {
+        "type": "session_info",
+        "name": "Line count"
+      },
+      {
+        "type": "model_change",
+        "modelId": "ignored"
+      }
+    ],
+    ".pi/agent/sessions/--fixture-project--/2026-08-10T11-00-00-000Z_pi-sub.jsonl": [
+      {
+        "type": "session",
+        "id": "pi-sub",
+        "cwd": "/fixture/project",
+        "parentSessionId": "pi-main",
+        "isSubagent": true
+      },
+      {
+        "type": "message",
+        "id": "s1",
+        "timestamp": "2026-08-10T11:00:01Z",
+        "message": {
+          "role": "user",
+          "content": "Read the README"
+        }
+      },
+      {
+        "type": "message",
+        "id": "s2",
+        "timestamp": "2026-08-10T11:00:02Z",
+        "message": {
+          "role": "assistant",
+          "content": "Read it"
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "discover finds both sessions",
+      "op": "discover",
+      "agent": "pi",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "pi",
+              "id": "pi-main"
+            },
+            "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_pi-main.jsonl"
+          },
+          {
+            "key": {
+              "agent": "pi",
+              "id": "pi-sub"
+            },
+            "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T11-00-00-000Z_pi-sub.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "pi"
+        ]
+      }
+    },
+    {
+      "name": "named session",
+      "op": "read_session",
+      "key": "pi:pi-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "pi",
+              "id": "pi-main"
+            },
+            "title": "Line count",
+            "title_origin": "native",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356003000,
+            "parent": null,
+            "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_pi-main.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "p1:0",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Count the lines",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "p2:0",
+              "timestamp": 1786356002000,
+              "timestamp_raw": "2026-08-10T10:00:02Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Counting",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "p2:1",
+              "timestamp": 1786356002000,
+              "timestamp_raw": "2026-08-10T10:00:02Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "bash",
+              "automated": false,
+              "text": "bash\n{\"command\": \"wc -l\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "p3:0",
+              "timestamp": 1786356003000,
+              "timestamp_raw": "2026-08-10T10:00:03Z",
+              "role": "toolResult",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": null,
+              "tool_name": "bash",
+              "automated": false,
+              "text": "42",
+              "searchable": "tool_result"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 714
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "subagent session",
+      "op": "read_session",
+      "key": "pi:pi-sub",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "pi",
+              "id": "pi-sub"
+            },
+            "title": "Read the README",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786359601000,
+            "updated_at": 1786359602000,
+            "parent": {
+              "agent": "pi",
+              "id": "pi-main"
+            },
+            "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T11-00-00-000Z_pi-sub.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "s1:0",
+              "timestamp": 1786359601000,
+              "timestamp_raw": "2026-08-10T11:00:01Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Read the README",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "s2:0",
+              "timestamp": 1786359602000,
+              "timestamp_raw": "2026-08-10T11:00:02Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Read it",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 337
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

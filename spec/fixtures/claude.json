@@ -1,0 +1,358 @@
+{
+  "schema_version": 1,
+  "description": "Claude Code project transcripts: a main session with a native title, tool calls and results, a reminder wrapper and a meta record, plus a subagent transcript.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".claude/projects/-fixture-project/claude-main.jsonl": [
+      {
+        "type": "user",
+        "sessionId": "claude-main",
+        "uuid": "u1",
+        "cwd": "/fixture/project",
+        "gitBranch": "main",
+        "timestamp": "2026-08-10T10:00:00Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nToday is Monday.\n</system-reminder>\nFix the failing test café 🐌"
+            }
+          ]
+        }
+      },
+      {
+        "type": "assistant",
+        "sessionId": "claude-main",
+        "uuid": "a1",
+        "timestamp": "2026-08-10T10:00:05Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "Run the suite first"
+            },
+            {
+              "type": "text",
+              "text": "Running the tests"
+            },
+            {
+              "type": "tool_use",
+              "id": "t1",
+              "name": "Bash",
+              "input": {
+                "command": "cargo test"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "claude-main",
+        "uuid": "u2",
+        "timestamp": "2026-08-10T10:00:09Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "t1",
+              "content": "1 test failed"
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "sessionId": "claude-main",
+        "uuid": "u3",
+        "isMeta": true,
+        "timestamp": "2026-08-10T10:00:10Z",
+        "message": {
+          "role": "user",
+          "content": "Caveat: automated context"
+        }
+      },
+      {
+        "type": "custom-title",
+        "sessionId": "claude-main",
+        "customTitle": "Fix tests"
+      }
+    ],
+    ".claude/projects/-fixture-project/claude-main/subagents/agent-a1.jsonl": [
+      {
+        "type": "user",
+        "sessionId": "claude-main",
+        "agentId": "a1",
+        "isSidechain": true,
+        "uuid": "s1",
+        "cwd": "/fixture/project",
+        "timestamp": "2026-08-10T10:01:00Z",
+        "message": {
+          "role": "user",
+          "content": "Inspect src/lib.rs"
+        }
+      },
+      {
+        "type": "assistant",
+        "sessionId": "claude-main",
+        "agentId": "a1",
+        "isSidechain": true,
+        "uuid": "s2",
+        "timestamp": "2026-08-10T10:01:30Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "It looks fine"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "discover finds the main session and its subagent",
+      "op": "discover",
+      "agent": "claude",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "claude",
+              "id": "a1"
+            },
+            "source": "{home}/.claude/projects/-fixture-project/claude-main/subagents/agent-a1.jsonl"
+          },
+          {
+            "key": {
+              "agent": "claude",
+              "id": "claude-main"
+            },
+            "source": "{home}/.claude/projects/-fixture-project/claude-main.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "advisories": [],
+        "complete_agents": [
+          "claude"
+        ]
+      }
+    },
+    {
+      "name": "main session",
+      "op": "read_session",
+      "key": "claude:claude-main",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "claude",
+              "id": "claude-main"
+            },
+            "title": "Fix tests",
+            "title_origin": "native",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": "main",
+            "started_at": 1786356000000,
+            "updated_at": 1786356010000,
+            "parent": null,
+            "source": "{home}/.claude/projects/-fixture-project/claude-main.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "u1:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "system_reminder",
+              "tool_name": null,
+              "automated": true,
+              "text": "Today is Monday.",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "u1:0.1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Fix the failing test café 🐌",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "a1:0",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "meta",
+              "origin": "assistant",
+              "subtype": "reasoning",
+              "tool_name": null,
+              "automated": false,
+              "text": "Run the suite first",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "a1:1",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Running the tests",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "a1:2",
+              "timestamp": 1786356005000,
+              "timestamp_raw": "2026-08-10T10:00:05Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "Bash",
+              "automated": false,
+              "text": "Bash\n{\"command\": \"cargo test\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 5,
+              "source_id": "u2:0",
+              "timestamp": 1786356009000,
+              "timestamp_raw": "2026-08-10T10:00:09Z",
+              "role": "user",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "1 test failed",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 6,
+              "source_id": "u3:0",
+              "timestamp": 1786356010000,
+              "timestamp_raw": "2026-08-10T10:00:10Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "system",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Caveat: automated context",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 1033
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "subagent session",
+      "op": "read_session",
+      "key": "claude:a1",
+      "expect": {
+        "transcript": {
+          "schema_version": 1,
+          "session": {
+            "key": {
+              "agent": "claude",
+              "id": "a1"
+            },
+            "title": "Inspect src/lib.rs",
+            "title_origin": "derived",
+            "source_updated_at": 1786356600000,
+            "cwd": "/fixture/project",
+            "branch": null,
+            "started_at": 1786356060000,
+            "updated_at": 1786356090000,
+            "parent": {
+              "agent": "claude",
+              "id": "claude-main"
+            },
+            "source": "{home}/.claude/projects/-fixture-project/claude-main/subagents/agent-a1.jsonl",
+            "archived": false
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "s1:0",
+              "timestamp": 1786356060000,
+              "timestamp_raw": "2026-08-10T10:01:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Inspect src/lib.rs",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "s2:0",
+              "timestamp": 1786356090000,
+              "timestamp_raw": "2026-08-10T10:01:30Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "It looks fine",
+              "searchable": "text"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": false,
+          "next_offset": 415
+        },
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    },
+    {
+      "name": "missing session is authoritative when discovery is complete",
+      "op": "read_session",
+      "key": "claude:absent",
+      "expect": {
+        "transcript": null,
+        "diagnostics": [],
+        "advisories": [],
+        "complete": true
+      }
+    }
+  ]
+}

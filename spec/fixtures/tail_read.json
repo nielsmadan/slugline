@@ -1,0 +1,881 @@
+{
+  "schema_version": 1,
+  "description": "Byte-offset tail reads and a full read of a transcript still being written: appends, a torn final line left for the next read, malformed lines keeping their count, rejected offsets, a rewritten prefix, and agents that cannot be read from an offset.",
+  "now_ms": 1786356660000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".claude/projects/-fixture-project/tail.jsonl": [
+      "{\"type\":\"user\",\"sessionId\":\"tail\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\"}}"
+    ],
+    ".codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-tail.jsonl": [
+      "{\"timestamp\":\"2026-08-10T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-tail\",\"cwd\":\"/fixture/project\",\"source\":\"cli\"}}",
+      "{\"timestamp\":\"2026-08-10T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Tail prompt\"}]}}"
+    ],
+    ".factory/sessions/-fixture-project/tail.jsonl": [
+      "{\"type\":\"session_start\",\"id\":\"droid-tail\",\"cwd\":\"/fixture/project\"}",
+      "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-08-10T10:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"Tail prompt\"}}"
+    ],
+    ".pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_tail.jsonl": [
+      "{\"type\":\"session\",\"id\":\"pi-tail\",\"cwd\":\"/fixture/project\"}",
+      "{\"type\":\"message\",\"id\":\"p1\",\"timestamp\":\"2026-08-10T10:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"Tail prompt\"}}"
+    ],
+    ".codex/sessions/2026/08/10/rollout-2026-08-10T12-00-00-zst.jsonl.zst": "",
+    ".claude/projects/-fixture-project/rewrite.jsonl": [
+      "{\"type\":\"user\",\"sessionId\":\"rewrite\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\"}}"
+    ],
+    ".claude/projects/-fixture-project/changing.jsonl": "{\"type\":\"user\",\"sessionId\":\"changing\",\"uuid\":\"c1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Settled prompt\"}}\n{\"type\":\"user\",\"sessionId\":\"changing\",\"u"
+  },
+  "cases": [
+    {
+      "name": "a full read of a changing transcript is incomplete",
+      "op": "read_session",
+      "key": "claude:changing",
+      "expect": {
+        "transcript": {
+          "entries": [
+            {
+              "text": "Settled prompt"
+            }
+          ],
+          "diagnostics": [],
+          "complete": true,
+          "recheck": true,
+          "next_offset": 139
+        },
+        "diagnostics": [
+          {
+            "agent": "claude",
+            "source": "{home}/.claude/projects/-fixture-project/changing.jsonl",
+            "code": "session_changing",
+            "message": "Session changed while it was read; read it again later"
+          }
+        ],
+        "advisories": [],
+        "complete": false
+      }
+    },
+    {
+      "name": "claude appends, a torn line, a malformed line and rejected offsets",
+      "op": "tail_read",
+      "agent": "claude",
+      "path": ".claude/projects/-fixture-project/tail.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 0,
+                "source_id": "u1:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "First prompt",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 133,
+              "line": 1,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": [
+            "{\"type\":\"user\",\"sessionId\":\"tail\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Second prompt\"}}",
+            "{\"type\":\"assistant\",\"sessionId\":\"tail\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Second answer\"}}"
+          ],
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 1,
+                "source_id": "u2:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Second prompt",
+                "searchable": "text"
+              },
+              {
+                "index": 2,
+                "source_id": "a2:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "assistant",
+                "kind": "message",
+                "origin": "assistant",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Second answer",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 411,
+              "line": 3,
+              "index": 3,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": "{\"type\":\"user\",\"sess",
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [],
+            "next_cursor": {
+              "offset": 411,
+              "line": 3,
+              "index": 3,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": true
+          }
+        },
+        {
+          "append": "ionId\":\"tail\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Torn\"}}\n",
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 3,
+                "source_id": "u3:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Torn",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 536,
+              "line": 4,
+              "index": 4,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": [
+            "{not json",
+            "{\"type\":\"user\",\"sessionId\":\"tail\",\"uuid\":\"u4\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"After malformed\"}}"
+          ],
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 4,
+                "source_id": "u4:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "After malformed",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 682,
+              "line": 6,
+              "index": 5,
+              "malformed": 1
+            },
+            "diagnostics": [
+              {
+                "agent": "claude",
+                "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+                "code": "malformed_records",
+                "message": "1 nonempty records were not valid JSON objects"
+              }
+            ],
+            "complete": false,
+            "recheck": false
+          }
+        },
+        {
+          "cursor": {
+            "offset": 5,
+            "line": 0,
+            "index": 0,
+            "malformed": 0
+          },
+          "seed": null,
+          "error": "invalid_argument"
+        },
+        {
+          "cursor": {
+            "offset": 133,
+            "line": 1,
+            "index": 1,
+            "malformed": 0
+          },
+          "seed": null,
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": null,
+              "title_origin": null,
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 1,
+                "source_id": "u2:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Second prompt",
+                "searchable": "text"
+              },
+              {
+                "index": 2,
+                "source_id": "a2:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "assistant",
+                "kind": "message",
+                "origin": "assistant",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Second answer",
+                "searchable": "text"
+              },
+              {
+                "index": 3,
+                "source_id": "u3:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Torn",
+                "searchable": "text"
+              },
+              {
+                "index": 4,
+                "source_id": "u4:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "After malformed",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 682,
+              "line": 6,
+              "index": 5,
+              "malformed": 1
+            },
+            "diagnostics": [
+              {
+                "agent": "claude",
+                "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+                "code": "malformed_records",
+                "message": "1 nonempty records were not valid JSON objects"
+              }
+            ],
+            "complete": false,
+            "recheck": false
+          }
+        },
+        {
+          "replace": [
+            "{\"type\":\"user\",\"sessionId\":\"tail\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\"}}"
+          ],
+          "error": "offset_out_of_bounds"
+        },
+        {
+          "cursor": {
+            "offset": 0,
+            "line": 0,
+            "index": 0,
+            "malformed": 0
+          },
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "claude",
+                "id": "tail"
+              },
+              "title": "First prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": null,
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356000000,
+              "parent": null,
+              "source": "{home}/.claude/projects/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 0,
+                "source_id": "u1:0",
+                "timestamp": 1786356000000,
+                "timestamp_raw": "2026-08-10T10:00:00Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "First prompt",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 133,
+              "line": 1,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "a rewritten prefix is rejected",
+      "op": "tail_read",
+      "agent": "claude",
+      "path": ".claude/projects/-fixture-project/rewrite.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "next_cursor": {
+              "offset": 136,
+              "line": 1,
+              "index": 1,
+              "malformed": 0
+            },
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "replace": [
+            "{\"type\":\"user\",\"sessionId\":\"rewrite\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Other prompt\"}}",
+            "{\"type\":\"user\",\"sessionId\":\"rewrite\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-10T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Second prompt\"}}"
+          ],
+          "error": "resume_rejected"
+        },
+        {
+          "cursor": {
+            "offset": 0,
+            "line": 0,
+            "index": 0,
+            "malformed": 0
+          },
+          "expect": {
+            "session": {
+              "title": "Other prompt"
+            },
+            "next_cursor": {
+              "offset": 273,
+              "line": 2,
+              "index": 2,
+              "malformed": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex",
+      "op": "tail_read",
+      "agent": "codex",
+      "path": ".codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-tail.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "codex",
+                "id": "codex-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356001000,
+              "parent": null,
+              "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 0,
+                "source_id": "record:2:0",
+                "timestamp": 1786356001000,
+                "timestamp_raw": "2026-08-10T10:00:01Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Tail prompt",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 287,
+              "line": 2,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": [
+            "{\"timestamp\":\"2026-08-10T10:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Appended\"}]}}"
+          ],
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "codex",
+                "id": "codex-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356000000,
+              "updated_at": 1786356002000,
+              "parent": null,
+              "source": "{home}/.codex/sessions/2026/08/10/rollout-2026-08-10T10-00-00-tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 1,
+                "source_id": "record:3:0",
+                "timestamp": 1786356002000,
+                "timestamp_raw": "2026-08-10T10:00:02Z",
+                "role": "assistant",
+                "kind": "message",
+                "origin": "assistant",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Appended",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 448,
+              "line": 3,
+              "index": 2,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "droid",
+      "op": "tail_read",
+      "agent": "droid",
+      "path": ".factory/sessions/-fixture-project/tail.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "droid",
+                "id": "droid-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356001000,
+              "updated_at": 1786356001000,
+              "parent": null,
+              "source": "{home}/.factory/sessions/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 0,
+                "source_id": "m1:0",
+                "timestamp": 1786356001000,
+                "timestamp_raw": "2026-08-10T10:00:01Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Tail prompt",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 182,
+              "line": 2,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": [
+            "{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":\"2026-08-10T10:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Appended\"}}"
+          ],
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "droid",
+                "id": "droid-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356001000,
+              "updated_at": 1786356002000,
+              "parent": null,
+              "source": "{home}/.factory/sessions/-fixture-project/tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 1,
+                "source_id": "m2:0",
+                "timestamp": 1786356002000,
+                "timestamp_raw": "2026-08-10T10:00:02Z",
+                "role": "assistant",
+                "kind": "message",
+                "origin": "assistant",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Appended",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 298,
+              "line": 3,
+              "index": 2,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "pi",
+      "op": "tail_read",
+      "agent": "pi",
+      "path": ".pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_tail.jsonl",
+      "steps": [
+        {
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "pi",
+                "id": "pi-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356001000,
+              "updated_at": 1786356001000,
+              "parent": null,
+              "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 0,
+                "source_id": "p1:0",
+                "timestamp": 1786356001000,
+                "timestamp_raw": "2026-08-10T10:00:01Z",
+                "role": "user",
+                "kind": "message",
+                "origin": "human",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Tail prompt",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 173,
+              "line": 2,
+              "index": 1,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        },
+        {
+          "append": [
+            "{\"type\":\"message\",\"id\":\"p2\",\"timestamp\":\"2026-08-10T10:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Appended\"}}"
+          ],
+          "expect": {
+            "schema_version": 1,
+            "session": {
+              "key": {
+                "agent": "pi",
+                "id": "pi-tail"
+              },
+              "title": "Tail prompt",
+              "title_origin": "derived",
+              "source_updated_at": 1786356600000,
+              "cwd": "/fixture/project",
+              "branch": null,
+              "started_at": 1786356001000,
+              "updated_at": 1786356002000,
+              "parent": null,
+              "source": "{home}/.pi/agent/sessions/--fixture-project--/2026-08-10T10-00-00-000Z_tail.jsonl",
+              "archived": false
+            },
+            "entries": [
+              {
+                "index": 1,
+                "source_id": "p2:0",
+                "timestamp": 1786356002000,
+                "timestamp_raw": "2026-08-10T10:00:02Z",
+                "role": "assistant",
+                "kind": "message",
+                "origin": "assistant",
+                "subtype": null,
+                "tool_name": null,
+                "automated": false,
+                "text": "Appended",
+                "searchable": "text"
+              }
+            ],
+            "next_cursor": {
+              "offset": 289,
+              "line": 3,
+              "index": 2,
+              "malformed": 0
+            },
+            "diagnostics": [],
+            "complete": true,
+            "recheck": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "compressed transcripts are rejected",
+      "op": "tail_read",
+      "agent": "codex",
+      "path": ".codex/sessions/2026/08/10/rollout-2026-08-10T12-00-00-zst.jsonl.zst",
+      "steps": [
+        {
+          "error": "invalid_argument"
+        }
+      ]
+    },
+    {
+      "name": "cursor is rejected",
+      "op": "tail_read",
+      "agent": "cursor",
+      "path": ".cursor/projects/fixture-project/agent-transcripts/cur/cur.jsonl",
+      "steps": [
+        {
+          "error": "invalid_argument"
+        }
+      ]
+    },
+    {
+      "name": "devin is rejected",
+      "op": "tail_read",
+      "agent": "devin",
+      "path": ".local/share/devin/cli/sessions.db",
+      "steps": [
+        {
+          "error": "invalid_argument"
+        }
+      ]
+    },
+    {
+      "name": "opencode is rejected",
+      "op": "tail_read",
+      "agent": "opencode",
+      "path": ".local/share/opencode/opencode.db",
+      "steps": [
+        {
+          "error": "invalid_argument"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "branch": "main",
+  "initial_version": "0.1.0",
+  "sign": true,
+  "changelog": "rust/CHANGELOG.md",
+  "tag_prefix": "rust-v",
+  "history_paths": ["rust", "spec", "rust-toolchain.toml"],
+  "preflight": [
+    ["just", "-f", "rust/Justfile", "check"],
+    ["just", "check-workflow"]
+  ],
+  "tools": ["git", "just", "cargo"],
+  "stages": [
+    {
+      "files": ["rust/Cargo.toml", "rust/Cargo.lock"],
+      "commands": [
+        ["{python}", "rust/scripts/prepare_release.py", "{version}"],
+        ["just", "-f", "rust/Justfile", "lock"]
+      ],
+      "checks": [["{python}", "rust/scripts/package_qa.py"]],
+      "message": "chore: release Rust {version}"
+    }
+  ],
+  "name": "Slugline for Rust",
+  "repository": "nielsmadan/slugline",
+  "workflow": "release-rust.yml",
+  "success_message": "the slugline crate on crates.io and a Rust GitHub release"
+}

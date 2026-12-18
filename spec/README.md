@@ -1,0 +1,133 @@
+# Shared conformance fixtures
+
+Portable, synthetic fixtures that every Slugline implementation must pass live under `spec/fixtures/`.
+They cover all seven agents, entry origins, byte-offset tail reads and diagnostics. Keep fixture bytes
+portable and never add real transcripts.
+
+Rust runs them in `rust/tests/conformance.rs`. Every `.json` file in `spec/fixtures/` is executed and
+the directory may hold nothing else. With `SLUGLINE_REQUIRE_FIXTURES=1` a missing directory fails
+the run instead of skipping it.
+
+## Model
+
+Results serialize as JSON with snake_case field names and enum values. `schema_version` is 1.
+
+- `Session`: `key` (`{agent, id}`), `title`, `title_origin` (`native` or `derived`),
+  `source_updated_at`, `cwd`, `branch`, `started_at`, `updated_at`, `parent`, `source`, `archived`.
+  Timestamps are Unix milliseconds.
+- `Entry`: `session`, `index`, `source_id`, `timestamp`, `timestamp_raw`, `role`, `kind`
+  (`message`, `tool` or `meta`), `origin`, `subtype`, `tool_name`, `automated`, `text`,
+  `searchable` (`text`, `tool_result` or `duplicate`).
+- `Diagnostic`: `agent`, `source`, `code`, `message`.
+
+Every discovery, listing, lookup and read reports its diagnostics and whether it is complete; an
+incomplete result never looks like a complete one.
+
+### Entry origins
+
+`origin` says who produced an entry:
+
+| Origin | Meaning |
+| --- | --- |
+| `human` | Text a person typed. |
+| `assistant` | Model output, including reasoning. |
+| `tool_call` | A tool invocation. |
+| `tool_result` | A tool's output. |
+| `system` | Harness-injected text: reminders, meta records, compaction summaries, task notifications, prompts of non-interactive runs. |
+| `command` | A slash command (`subtype: "slash_command"`) or local command output (`subtype: "command_output"`). |
+| `peer` | Text delivered by another session, channel or plugin. |
+| `subagent` | A prompt to a subagent session. |
+| `unknown` | None of the above. |
+
+A reader maps an origin it does not know, or a missing `origin`, to `unknown`, so new origins can be
+added within schema version 1.
+
+User message text is split at wrapper tags that start a block (the start of the text, a line
+outside a fenced code block, or right after another wrapper): `<system-reminder>` becomes a `meta`
+`system` entry, `<local-command-stdout>`, `<local-command-stderr>`, `<bash-stdout>` and
+`<bash-stderr>` become `meta` `command` entries, and adjacent `<command-name>`,
+`<command-message>` and `<command-args>` become one `command` message. Unclosed tags, inline
+mentions and fenced code stay literal `human` text. Tool results are never split. A Codex user
+message that starts with `<environment_context>` or `<skill>` is one `meta` `system` entry with
+that subtype, and Codex `agent_*` event text (such as `agent_reasoning`) is `assistant`.
+`automated` is true for every `system`, `peer` and `subagent` entry and for command output, and for
+every entry of a subagent or non-interactive session.
+
+## Fixture format
+
+Each fixture is one JSON object:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | The model version the expectations use (1). |
+| `description` | What the fixture covers. |
+| `now_ms` | The discovery context's current time and the `now_ms` of tail reads. |
+| `mtime_ms` | The modification time given to every file and database the runner writes. |
+| `files` | Optional. Path relative to the home directory → contents (see below). |
+| `databases` | Optional. Path relative to the home directory → `{ "schema_sql": "...", "seed_sql": "..." }`. |
+| `cases` | The operations to run, in order, against the same home directory. |
+
+The runner creates an empty temporary home directory, writes `files`, then creates each database by
+running `schema_sql` and then `seed_sql` (if present) on a new SQLite database, closes it and sets
+the modification time of the database and any `-wal` or `-shm` file to `mtime_ms`. Store roots are
+the defaults resolved from that home with an empty environment, for example
+`.claude/projects`, `.codex/sessions`, `.codex/session_index.jsonl`, `.cursor/projects`,
+`.cursor/chats`, `.local/share/devin/cli/sessions.db`, `.factory/sessions`,
+`.local/share/opencode/opencode.db` and `.pi/agent/sessions`.
+
+A file's contents are either a string, written as UTF-8 exactly, or an array of lines, each
+followed by `\n`. A string line is written verbatim; any other JSON value is written as compact JSON
+(no insignificant whitespace, keys in fixture order, non-ASCII characters unescaped, `/` not
+escaped). Value lines must be encoded byte-exactly, because fixtures assert `next_offset`.
+
+### Cases
+
+Every case has a unique `name` and an `op`:
+
+| `op` | Fields | Actual value compared with `expect` |
+| --- | --- | --- |
+| `discover` | optional `agent` | `{sessions, diagnostics, advisories, complete_agents}` of discovering one agent or all; each session is `{key, source}`, sorted by key. |
+| `list_sessions` | | The `SessionList`: `{schema_version, sessions, diagnostics, advisories, complete_agents}`, sessions sorted by key. |
+| `read_session` | `key` (`agent:id`) | The `SessionRead`: `{transcript, diagnostics, advisories, complete}`; `transcript` is `null` when the session was not found, else `{schema_version, session, entries, diagnostics, complete, recheck, next_offset}`. |
+| `tail_read` | `agent`, `path`, `steps` | Each step's `TailRead`: `{schema_version, session, entries, next_cursor, file_identity, diagnostics, complete, recheck}`. |
+
+`list_sessions` parses every discovered session; a session that fails to parse, parses incompletely
+or reports `recheck` removes its agent from `complete_agents` and adds a diagnostic (`code`
+`source_unavailable` or `session_changing` for those without their own). `read_session` discovers
+only the key's agent; `complete` is false when that discovery or the transcript is incomplete or
+the transcript reports `recheck` (which also adds a `session_changing` diagnostic), so a missing
+session is authoritative only when `complete` is true.
+
+A `tail_read` step reads `path` (relative to the home) with `read_from_offset`. Its fields:
+
+| Field | Meaning |
+| --- | --- |
+| `replace` | Optional contents written over the file first (in place, so its identity is kept). |
+| `append` | Optional contents appended next. Both set the file's modification time to `mtime_ms`. |
+| `cursor` | Optional `{offset, line, index, malformed}` (unchecked, see below); by default the previous successful step's `next_cursor`, or all zeros. |
+| `seed` | `"previous"` (default) uses the previous successful step's `session`; `null` passes none. A seed is ignored at offset 0. |
+| `expect` | The expected `TailRead`. Successful steps of one case must report the same `file_identity`. |
+| `error` | Instead of `expect`: the expected error code. |
+
+Error codes: `invalid_argument`, `resume_rejected`, `offset_out_of_bounds`, `io`, `json`, `time`,
+`sqlite`, `callback`. Offset reads reject Cursor, Devin, OpenCode and `.jsonl.zst` transcripts with
+`invalid_argument` before touching the file, reject an offset that does not follow a newline with
+`invalid_argument` and an offset past the end of the file with `offset_out_of_bounds`. A
+`next_cursor` also carries `file_identity` (`{dev, ino}`) and `prefix_digest`, the lowercase hex
+SHA-256 of the up to 4096 bytes before its offset. A read from a nonzero offset whose cursor has
+them fails with `resume_rejected` when the file is another file or those bytes changed; a cursor
+without them is not checked. An unterminated final line is left for the next read and sets
+`recheck`, however old the file. One that is not valid JSON in a file that is not recent (modified
+ten minutes or more before `now_ms`) also counts as malformed.
+
+### Matching
+
+`expect` is compared with the actual value's JSON:
+
+- An object matches when every key in `expect` is present in the actual object and matches; other
+  actual keys are ignored, so volatile fields such as `file_identity` and `entries[].session` are
+  left out of the fixtures.
+- An array matches element by element and must have the same length. Arrays under a
+  `diagnostics` or `advisories` key match in any order.
+- `{home}` in an expected string stands for the absolute home directory.
+- Other values must be equal; `null` must be present as `null`.

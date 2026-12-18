@@ -1,0 +1,6 @@
+target/
+.cache/
+*.swp
+.DS_Store
+/brief.md
+/docs/plans/
