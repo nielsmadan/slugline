@@ -76,6 +76,8 @@ dependencies:
         commit: 'sha1-0095974aee23a164162192d9346f176457395788'
         owner_id: 701154
         repo_id: 1418051787
+        uses:
+            - 'actions/setup-python@v7.1.0'
     'rust-lang/crates-io-auth-action@v1.0.6':
         ref: 'v1.0.6'
         commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
