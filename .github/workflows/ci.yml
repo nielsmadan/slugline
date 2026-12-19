@@ -35,7 +35,39 @@ jobs:
         with:
           workspaces: rust
       - name: Check
-        run: just check
+        run: just -f rust/Justfile check
+
+  python-check:
+    name: Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - uses: extractions/setup-just@v4.0.0
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: python/native
+      - name: Check
+        run: just -f python/Justfile check
+      - name: Check package
+        run: just -f python/Justfile check-package
 
   msrv:
     name: Rust MSRV 1.89
@@ -58,7 +90,7 @@ jobs:
         run: cargo test --all-targets --all-features
 
   package:
-    name: Package QA
+    name: Rust Package QA
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -76,7 +108,7 @@ jobs:
         with:
           workspaces: rust
       - name: Check package
-        run: just check-package
+        run: just -f rust/Justfile check-package
 
   workflows:
     name: Workflow lint

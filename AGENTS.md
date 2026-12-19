@@ -1,19 +1,24 @@
 # Slugline
 
 Slugline is a multi-language library project. Language implementations live in language directories
-(`rust/` today); shared formats and conformance fixtures live in `spec/`. Python and Swift bindings are
-not built yet.
+(`rust/` and `python/` today); shared formats and conformance fixtures live in `spec/`. Swift
+bindings are not built yet.
+
+`python/` is a PyO3 (`abi3-py311`) + `maturin` binding over `rust/`, not a port: changes to `rust/`
+must keep the Python checks green. Read `python/AGENTS.md` before changing Python code or tooling.
 
 ## Commands
 
-- `just check`: fmt, Clippy (`-D warnings`), all tests with fixtures required, rustdoc.
+- `just check`: runs `rust` checks (fmt, Clippy `-D warnings`, all tests with fixtures required,
+  rustdoc) and `python` checks (`maturin develop --locked`, Ruff format/lint, strict mypy,
+  `mypy.stubtest`, native Clippy `-D warnings`, pytest with fixtures required).
 - `just check-secrets`: gitleaks scan of the whole repository.
-- `just check-package`: package the crate and verify its contents.
-- `just release --dry-run` previews a release. Never release, tag or push unless asked.
+- `just check-package`: packages and verifies both the Rust crate and Python wheel.
+- `just release <rust|python> --dry-run` previews a release. Never release, tag or push unless asked.
 
 ## Invariants
 
-- The crate is stateless: no index, persistent cache or resume state. The only memo is a Codex
+- The core is stateless: no index, persistent cache or resume state. The only memo is a Codex
   reader's `session_index.jsonl`, keyed by its fingerprint and dropped with the reader.
 - Never silently drop coverage: return diagnostics and completeness on every result.
 - Never open an agent's SQLite database directly; copy it with its sidecars into a private temporary
@@ -45,5 +50,9 @@ not built yet.
   and `DiscoveryContext` are `#[non_exhaustive]`; unknown `EntryOrigin` values deserialize to
   `EntryOrigin::Unknown`. `SessionLookup` derives `Debug` and `Clone` only (it holds
   `Option<Arc<PrivateSnapshot>>`).
-- **Future language bindings:** Future `python/` and `swift/` implementations (plus root
-  `Package.swift` when Swift lands) must pass every fixture in `spec/fixtures/`.
+- **Python binding boundary:** `python/native/` wraps `rust/` via PyO3 (`abi3-py311`), keeping
+  `rust/` free of Python/FFI dependencies. Native I/O and JSON serialization run with the GIL
+  released (`py.detach`) inside `catch_unwind`. `RawSession` holds an opaque native handle to keep
+  SQLite `PrivateSnapshot` temp dirs alive and is process-bound (not picklable).
+- **Future language bindings:** Future `swift/` bindings (plus root `Package.swift` when Swift
+  lands) must pass every fixture in `spec/fixtures/`.

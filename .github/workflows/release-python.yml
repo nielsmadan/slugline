@@ -1,0 +1,303 @@
+name: Release Python
+
+on:
+  push:
+    tags: ["python-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated Python release tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: never
+  UV_CACHE_DIR: ${{ github.workspace }}/.cache/uv
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.cache/python
+  UV_TOOL_DIR: ${{ github.workspace }}/.cache/uv-tools
+  UV_TOOL_BIN_DIR: ${{ github.workspace }}/.cache/uv-bin
+  XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      release-commit: ${{ steps.identity.outputs.release-commit }}
+      version: ${{ steps.project.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - uses: nielsmadan/curtaincall@v2.4.0
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Validate annotated tag and ancestry
+        id: identity
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Release retries must run from main" >&2
+              exit 1
+            fi
+            RELEASE_COMMIT=$(curtains ci validate-tag --config python/scripts/release.json "$RELEASE_TAG")
+          else
+            RELEASE_COMMIT=$(curtains ci validate-tag --config python/scripts/release.json \
+              "$RELEASE_TAG" "$GITHUB_SHA")
+          fi
+          echo "release-commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out exact release source
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ steps.identity.outputs.release-commit }}
+          path: release-source
+
+      - name: Validate package metadata
+        id: project
+        working-directory: release-source
+        run: |
+          python3 - "$RELEASE_TAG" <<'PY' >> "$GITHUB_OUTPUT"
+          import sys, tomllib
+          tag = sys.argv[1]
+          prefix = "python-v"
+          if not tag.startswith(prefix):
+              raise SystemExit(f"unexpected tag: {tag}")
+          version = tag[len(prefix):]
+          py_ver = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+          rs_ver = tomllib.load(open("python/native/Cargo.toml", "rb"))["package"]["version"]
+          if py_ver != version or rs_ver != version:
+              raise SystemExit(f"version mismatch: tag={version}, pyproject={py_ver}, native={rs_ver}")
+          print(f"version={version}")
+          PY
+
+  build-sdist:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.release-commit }}
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+
+      - name: Build and verify sdist
+        run: |
+          cd python
+          uv sync --locked --no-install-project --group dev
+          .venv/bin/maturin sdist --manifest-path native/Cargo.toml --out dist
+          uv venv --python 3.11 .cache/sdist-venv
+          uv pip install --python .cache/sdist-venv/bin/python dist/*.tar.gz
+          .cache/sdist-venv/bin/python -c "import slugline; assert slugline.SCHEMA_VERSION == 1" 
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz
+          if-no-files-found: error
+
+  build-linux-wheels:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            native: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.release-commit }}
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+
+      - uses: extractions/setup-just@v4.0.0
+
+      - name: Run checks on native runner
+        if: matrix.native
+        run: just -f python/Justfile check
+
+      - name: Build manylinux2014 wheel
+        run: |
+          cd python
+          uv sync --locked --no-install-project --group dev
+          uv pip install --python .venv/bin/python ziglang==0.14.1
+          .venv/bin/maturin build --release --zig --compatibility manylinux2014 \
+            --target "${{ matrix.target }}" \
+            --manifest-path native/Cargo.toml \
+            --out dist --locked
+
+      - name: Verify wheel
+        run: |
+          if [ "${{ matrix.native }}" = "true" ]; then
+            python3 python/scripts/package_qa.py --dist python/dist --require-manylinux2014
+          else
+            python3 python/scripts/package_qa.py --dist python/dist --require-manylinux2014 --metadata-only
+          fi
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wheel-linux-${{ matrix.target }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+  build-macos-wheels:
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            native: true
+          - target: x86_64-apple-darwin
+            native: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.release-commit }}
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+
+      - uses: extractions/setup-just@v4.0.0
+
+      - name: Run checks on native runner
+        if: matrix.native
+        run: just -f python/Justfile check
+
+      - name: Build macOS wheel
+        run: |
+          cd python
+          uv sync --locked --no-install-project --group dev
+          .venv/bin/maturin build --release \
+            --target "${{ matrix.target }}" \
+            --manifest-path native/Cargo.toml \
+            --out dist --locked
+
+      - name: Verify wheel
+        run: |
+          if [ "${{ matrix.native }}" = "true" ]; then
+            python3 python/scripts/package_qa.py --dist python/dist
+          else
+            python3 python/scripts/package_qa.py --dist python/dist --metadata-only
+          fi
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wheel-macos-${{ matrix.target }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: [verify, build-sdist, build-linux-wheels, build-macos-wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/slugline
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+
+      - name: Publish distributions to PyPI
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple dist/*
+
+  publish-github-release:
+    needs: [verify, publish-pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.release-commit }}
+
+      - uses: nielsmadan/curtaincall@v2.4.0
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curtains ci publish \
+            --config python/scripts/release.json \
+            "$RELEASE_TAG" \
+            dist/*

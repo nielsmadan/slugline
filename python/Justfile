@@ -1,0 +1,34 @@
+python := if os() == "windows" { "python" } else { "python3" }
+
+default: check
+
+setup:
+    {{python}} scripts/check.py sync
+
+check:
+    {{python}} scripts/check.py check
+
+format:
+    {{python}} scripts/check.py format
+
+lint-static:
+    {{python}} scripts/check.py lint-static
+
+lint:
+    {{python}} scripts/check.py lint
+
+test:
+    {{python}} scripts/check.py test
+
+lock:
+    {{python}} scripts/check.py lock
+
+build:
+    {{python}} scripts/check.py build
+
+check-package:
+    {{python}} scripts/check.py check-package
+
+[positional-arguments]
+release *args:
+    @LEFTHOOK=0 curtains --config scripts/release.json "$@"

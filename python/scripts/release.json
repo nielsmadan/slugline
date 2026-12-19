@@ -1,0 +1,34 @@
+{
+  "branch": "main",
+  "initial_version": "0.1.0",
+  "sign": true,
+  "changelog": "python/CHANGELOG.md",
+  "tag_prefix": "python-v",
+  "history_paths": ["python", "rust", "spec", "rust-toolchain.toml"],
+  "preflight": [
+    ["just", "-f", "python/Justfile", "check"],
+    ["just", "check-workflow"]
+  ],
+  "tools": ["git", "just", "uv", "cargo"],
+  "stages": [
+    {
+      "files": [
+        "python/pyproject.toml",
+        "python/native/Cargo.toml",
+        "python/native/Cargo.lock",
+        "python/uv.lock"
+      ],
+      "commands": [
+        ["{python}", "python/scripts/prepare_release.py", "{version}"],
+        ["just", "-f", "python/Justfile", "lock"],
+        ["cargo", "update", "--manifest-path", "python/native/Cargo.toml", "--workspace"]
+      ],
+      "checks": [["just", "-f", "python/Justfile", "check-package"]],
+      "message": "chore: release Python {version}"
+    }
+  ],
+  "name": "Slugline for Python",
+  "repository": "nielsmadan/slugline",
+  "workflow": "release-python.yml",
+  "success_message": "slugline on PyPI and a Python GitHub release"
+}

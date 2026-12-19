@@ -12,12 +12,17 @@
   "tools": ["git", "just", "cargo"],
   "stages": [
     {
-      "files": ["rust/Cargo.toml", "rust/Cargo.lock"],
+      "files": [
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "python/native/Cargo.lock"
+      ],
       "commands": [
         ["{python}", "rust/scripts/prepare_release.py", "{version}"],
-        ["just", "-f", "rust/Justfile", "lock"]
+        ["just", "-f", "rust/Justfile", "lock"],
+        ["cargo", "update", "-p", "slugline", "--manifest-path", "python/native/Cargo.toml"]
       ],
-      "checks": [["{python}", "rust/scripts/package_qa.py"]],
+      "checks": [["just", "-f", "rust/Justfile", "check-package"]],
       "message": "chore: release Rust {version}"
     }
   ],

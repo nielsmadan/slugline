@@ -2,5 +2,12 @@ target/
 .cache/
 *.swp
 .DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
 /brief.md
 /docs/plans/
+/python/.venv/
+/python/dist/
+/python/src/slugline/_native*.so
+/python/src/slugline/_native*.pyd

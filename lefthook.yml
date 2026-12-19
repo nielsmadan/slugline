@@ -1,14 +1,37 @@
 pre-commit:
   parallel: true
   commands:
-    format:
+    rust-format:
       glob: "*.rs"
       run: cargo fmt --manifest-path rust/Cargo.toml -- --check
-    clippy:
+    rust-clippy:
       glob: "*.rs"
       run: cargo clippy --manifest-path rust/Cargo.toml --all-targets --all-features -- -D warnings
+    python-static:
+      glob:
+        - "python/**"
+        - "spec/**"
+      run: just -f python/Justfile lint-static
 
 pre-push:
+  piped: true
   commands:
     rust-check:
+      priority: 1
+      glob:
+        - "rust/**"
+        - "spec/**"
+        - "rust-toolchain.toml"
+        - "Justfile"
+        - "lefthook.yml"
       run: curtains run -- just -f rust/Justfile check
+    python-check:
+      priority: 2
+      glob:
+        - "python/**"
+        - "rust/**"
+        - "spec/**"
+        - "rust-toolchain.toml"
+        - "Justfile"
+        - "lefthook.yml"
+      run: curtains run -- just -f python/Justfile check

@@ -4,7 +4,8 @@ Portable, synthetic fixtures that every Slugline implementation must pass live u
 They cover all seven agents, entry origins, byte-offset tail reads and diagnostics. Keep fixture bytes
 portable and never add real transcripts.
 
-Rust runs them in `rust/tests/conformance.rs`. Every `.json` file in `spec/fixtures/` is executed and
+Rust runs them in `rust/tests/conformance.rs` and Python runs them in
+`python/tests/test_conformance.py`. Every `.json` file in `spec/fixtures/` is executed and
 the directory may hold nothing else. With `SLUGLINE_REQUIRE_FIXTURES=1` a missing directory fails
 the run instead of skipping it.
 

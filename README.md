@@ -1,16 +1,18 @@
 # Slugline
 
-Slugline is a stateless, read-only Rust library that discovers and parses the local session stores of
-coding agents (Claude Code, Codex, Cursor, Devin, Droid, OpenCode, Pi) into one versioned model.
+Slugline is a stateless, read-only library (Rust core with Python bindings) that discovers and
+parses the local session stores of coding agents (Claude Code, Codex, Cursor, Devin, Droid,
+OpenCode, Pi) into one versioned model.
 
 ## Layout
 
-- `rust/`: the `slugline` crate.
+- `rust/`: the `slugline` Rust crate.
+- `python/`: the `slugline` Python package (PyO3 `abi3-py311` + `maturin` binding over `rust/`).
 - `spec/`: shared conformance fixtures and their documentation.
 
 ## Design
 
-- Stateless: no index, persistent cache or resume state lives in the crate; callers keep their own.
+- Stateless: no index, persistent cache or resume state lives in the library; callers keep their own.
   The only memo is a Codex reader's parsed `session_index.jsonl`, reused while the file's
   fingerprint is unchanged and dropped with the reader.
 - Versioned model: `SCHEMA_VERSION` is 1. Entries carry a fine-grained `EntryOrigin` and the
@@ -34,16 +36,19 @@ Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time,
   `TailCursor`, and the cursor to resume from. Pass the previous read's session as the seed. The
   cursor records the file's identity and a digest of the bytes before its offset, so a replaced or
   rewritten transcript fails with `ResumeRejected` instead of returning the wrong entries; read it
-  again from `TailCursor::default()`.
+  again from an initial `TailCursor`.
 
-The lower-level `sources` module exposes each agent's reader and the hooks callers use to keep their
-own caches. `spec/README.md` documents the JSON model and the conformance fixtures.
+In Rust, the lower-level `sources` module exposes each agent's reader and the hooks callers use to
+keep their own caches. See [`python/README.md`](python/README.md) for Python usage and
+[`spec/README.md`](spec/README.md) for the JSON model and conformance fixtures.
 
 ## Checks
 
 ```sh
 just check
+just check-package
 ```
 
-`just check` runs formatting, Clippy (pedantic and nursery, warnings denied), all tests and rustdoc.
+`just check` runs both Rust checks (formatting, Clippy pedantic/nursery, all tests, rustdoc) and
+Python checks (`maturin develop`, Ruff, strict mypy, `mypy.stubtest`, native Clippy, pytest).
 `just check-secrets` needs `gitleaks`.
