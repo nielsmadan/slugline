@@ -32,6 +32,8 @@
       {"type":"thinking_level_change","id":"different-branch","parentId":null,"thinkingLevel":"low"},
       {"type":"message","id":"assistant-event","parentId":"thinking","timestamp":"2026-12-21T00:01:00Z","message":{"role":"assistant","timestamp":1797811140000,"model":"pi-requested","responseModel":"pi-actual","provider":"pi-provider","providerThinkingLevel":"native-high","usage":{"input":0,"output":10,"cacheRead":13,"cacheWrite":7,"cacheWrite1h":5,"reasoning":4,"imageOutput":0,"totalTokens":30,"cost":{"total":0.01}},"content":"TRANSCRIPT_CANARY"}},
       {"type":"usage","id":"cache-event","timestamp":"2026-12-21T00:02:00Z","provider":"pi-provider","model":"pi-actual","usage":{"cacheWrite":3},"note":"TRANSCRIPT_CANARY"},
+      {"type":"message","id":"legacy-envelope-time","timestamp":"2026-12-21T00:02:00Z","message":{"role":"assistant","usage":{"input":1}}},
+      {"type":"message","id":"legacy-no-time","message":{"role":"assistant","usage":{"output":1}}},
       {"type":"compaction","id":"compaction-event","tokensBefore":444,"usage":{"input":-1,"output":2},"summary":"TRANSCRIPT_CANARY"},
       "malformed TRANSCRIPT_CANARY"
     ],
@@ -62,12 +64,14 @@
       {"session":{"agent":"codex","id":"thread-X"},"source":"{home}/codex/archived_sessions/rollout-2026-12-19T23-58-00-33333333-3333-4333-8333-333333333333.jsonl","kind":"cumulative","record_line":2,"counts":{"input_tokens":120}},
       {"session":{"agent":"pi","id":"Shared-ID"},"record_line":4,"native_field":"pi_message_usage","native_event_id":"assistant-event","timestamp_ms":1797811140000,"record_timestamp_ms":1797811260000,"model":"pi-actual","provider":"pi-provider","effort":"high","provider_effort":"native-high","cwd":"/synthetic/pi","counts":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":13,"cache_write_input_tokens":7,"cache_write_1h_input_tokens":5,"reasoning_output_tokens":4,"image_output_tokens":0,"total_tokens":30}},
       {"native_field":"pi_usage_entry","native_event_id":"cache-event","timestamp_ms":1797811320000,"effort":null,"counts":{"cache_write_input_tokens":3}},
+      {"native_field":"pi_message_usage","native_event_id":"legacy-envelope-time","kind":"incremental","timestamp_ms":1797811320000,"record_timestamp_ms":1797811320000,"counts":{"input_tokens":1}},
+      {"native_field":"pi_message_usage","native_event_id":"legacy-no-time","kind":"incremental","timestamp_ms":null,"record_timestamp_ms":null,"counts":{"output_tokens":1}},
       {"native_field":"pi_compaction_usage","timestamp_ms":null,"model":null,"provider":null,"counts":{"input_tokens":null,"output_tokens":2,"total_tokens":null}}
     ],
     "coverage": [
       {"agent":"claude","root":"{home}/claude","complete":true,"diagnostics":[]},
       {"agent":"codex","root":"{home}/codex","complete":true,"diagnostics":[]},
-      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":6},{"code":"malformed_record","record_line":7},{"code":"incomplete_record","record_line":2}]},
+      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":8},{"code":"malformed_record","record_line":9},{"code":"incomplete_record","record_line":2}]},
       {"agent":"opencode","complete":false,"diagnostics":[{"code":"unsupported_harness","source":null,"record_line":null}]},
       {"agent":"claude","complete":false,"diagnostics":[{"code":"mixed_or_unknown","source":null,"record_line":null}]},
       {"agent":"codex","complete":false,"diagnostics":[{"code":"excluded","source":null,"record_line":null}]}
