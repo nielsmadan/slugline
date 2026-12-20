@@ -42,6 +42,11 @@ In Rust, the lower-level `sources` module exposes each agent's reader and the ho
 keep their own caches. See [`python/README.md`](python/README.md) for Python usage and
 [`spec/README.md`](spec/README.md) for the JSON model and conformance fixtures.
 
+For native token observations, use the separate `slugline.usage.read_usage` Python API or
+`slugline::usage::read_usage` in Rust. It requires explicit source admission before discovery and
+returns raw usage facts plus coverage, not transcripts or daily totals. See the
+[usage contract](spec/usage/README.md) for supported formats and counter semantics.
+
 ## Checks
 
 ```sh

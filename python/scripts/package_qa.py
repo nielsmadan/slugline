@@ -19,6 +19,9 @@ import json
 import tempfile
 from pathlib import Path
 import slugline
+from slugline.usage import (
+    UsageAdmission, UsageCode, UsageCounterScope, UsageKind, UsageRead, UsageSource, read_usage,
+)
 
 assert slugline.SCHEMA_VERSION == 1
 assert slugline.TAIL_CHECK_BYTES == 4096
@@ -53,6 +56,40 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [e.origin for e in read.transcript.entries] == [slugline.EntryOrigin.HUMAN]
     tail = slugline.read_from_offset(slugline.Agent.CLAUDE, transcript, now_ms=1_786_400_000_000)
     assert len(tail.entries) == 1
+
+    codex = home.resolve() / "codex"
+    log = (codex / "sessions/2026/12/20" /
+           "rollout-2026-12-20T23-58-00-11111111-1111-4111-8111-111111111111.jsonl")
+    log.parent.mkdir(parents=True)
+    rows = [{"type": "session_meta", "payload": {"id": "exact-id"}}]
+    for seconds, observed in [(0, 100), (1, 3)]:
+        rows.append({
+            "type": "event_msg",
+            "timestamp": f"2026-12-20T23:59:0{seconds}Z",
+            "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": {"input_tokens": observed, "cached_input_tokens": 0}},
+            },
+        })
+    log.write_text("".join(json.dumps(row) + "\\n" for row in rows), encoding="utf-8")
+    usage: UsageRead = read_usage(
+        [UsageSource(slugline.Agent.CODEX, codex, UsageAdmission.EXCLUSIVE)]
+    )
+    assert usage.complete
+    assert [fact.counts.input_tokens for fact in usage.facts] == [100, 3]
+    assert [fact.record_line for fact in usage.facts] == [2, 3]
+    assert [fact.session.id for fact in usage.facts] == ["exact-id", "exact-id"]
+    assert usage.facts[0].counts.cache_read_input_tokens == 0
+    assert usage.facts[0].counts.output_tokens is None
+    assert usage.facts[0].kind is UsageKind.CUMULATIVE
+    series = usage.facts[0].counter_series
+    assert series is not None and series.scope is UsageCounterScope.REPORTED_SESSION_IN_SOURCE
+    assert series == usage.facts[1].counter_series
+    refused = read_usage(
+        [UsageSource(slugline.Agent.CODEX, codex, UsageAdmission.MIXED_OR_UNKNOWN)]
+    )
+    assert refused.facts == () and not refused.complete
+    assert refused.coverage[0].diagnostics[0].code is UsageCode.MIXED_OR_UNKNOWN
 """
 
 
@@ -81,6 +118,7 @@ def _check_wheel(wheel: Path, *, require_manylinux2014: bool) -> None:
             "slugline/_native.pyi",
             "slugline/models.py",
             "slugline/errors.py",
+            "slugline/usage.py",
         }
         missing = sorted(required - names)
         if missing:

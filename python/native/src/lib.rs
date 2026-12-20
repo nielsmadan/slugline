@@ -307,6 +307,16 @@ fn read_from_offset(
     })
 }
 
+#[pyfunction]
+fn read_usage(py: Python<'_>, sources_json: String) -> PyResult<String> {
+    run_detached(py, move || {
+        let sources: Vec<slugline::usage::UsageSource> = serde_json::from_str(&sources_json)
+            .map_err(|_| Error::InvalidArgument("invalid usage source specification".into()))?;
+        to_json(&slugline::usage::read_usage(&sources))
+            .map_err(|_| Error::InvalidArgument("usage result could not be serialized".into()))
+    })
+}
+
 #[pymodule(name = "_native")]
 fn native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", py.get_type::<NativeError>())?;
@@ -321,5 +331,6 @@ fn native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_session, module)?)?;
     module.add_function(wrap_pyfunction!(read_raw, module)?)?;
     module.add_function(wrap_pyfunction!(read_from_offset, module)?)?;
+    module.add_function(wrap_pyfunction!(read_usage, module)?)?;
     Ok(())
 }

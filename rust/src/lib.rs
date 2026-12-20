@@ -7,6 +7,7 @@ mod model;
 pub(crate) mod origin;
 mod roots;
 pub mod sources;
+pub mod usage;
 
 pub use api::{
     SessionList, SessionLookup, SessionRead, SessionTranscript, TAIL_CHECK_BYTES, TailCursor,

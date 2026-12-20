@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,35 @@ from slugline import (
     read_session,
     resolve_roots,
 )
+from slugline.usage import UsageAdmission, UsageKind, UsageSource, read_usage
+
+
+def test_native_usage_fixture(tmp_path: Path) -> None:
+    path = Path(__file__).resolve().parents[2] / "spec" / "usage" / "native.json"
+    if not path.is_file() and "SLUGLINE_REQUIRE_FIXTURES" not in os.environ:
+        pytest.skip("shared usage fixture is not installed")
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    root = tmp_path.resolve()
+    for relative, content in fixture["files"].items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(_content_bytes(content))
+    result = read_usage(
+        UsageSource(
+            Agent(source["agent"]), root / source["root"], UsageAdmission(source["admission"])
+        )
+        for source in fixture["sources"]
+    )
+    encoded = json.dumps(asdict(result), default=str)
+    assert _matches(fixture["expect"], json.loads(encoded), str(root), "usage") is None
+    assert "TRANSCRIPT_CANARY" not in encoded
+    cumulative = [fact for fact in result.facts if fact.kind is UsageKind.CUMULATIVE]
+    first, second, decrease, archived = cumulative
+    assert first.counter_series is not None
+    assert second.counter_series == decrease.counter_series == first.counter_series
+    assert len({first.counter_series, archived.counter_series}) == 2
+    assert [fact.counts.input_tokens for fact in cumulative] == [120, 150, 8, 120]
+
 
 REQUIRED = frozenset(
     {
