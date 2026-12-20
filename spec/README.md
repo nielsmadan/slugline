@@ -9,6 +9,8 @@ Rust runs them in `rust/tests/conformance.rs` and Python runs them in
 the directory may hold nothing else. With `SLUGLINE_REQUIRE_FIXTURES=1` a missing directory fails
 the run instead of skipping it.
 
+The separate [native usage contract and shared fixture](usage/README.md) live under `spec/usage/`.
+
 ## Model
 
 Results serialize as JSON with snake_case field names and enum values. `schema_version` is 1.

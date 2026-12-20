@@ -1,0 +1,429 @@
+use super::{
+    UsageCode, UsageCounterScope, UsageCounts, UsageCoverage, UsageFact, UsageField, UsageKind,
+};
+use crate::{Agent, SessionKey, Timestamp};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
+
+const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.is_empty())
+}
+
+fn owned(value: &Value) -> Option<String> {
+    text(value).map(str::to_owned)
+}
+
+fn first<'a>(value: &'a Value, fallback: &'a Value) -> Option<&'a str> {
+    text(value).or_else(|| text(fallback))
+}
+
+fn timestamp(value: &Value, numeric: bool) -> Option<Timestamp> {
+    if numeric {
+        value.as_i64()
+    } else {
+        text(value)?
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(jiff::Timestamp::as_millisecond)
+    }
+}
+
+impl UsageCounts {
+    fn parse(agent: Agent, value: &Value) -> (Self, bool) {
+        let mut valid = value.is_object()
+            && (agent != Agent::Claude
+                || value["cache_creation"].is_object()
+                || value["cache_creation"].is_null());
+        let mut count = |field: &Value| {
+            let number = field.as_u64();
+            valid &= number.is_some() || field.is_null();
+            number
+        };
+        let counts = match agent {
+            Agent::Claude => Self {
+                input_tokens: count(&value["input_tokens"]),
+                output_tokens: count(&value["output_tokens"]),
+                cache_read_input_tokens: count(&value["cache_read_input_tokens"]),
+                cache_write_input_tokens: count(&value["cache_creation_input_tokens"]),
+                cache_write_5m_input_tokens: count(
+                    &value["cache_creation"]["ephemeral_5m_input_tokens"],
+                ),
+                cache_write_1h_input_tokens: count(
+                    &value["cache_creation"]["ephemeral_1h_input_tokens"],
+                ),
+                ..Self::default()
+            },
+            Agent::Codex => Self {
+                input_tokens: count(&value["input_tokens"]),
+                output_tokens: count(&value["output_tokens"]),
+                cache_read_input_tokens: count(&value["cached_input_tokens"]),
+                cache_write_input_tokens: count(&value["cache_write_input_tokens"]),
+                reasoning_output_tokens: count(&value["reasoning_output_tokens"]),
+                total_tokens: count(&value["total_tokens"]),
+                ..Self::default()
+            },
+            Agent::Pi => Self {
+                input_tokens: count(&value["input"]),
+                output_tokens: count(&value["output"]),
+                cache_read_input_tokens: count(&value["cacheRead"]),
+                cache_write_input_tokens: count(&value["cacheWrite"]),
+                cache_write_1h_input_tokens: count(&value["cacheWrite1h"]),
+                reasoning_output_tokens: count(&value["reasoning"]),
+                image_output_tokens: count(&value["imageOutput"]),
+                total_tokens: count(&value["totalTokens"]),
+                ..Self::default()
+            },
+            _ => Self::default(),
+        };
+        (counts, valid)
+    }
+}
+
+#[derive(Default)]
+struct Meta {
+    cwd: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Observation<'a> {
+    usage: &'a Value,
+    timestamp: &'a Value,
+    numeric_time: bool,
+    field: UsageField,
+    event_id: Option<&'a str>,
+    cwd: Option<&'a str>,
+    model: Option<&'a str>,
+    provider: Option<&'a str>,
+    effort: Option<&'a str>,
+    provider_effort: Option<&'a str>,
+}
+
+struct Reader<'a> {
+    agent: Agent,
+    path: &'a Path,
+    claude_subagent: bool,
+    session_id: Option<String>,
+    discard_file: bool,
+    meta: Meta,
+    pi_efforts: HashMap<String, String>,
+    facts: Vec<UsageFact>,
+    coverage: &'a mut UsageCoverage,
+}
+
+impl Reader<'_> {
+    fn note(&mut self, code: UsageCode, line: Option<u64>) {
+        self.coverage.note(code, Some(self.path), line);
+    }
+
+    fn identity(&mut self, id: Option<&str>, line: u64) {
+        if let Some(id) = id {
+            if self
+                .session_id
+                .as_deref()
+                .is_none_or(|previous| previous == id)
+            {
+                self.session_id.get_or_insert_with(|| id.to_owned());
+            } else {
+                self.discard_file = true;
+                self.note(UsageCode::UnsupportedFormat, Some(line));
+            }
+        }
+    }
+
+    fn emit(&mut self, observation: Observation<'_>, envelope_time: &Value, line: u64) {
+        if observation.usage.is_null() {
+            self.note(UsageCode::MissingUsage, Some(line));
+            return;
+        }
+        let (counts, valid) = UsageCounts::parse(self.agent, observation.usage);
+        let empty = counts == UsageCounts::default();
+        if !valid || empty {
+            self.note(UsageCode::InvalidUsage, Some(line));
+        }
+        if empty {
+            return;
+        }
+        let Some(id) = self.session_id.clone() else {
+            self.note(UsageCode::MissingSessionId, Some(line));
+            return;
+        };
+        let timestamp_ms = timestamp(observation.timestamp, observation.numeric_time);
+        let record_timestamp_ms = timestamp(envelope_time, false);
+        if timestamp_ms.is_none() && !observation.timestamp.is_null()
+            || record_timestamp_ms.is_none() && !envelope_time.is_null()
+        {
+            self.note(UsageCode::InvalidTimestamp, Some(line));
+        }
+        let cumulative = observation.field == UsageField::CodexTotalTokenUsage;
+        self.facts.push(UsageFact {
+            session: SessionKey {
+                agent: self.agent,
+                id,
+            },
+            source: self.path.to_path_buf(),
+            record_line: line,
+            timestamp_ms,
+            record_timestamp_ms,
+            kind: if cumulative {
+                UsageKind::Cumulative
+            } else {
+                UsageKind::Incremental
+            },
+            counter_scope: cumulative.then_some(UsageCounterScope::ReportedSessionInSource),
+            native_field: observation.field,
+            native_event_id: observation.event_id.map(str::to_owned),
+            counts,
+            cwd: observation
+                .cwd
+                .map(str::to_owned)
+                .or_else(|| self.meta.cwd.clone()),
+            model: observation
+                .model
+                .map(str::to_owned)
+                .or_else(|| self.meta.model.clone()),
+            provider: observation
+                .provider
+                .map(str::to_owned)
+                .or_else(|| self.meta.provider.clone()),
+            effort: observation
+                .effort
+                .map(str::to_owned)
+                .or_else(|| self.meta.effort.clone()),
+            provider_effort: observation.provider_effort.map(str::to_owned),
+        });
+    }
+
+    fn claude(&mut self, record: &Value, line: u64) {
+        let child = self.claude_subagent || record["isSidechain"] == true;
+        let key = if child { "agentId" } else { "sessionId" };
+        self.identity(text(&record[key]), line);
+        if let Some(cwd) = owned(&record["cwd"]) {
+            self.meta.cwd = Some(cwd);
+        }
+        if record["type"] != "assistant" {
+            return;
+        }
+        let message = &record["message"];
+        if child && !self.claude_subagent && text(&record[key]).is_none() {
+            self.note(UsageCode::MissingSessionId, Some(line));
+            return;
+        }
+        self.emit(
+            Observation {
+                usage: &message["usage"],
+                timestamp: &record["timestamp"],
+                numeric_time: false,
+                field: UsageField::ClaudeMessageUsage,
+                event_id: text(&message["id"]),
+                cwd: None,
+                model: text(&message["model"]),
+                provider: None,
+                effort: None,
+                provider_effort: None,
+            },
+            &record["timestamp"],
+            line,
+        );
+    }
+
+    fn codex(&mut self, record: &Value, line: u64) {
+        let payload = &record["payload"];
+        match text(&record["type"]) {
+            Some("session_meta") => {
+                self.identity(first(&payload["id"], &payload["session_id"]), line);
+                self.meta = Meta {
+                    cwd: owned(&payload["cwd"]),
+                    provider: owned(&payload["model_provider"]),
+                    ..Meta::default()
+                };
+            }
+            Some("turn_context") => {
+                if let Some(cwd) = owned(&payload["cwd"]) {
+                    self.meta.cwd = Some(cwd);
+                }
+                self.meta.model = owned(&payload["model"]);
+                self.meta.effort = owned(&payload["effort"]);
+            }
+            Some("event_msg") if payload["type"] == "token_count" => {
+                let info = &payload["info"];
+                if info.is_null() {
+                    return;
+                }
+                let mut found = false;
+                for (key, field) in [
+                    ("last_token_usage", UsageField::CodexLastTokenUsage),
+                    ("total_token_usage", UsageField::CodexTotalTokenUsage),
+                ] {
+                    if !info[key].is_null() {
+                        found = true;
+                        self.emit(
+                            Observation {
+                                usage: &info[key],
+                                timestamp: &record["timestamp"],
+                                numeric_time: false,
+                                field,
+                                event_id: None,
+                                cwd: None,
+                                model: None,
+                                provider: None,
+                                effort: None,
+                                provider_effort: None,
+                            },
+                            &record["timestamp"],
+                            line,
+                        );
+                    }
+                }
+                if !found {
+                    self.note(UsageCode::InvalidUsage, Some(line));
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn pi(&mut self, record: &Value, line: u64) {
+        let kind = text(&record["type"]);
+        if kind == Some("session") {
+            if !record["version"].is_null() && !matches!(record["version"].as_u64(), Some(1..=3)) {
+                self.discard_file = true;
+                self.note(UsageCode::UnsupportedFormat, Some(line));
+                return;
+            }
+            self.identity(text(&record["id"]), line);
+            self.meta.cwd = owned(&record["cwd"]);
+            return;
+        }
+        let effort = if kind == Some("thinking_level_change") {
+            owned(&record["thinkingLevel"])
+        } else {
+            text(&record["parentId"])
+                .and_then(|id| self.pi_efforts.get(id))
+                .cloned()
+        };
+        if let (Some(id), Some(effort)) = (text(&record["id"]), &effort) {
+            self.pi_efforts.insert(id.to_owned(), effort.clone());
+        }
+        let message = &record["message"];
+        let (field, data) = match kind {
+            Some("message") if message["role"] == "assistant" => {
+                (UsageField::PiMessageUsage, message)
+            }
+            Some("message") if message["role"] == "toolResult" && !message["usage"].is_null() => {
+                (UsageField::PiToolResultUsage, message)
+            }
+            Some("usage") => (UsageField::PiUsageEntry, record),
+            Some("compaction") if !record["usage"].is_null() => {
+                (UsageField::PiCompactionUsage, record)
+            }
+            Some("branch_summary") if !record["usage"].is_null() => {
+                (UsageField::PiBranchSummaryUsage, record)
+            }
+            _ => return,
+        };
+        let numeric_time = field == UsageField::PiMessageUsage && !data["timestamp"].is_null();
+        self.emit(
+            Observation {
+                usage: &data["usage"],
+                timestamp: if numeric_time {
+                    &data["timestamp"]
+                } else {
+                    &record["timestamp"]
+                },
+                numeric_time,
+                field,
+                event_id: text(&record["id"]),
+                cwd: None,
+                model: first(&data["responseModel"], &data["model"]),
+                provider: text(&data["provider"]),
+                effort: text(&data["thinkingLevel"]).or_else(|| {
+                    (field == UsageField::PiMessageUsage)
+                        .then_some(effort.as_deref())
+                        .flatten()
+                }),
+                provider_effort: text(&data["providerThinkingLevel"]),
+            },
+            &record["timestamp"],
+            line,
+        );
+    }
+
+    fn consume(mut self, file: &File) -> Vec<UsageFact> {
+        let mut reader = BufReader::new(file);
+        let mut buffer = Vec::new();
+        for line in 1.. {
+            buffer.clear();
+            match reader
+                .by_ref()
+                .take(MAX_RECORD_BYTES + 1)
+                .read_until(b'\n', &mut buffer)
+            {
+                Ok(0) => break,
+                Ok(size) if size as u64 <= MAX_RECORD_BYTES && buffer.ends_with(b"\n") => (),
+                Ok(_) => {
+                    self.note(UsageCode::IncompleteRecord, Some(line));
+                    break;
+                }
+                Err(_) => {
+                    self.note(UsageCode::SourceUnavailable, Some(line));
+                    break;
+                }
+            }
+            if buffer.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let record = match serde_json::from_slice::<Value>(&buffer) {
+                Ok(value) if value.is_object() => value,
+                _ => {
+                    self.note(UsageCode::MalformedRecord, Some(line));
+                    self.meta = Meta::default();
+                    continue;
+                }
+            };
+            match self.agent {
+                Agent::Claude => self.claude(&record, line),
+                Agent::Codex => self.codex(&record, line),
+                Agent::Pi => self.pi(&record, line),
+                _ => unreachable!(),
+            }
+            if self.discard_file {
+                return Vec::new();
+            }
+        }
+        if self.session_id.is_none() {
+            self.note(UsageCode::MissingSessionId, None);
+        }
+        self.facts
+    }
+}
+
+pub(super) fn read(
+    file: &File,
+    agent: Agent,
+    path: &Path,
+    claude_subagent: bool,
+    coverage: &mut UsageCoverage,
+) -> Vec<UsageFact> {
+    Reader {
+        agent,
+        path,
+        claude_subagent,
+        session_id: None,
+        discard_file: false,
+        meta: Meta::default(),
+        pi_efforts: HashMap::new(),
+        facts: Vec::new(),
+        coverage,
+    }
+    .consume(file)
+}

@@ -1,0 +1,244 @@
+//! Read token observations from explicitly admitted native session stores.
+
+mod files;
+mod records;
+
+use crate::{Agent, SessionKey, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageAdmission {
+    Exclusive,
+    Excluded,
+    MixedOrUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSource {
+    pub agent: Agent,
+    pub root: PathBuf,
+    pub admission: UsageAdmission,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageKind {
+    Incremental,
+    Cumulative,
+    WholeSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCounterScope {
+    ReportedSessionInSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageField {
+    ClaudeMessageUsage,
+    CodexLastTokenUsage,
+    CodexTotalTokenUsage,
+    PiMessageUsage,
+    PiUsageEntry,
+    PiCompactionUsage,
+    PiBranchSummaryUsage,
+    PiToolResultUsage,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct UsageCounts {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub cache_write_5m_input_tokens: Option<u64>,
+    pub cache_write_1h_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+    pub image_output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageFact {
+    pub session: SessionKey,
+    pub source: PathBuf,
+    pub record_line: u64,
+    pub timestamp_ms: Option<Timestamp>,
+    pub record_timestamp_ms: Option<Timestamp>,
+    pub kind: UsageKind,
+    pub counter_scope: Option<UsageCounterScope>,
+    pub native_field: UsageField,
+    pub native_event_id: Option<String>,
+    pub counts: UsageCounts,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub effort: Option<String>,
+    pub provider_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCode {
+    Excluded,
+    MixedOrUnknown,
+    ConflictingAdmission,
+    InvalidRoot,
+    UnsupportedHarness,
+    UnsupportedFormat,
+    SourceUnavailable,
+    UnsafePath,
+    SourceChanged,
+    MalformedRecord,
+    IncompleteRecord,
+    MissingSessionId,
+    MissingUsage,
+    InvalidUsage,
+    InvalidTimestamp,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageDiagnostic {
+    pub code: UsageCode,
+    pub source: Option<PathBuf>,
+    pub record_line: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageCoverage {
+    pub agent: Agent,
+    pub root: PathBuf,
+    pub complete: bool,
+    pub diagnostics: Vec<UsageDiagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageRead {
+    pub facts: Vec<UsageFact>,
+    pub coverage: Vec<UsageCoverage>,
+    pub complete: bool,
+}
+
+impl UsageCoverage {
+    fn note(&mut self, code: UsageCode, source: Option<&Path>, record_line: Option<u64>) {
+        self.complete = false;
+        self.diagnostics.push(UsageDiagnostic {
+            code,
+            source: source.map(Path::to_path_buf),
+            record_line,
+        });
+    }
+}
+
+fn valid_root(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && path.to_str().is_some_and(|s| !s.contains('\0'))
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+}
+
+fn refusal(input: &UsageSource, has_refusal: bool) -> Option<UsageCode> {
+    match input.admission {
+        UsageAdmission::Excluded => return Some(UsageCode::Excluded),
+        UsageAdmission::MixedOrUnknown => return Some(UsageCode::MixedOrUnknown),
+        UsageAdmission::Exclusive => (),
+    }
+    if has_refusal {
+        return Some(UsageCode::ConflictingAdmission);
+    }
+    if !valid_root(&input.root) {
+        return Some(UsageCode::InvalidRoot);
+    }
+    if !matches!(input.agent, Agent::Claude | Agent::Codex | Agent::Pi) {
+        return Some(UsageCode::UnsupportedHarness);
+    }
+    None
+}
+
+/// Reads usage from externally attested exclusive roots. Any refusal blocks all filesystem access.
+/// This cannot detect refused homes omitted by the caller.
+pub fn read_usage(sources: &[UsageSource]) -> UsageRead {
+    read(sources, &mut |_, _| {})
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    OpenRoot,
+    Discover,
+    OpenContent,
+}
+
+type Observe<'a> = dyn FnMut(Access, &Path) + 'a;
+
+fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
+    let mut facts = Vec::new();
+    // Distinct spellings can alias physically even without symlinks.
+    let has_refusal = sources
+        .iter()
+        .any(|source| source.admission != UsageAdmission::Exclusive);
+    let (mut coverage, admitted): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .map(|input| {
+            let mut coverage = UsageCoverage {
+                agent: input.agent,
+                root: input.root.to_string_lossy().into_owned().into(),
+                complete: true,
+                diagnostics: Vec::new(),
+            };
+            let root = if let Some(code) = refusal(input, has_refusal) {
+                coverage.note(code, None, None);
+                None
+            } else {
+                match files::prepare(&input.root, observe) {
+                    Ok(root) => Some(root),
+                    Err(code) => {
+                        coverage.note(code, Some(&input.root), None);
+                        None
+                    }
+                }
+            };
+            (coverage, root)
+        })
+        .unzip();
+    let conflicts: Vec<_> = admitted
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            entry.as_ref().is_some_and(|root| {
+                admitted.iter().enumerate().any(|(other, candidate)| {
+                    index != other
+                        && candidate
+                            .as_ref()
+                            .is_some_and(|candidate| root.overlaps(candidate))
+                })
+            })
+        })
+        .collect();
+    for (((input, coverage), admitted), conflict) in sources
+        .iter()
+        .zip(&mut coverage)
+        .zip(admitted)
+        .zip(conflicts)
+    {
+        if conflict {
+            coverage.note(UsageCode::ConflictingAdmission, None, None);
+        } else if let Some(root) = admitted {
+            files::read(input, root, coverage, &mut facts, observe);
+        }
+    }
+    let complete = coverage.iter().all(|source| source.complete);
+    UsageRead {
+        facts,
+        coverage,
+        complete,
+    }
+}
+
+#[cfg(test)]
+mod tests;

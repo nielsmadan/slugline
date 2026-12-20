@@ -1,0 +1,122 @@
+# Native token observations
+
+Python: `slugline.usage.read_usage(Iterable[UsageSource]) -> UsageRead`. Rust:
+`slugline::usage::read_usage(&[UsageSource]) -> UsageRead`. Each result carries facts and coverage
+per requested source, in source request order. The library does not choose roots, aggregate, price,
+filter dates, or join sessions.
+
+## Admission and coverage
+
+Each source specifies an agent, an absolute physical root, and one of three required admissions:
+
+| Admission | Meaning |
+| --- | --- |
+| `EXCLUSIVE` | Trusted configuration established that the entire root is free of excluded lineage, including copies, forks and inherited content. |
+| `EXCLUDED` | The caller excluded the root. |
+| `MIXED_OR_UNKNOWN` | The caller could not establish safe lineage for the whole root before reading. |
+
+Use physical paths from trusted configuration, not symlink aliases, volume aliases, paths supplied by
+a transcript, or arbitrary parent directories. The attestation must cover the real filesystem scope,
+including any alternate names and writers that can move records into the scope during a read. The
+reader does not authenticate that attestation. If provenance can only be established by opening
+records, refuse the **entire harness home** as `MIXED_OR_UNKNOWN`, including metadata, archives
+and child stores; do not try to admit particular files or subdirectories in that home.
+
+Submit related requests together. If any declaration is `EXCLUDED` or `MIXED_OR_UNKNOWN`, the
+whole batch yields no facts. Every `EXCLUSIVE` input in it reports `CONFLICTING_ADMISSION`.
+Distinct paths can address the same storage without symlinks, and the reader does not resolve,
+stat, or open refused paths to prove separation. **An exclusive-only call cannot detect omitted
+refused homes.** Splitting a batch is not evidence of separation. Use an exclusive-only call only
+when trusted provenance already establishes which physical roots are safe.
+
+For eligible exclusive inputs in one batch, the reader compares device and inode identities from
+held root and parent directory descriptors before discovery. If two inputs point to the same
+physical root or one appears in the other's ancestry, both report `CONFLICTING_ADMISSION` and
+neither is scanned. Disjoint admitted inputs can still yield facts. This check is not a substitute
+for provenance covering mount aliases and shared or copied content.
+
+There is no ambient home, environment or transcript-based root lookup. Root and child components
+are opened without following symlinks; candidate files must be single-link regular files. Do not
+mount other shares into an admitted tree. Directory traversal rejects device changes below the
+admitted root.
+
+Exclusion and unsupported-harness decisions occur before filesystem access. Covered layouts are:
+
+| Harness | Explicit root | Plain JSONL read |
+| --- | --- | --- |
+| Claude Code | `projects` directory | `<project>/<uuid>.jsonl`, `<project>/<uuid>/subagents/agent-<hex>.jsonl`. |
+| Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl` and `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`. |
+| Pi | Pi sessions directory | `<time>_<uuid>.jsonl` at the root, in project directories, and in a project's `subagents/` directory. Pi session versions 1–3 and legacy headers without a version. |
+
+Roots that use custom layouts outside this table are not covered. The reader does not open a shared
+archive, Codex's title index, companion metadata, database files, or SQLite sidecars; it stages no
+copies. `UNSUPPORTED_FORMAT` covers known unsupported candidates such as compressed JSONL. Cursor's
+transcript and companion metadata/database combination, Devin's `sessions.db` nodes, and OpenCode's
+`opencode.db` or legacy stores are not handled by this usage reader. Droid's `usage` record in the
+transcript fixture does not establish a native bucket definition or counter scope, so Droid is also
+unsupported. These four agents report `UNSUPPORTED_HARNESS` without opening any path.
+
+`complete` is true only when all requested sources have complete coverage for the supported scope.
+A coverage row with diagnostics is incomplete even if it yielded some facts. Unsupported sources,
+invalid counters, malformed or unfinished records, missing identity, unsafe paths and observed file
+changes are explicit. Diagnostics contain codes, paths and line numbers, never transcript text or
+raw parser errors. An assistant record with absent or null `usage` reports `MISSING_USAGE` and
+emits no fact. A present non-null value of the wrong shape, invalid bucket, or no recognized
+count reports `INVALID_USAGE`; valid counts in a partially malformed object are kept. Both
+codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
+from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,
+summaries, or prices.
+
+## Interpreting facts
+
+- `session` is the exact native identifier scoped by `Agent`. File names are never the ID fallback.
+  Codex uses the thread ID if provided, not the root session ID. Claude subagent records use their
+  `agentId`, not the containing session's ID. Pi uses the session header ID.
+- `record_line` is the one-based physical JSONL line (blank and malformed lines count). Facts
+  follow native line order **within a file**. There is no global chronological order across files.
+  On a Codex line with both channels, `last_token_usage` precedes `total_token_usage` in the result.
+- `timestamp_ms` is the native usage event time in Unix milliseconds. For Pi assistant messages it
+  is the native request-start time if present; `record_timestamp_ms` separately preserves envelope
+  time. Elsewhere the event and envelope times coincide when given. Neither mtime nor session
+  activity supplies a missing event time. No timestamp or bucket is made up.
+- `native_field` distinguishes the persisted channels. Claude assistant `message.usage` and Pi
+  assistant, tool-result, explicit usage, compaction and branch-summary usage are incremental-shaped
+  observations. An ID such as Claude's `message.id` or Pi's entry `id` is carried as `native_event_id`
+  where present. Claude can write separate assistant blocks for one response with the same
+  `message.id` and repeated or differing `message.usage` observations. Treat each as a raw block,
+  not as an independent request to sum. Copies across files/branches may repeat it again.
+  Codex `last_token_usage` can likewise repeat across token-count events. The reader keeps all
+  observations and does not choose which to count.
+- Codex `total_token_usage` is `CUMULATIVE`. In Python, `counter_series` groups by `(session,
+  source, counter_scope)`; `counter_scope` is `REPORTED_SESSION_IN_SOURCE`. A group identifies
+  observations from one file, not a continuity guarantee or a reset epoch. No initial baseline is
+  assumed. `WHOLE_SESSION` is reserved for native untimed whole-session totals; none of the covered
+  fields is such a total. A missing time does not convert an incremental record into a lifetime total.
+- `cwd`, `model`, `provider`, `effort` and `provider_effort` are optional native context. Codex turn
+  settings describe the context at the observation, not the attribution of the cumulative total.
+  Pi keeps configured thinking level (including when linked through a native parent entry) separate
+  from provider-native thinking level, and prefers the native response model when present.
+- Counters are not uniformly disjoint. Codex cached input is included in input and reasoning in
+  output; Claude input excludes cache reads and writes. Claude cache-retention buckets split cache
+  writes; Pi's 1h cache-write count is a subset of cache writes, and reasoning and image counts are
+  subsets of output. Pi tracks cached input separately from `input`. Use native totals as reported;
+  never reconstruct them by summing named buckets or add cumulative and incremental channels.
+
+### Example for a daily consumer
+
+In `native.json`, Codex thread `thread-X` reports cumulative input of 120 at line 3
+(December 20, 23:59 UTC), 150 at line 7 (December 21, 00:01 UTC), and 8 at line 11
+(00:02 UTC), all in one file. It also reports a separate native `last_token_usage` input of 12
+at line 7. The reader yields precisely those raw facts, not increments of 120, 30 and 8. The first
+observation has no baseline, and the decrease does not establish its cause. An archived file also
+reports 120 for `thread-X`; it is a separate counter series, not a baseline or an additional charge.
+
+## Conformance
+
+`native.json` is synthetic. `files` maps relative fixture paths to JSONL row arrays or verbatim text;
+`sources` lists one batch relative to the fixture root; `refused_sources` is a second batch with
+refusal declarations. `expect` and `expect_refused` match object subsets with exact array order
+and length; `{home}` stands for the temporary root. Both Rust and Python run the fixture.
+Rust's boundary tests record native filesystem access and cover both directions of parent/child
+and macOS Data volume alias overlap, sidecars, links, a path swap, and unsupported formats. All
+content used by these tests is synthetic.

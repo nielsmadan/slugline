@@ -420,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "rusqlite",
+ "rustix",
  "ruzstd",
  "serde",
  "serde_json",
