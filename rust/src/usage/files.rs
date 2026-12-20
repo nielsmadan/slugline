@@ -121,6 +121,52 @@ fn same_inode(a: &Stat, b: &Stat) -> bool {
     (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 }
 
+struct Directory {
+    fd: OwnedFd,
+    stat: Stat,
+}
+
+impl Directory {
+    fn new(fd: OwnedFd) -> Result<Self, UsageCode> {
+        let stat = fs::fstat(&fd).map_err(directory_error)?;
+        Ok(Self { fd, stat })
+    }
+}
+
+pub(super) struct AdmittedRoot {
+    root: Directory,
+    ancestors: Vec<Directory>,
+}
+
+impl AdmittedRoot {
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other) || other.contains(self)
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        std::iter::once(&other.root)
+            .chain(&other.ancestors)
+            .any(|directory| same_inode(&self.root.stat, &directory.stat))
+    }
+}
+
+pub(super) fn prepare(path: &Path, observe: &mut Observe<'_>) -> Result<AdmittedRoot, UsageCode> {
+    observe(Access::OpenRoot, path);
+    let root = Directory::new(open_root(path)?)?;
+    let mut ancestors = Vec::new();
+    loop {
+        let child = ancestors.last().unwrap_or(&root);
+        let parent = Directory::new(
+            fs::openat(&child.fd, "..", DIR_FLAGS, Mode::empty()).map_err(directory_error)?,
+        )?;
+        if same_inode(&child.stat, &parent.stat) {
+            break;
+        }
+        ancestors.push(parent);
+    }
+    Ok(AdmittedRoot { root, ancestors })
+}
+
 fn open_file(
     parent: &OwnedFd,
     name: &str,
@@ -268,6 +314,7 @@ impl Walk<'_, '_> {
 
 pub(super) fn read(
     input: &UsageSource,
+    admitted: AdmittedRoot,
     coverage: &mut UsageCoverage,
     facts: &mut Vec<UsageFact>,
     observe: &mut Observe<'_>,
@@ -279,20 +326,13 @@ pub(super) fn read(
         observe,
     };
     let root = &input.root;
-    (walk.observe)(Access::OpenRoot, root);
-    let fd = match open_root(root) {
-        Ok(fd) => fd,
-        Err(code) => return walk.note(code, root),
-    };
-    let Ok(base) = fs::fstat(&fd) else {
-        return walk.note(UsageCode::SourceUnavailable, root);
-    };
+    let Directory { fd, stat } = admitted.root;
     match input.agent {
-        Agent::Claude => walk.dir(&fd, &base, root, Layout::ClaudeRoot),
-        Agent::Pi => walk.dir(&fd, &base, root, Layout::PiRoot),
+        Agent::Claude => walk.dir(&fd, &stat, root, Layout::ClaudeRoot),
+        Agent::Pi => walk.dir(&fd, &stat, root, Layout::PiRoot),
         Agent::Codex => {
-            walk.codex_store(&fd, &base, root, "sessions", Layout::CodexLive(0));
-            walk.codex_store(&fd, &base, root, "archived_sessions", Layout::CodexArchived);
+            walk.codex_store(&fd, &stat, root, "sessions", Layout::CodexLive(0));
+            walk.codex_store(&fd, &stat, root, "archived_sessions", Layout::CodexArchived);
         }
         _ => walk.note(UsageCode::UnsupportedHarness, root),
     }

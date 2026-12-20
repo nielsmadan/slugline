@@ -25,10 +25,15 @@ and child stores; do not try to admit particular files or subdirectories in that
 Submit related requests together. If any declaration is `EXCLUDED` or `MIXED_OR_UNKNOWN`, the
 whole batch yields no facts. Every `EXCLUSIVE` input in it reports `CONFLICTING_ADMISSION`.
 Distinct paths can address the same storage without symlinks, and the reader does not resolve,
-stat, or open refused paths to prove separation. Splitting a batch is not evidence that roots are
-separate. Use an exclusive-only call only when trusted provenance already establishes which
-physical roots are safe. Apparent ancestor/descendant overlaps among exclusive inputs are also
-refused.
+stat, or open refused paths to prove separation. **An exclusive-only call cannot detect omitted
+refused homes.** Splitting a batch is not evidence of separation. Use an exclusive-only call only
+when trusted provenance already establishes which physical roots are safe.
+
+For eligible exclusive inputs in one batch, the reader compares device and inode identities from
+held root and parent directory descriptors before discovery. If two inputs point to the same
+physical root or one appears in the other's ancestry, both report `CONFLICTING_ADMISSION` and
+neither is scanned. Disjoint admitted inputs can still yield facts. This check is not a substitute
+for provenance covering mount aliases and shared or copied content.
 
 There is no ambient home, environment or transcript-based root lookup. Root and child components
 are opened without following symlinks; candidate files must be single-link regular files. Do not

@@ -58,7 +58,9 @@ for coverage in report.coverage:
 Use `EXCLUSIVE` only if everything eligible under that physical root has acceptable, externally
 verified lineage. Mark a mixed or unknown home `MIXED_OR_UNKNOWN`, without trying to admit
 its children. Any batch containing an excluded or mixed/unknown source performs no filesystem
-access and yields incomplete coverage. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
+access and yields incomplete coverage. **An exclusive-only call cannot detect omitted refused
+homes.** If two exclusive roots physically overlap, both are reported as incomplete and skipped
+before discovery. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
 for root layouts, incomplete coverage, and the distinction between an observation and a billable
 increment.
 

@@ -159,6 +159,61 @@ fn a_refusal_covers_parent_and_child_in_both_directions() {
     assert_conflict(&home, &child);
 }
 
+fn assert_admitted_overlap(a: &Path, b: &Path, unrelated: &Path) {
+    for (first, second) in [(a, b), (b, a)] {
+        let inputs = [first, second, unrelated].map(|root| UsageSource {
+            agent: Agent::Codex,
+            root: root.to_path_buf(),
+            admission: UsageAdmission::Exclusive,
+        });
+        let (result, access) = probe(&inputs);
+        assert_eq!(
+            access[..3],
+            [
+                (Access::OpenRoot, first.to_path_buf()),
+                (Access::OpenRoot, second.to_path_buf()),
+                (Access::OpenRoot, unrelated.to_path_buf()),
+            ]
+        );
+        assert!(
+            access[3..]
+                .iter()
+                .all(|(_, path)| path.starts_with(unrelated))
+        );
+        assert_eq!(result.facts.len(), 1);
+        assert!(result.facts[0].source.starts_with(unrelated));
+        assert!(result.coverage[2].complete);
+        let reasons: Vec<_> = result.coverage[..2]
+            .iter()
+            .map(|report| report.diagnostics[0].code)
+            .collect();
+        assert_eq!(reasons, [UsageCode::ConflictingAdmission; 2]);
+        assert!(!result.complete);
+    }
+}
+
+#[test]
+fn exclusive_ancestor_and_descendant_are_refused_before_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let suffix = format!("sessions/2026/12/20/{ROLLOUT}");
+    for prefix in ["parent", "parent/child", "unrelated"] {
+        file(&home, format!("{prefix}/{suffix}"), CONTENT);
+    }
+    let parent = home.join("parent");
+    let child = parent.join("child");
+    let unrelated = home.join("unrelated");
+    assert_admitted_overlap(&parent, &child, &unrelated);
+    let inputs = [&parent, &unrelated].map(|root| UsageSource {
+        agent: Agent::Codex,
+        root: root.clone(),
+        admission: UsageAdmission::Exclusive,
+    });
+    let (result, _) = probe(&inputs);
+    assert!(result.complete);
+    assert_eq!(result.facts.len(), 2);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn an_apfs_data_volume_alias_cannot_hide_a_refused_root() {
@@ -187,6 +242,16 @@ fn an_apfs_data_volume_alias_cannot_hide_a_refused_root() {
     assert_conflict(&alias, &root);
     assert_conflict(&alias, &home);
     assert_conflict(&home, &alias);
+
+    let unrelated_dir = tempfile::tempdir().unwrap();
+    let unrelated = unrelated_dir.path().canonicalize().unwrap();
+    file(
+        &unrelated,
+        format!("sessions/2026/12/20/{ROLLOUT}"),
+        CONTENT,
+    );
+    assert_admitted_overlap(&root, &alias, &unrelated);
+    assert_admitted_overlap(&home, &alias, &unrelated);
 }
 
 #[test]

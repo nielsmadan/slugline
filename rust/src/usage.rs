@@ -143,30 +143,7 @@ fn valid_root(path: &Path) -> bool {
             .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
 }
 
-fn possibly_overlap(left: &Path, right: &Path) -> bool {
-    if !valid_root(right) {
-        return true;
-    }
-    for (a, b) in left.iter().zip(right.iter()) {
-        if a == b {
-            continue;
-        }
-        let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else {
-            return true;
-        };
-        // On case-insensitive or normalization-insensitive filesystems, ambiguity is a refusal.
-        if !a.is_ascii() || !b.is_ascii() {
-            return true;
-        }
-        if !a.eq_ignore_ascii_case(b) {
-            return false;
-        }
-    }
-    true
-}
-
-fn refusal(sources: &[UsageSource], index: usize, has_refusal: bool) -> Option<UsageCode> {
-    let input = &sources[index];
+fn refusal(input: &UsageSource, has_refusal: bool) -> Option<UsageCode> {
     match input.admission {
         UsageAdmission::Excluded => return Some(UsageCode::Excluded),
         UsageAdmission::MixedOrUnknown => return Some(UsageCode::MixedOrUnknown),
@@ -178,21 +155,14 @@ fn refusal(sources: &[UsageSource], index: usize, has_refusal: bool) -> Option<U
     if !valid_root(&input.root) {
         return Some(UsageCode::InvalidRoot);
     }
-    if sources
-        .iter()
-        .enumerate()
-        .any(|(i, other)| i != index && possibly_overlap(&input.root, &other.root))
-    {
-        return Some(UsageCode::ConflictingAdmission);
-    }
     if !matches!(input.agent, Agent::Claude | Agent::Codex | Agent::Pi) {
         return Some(UsageCode::UnsupportedHarness);
     }
     None
 }
 
-/// The caller must attest that the entire root is exclusive using external, trusted provenance.
-/// A batch containing any excluded or uncertain root yields no facts and performs no filesystem access.
+/// Reads usage from externally attested exclusive roots. Any refusal blocks all filesystem access.
+/// This cannot detect refused homes omitted by the caller.
 pub fn read_usage(sources: &[UsageSource]) -> UsageRead {
     read(sources, &mut |_, _| {})
 }
@@ -212,24 +182,56 @@ fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
     let has_refusal = sources
         .iter()
         .any(|source| source.admission != UsageAdmission::Exclusive);
-    let coverage: Vec<_> = sources
+    let (mut coverage, admitted): (Vec<_>, Vec<_>) = sources
         .iter()
-        .enumerate()
-        .map(|(index, input)| {
+        .map(|input| {
             let mut coverage = UsageCoverage {
                 agent: input.agent,
                 root: input.root.to_string_lossy().into_owned().into(),
                 complete: true,
                 diagnostics: Vec::new(),
             };
-            if let Some(code) = refusal(sources, index, has_refusal) {
+            let root = if let Some(code) = refusal(input, has_refusal) {
                 coverage.note(code, None, None);
+                None
             } else {
-                files::read(input, &mut coverage, &mut facts, observe);
-            }
-            coverage
+                match files::prepare(&input.root, observe) {
+                    Ok(root) => Some(root),
+                    Err(code) => {
+                        coverage.note(code, Some(&input.root), None);
+                        None
+                    }
+                }
+            };
+            (coverage, root)
+        })
+        .unzip();
+    let conflicts: Vec<_> = admitted
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            entry.as_ref().is_some_and(|root| {
+                admitted.iter().enumerate().any(|(other, candidate)| {
+                    index != other
+                        && candidate
+                            .as_ref()
+                            .is_some_and(|candidate| root.overlaps(candidate))
+                })
+            })
         })
         .collect();
+    for (((input, coverage), admitted), conflict) in sources
+        .iter()
+        .zip(&mut coverage)
+        .zip(admitted)
+        .zip(conflicts)
+    {
+        if conflict {
+            coverage.note(UsageCode::ConflictingAdmission, None, None);
+        } else if let Some(root) = admitted {
+            files::read(input, root, coverage, &mut facts, observe);
+        }
+    }
     let complete = coverage.iter().all(|source| source.complete);
     UsageRead {
         facts,
