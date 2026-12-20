@@ -25,7 +25,7 @@ from slugline import (
     read_session,
     resolve_roots,
 )
-from slugline.usage import UsageAdmission, UsageKind, UsageSource, read_usage
+from slugline.usage import UsageAdmission, UsageKind, UsageRead, UsageSource, read_usage
 
 
 def test_native_usage_fixture(tmp_path: Path) -> None:
@@ -38,15 +38,21 @@ def test_native_usage_fixture(tmp_path: Path) -> None:
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(_content_bytes(content))
-    result = read_usage(
-        UsageSource(
-            Agent(source["agent"]), root / source["root"], UsageAdmission(source["admission"])
+
+    def check_batch(sources_key: str, expect_key: str) -> UsageRead:
+        result = read_usage(
+            UsageSource(
+                Agent(source["agent"]), root / source["root"], UsageAdmission(source["admission"])
+            )
+            for source in fixture[sources_key]
         )
-        for source in fixture["sources"]
-    )
-    encoded = json.dumps(asdict(result), default=str)
-    assert _matches(fixture["expect"], json.loads(encoded), str(root), "usage") is None
-    assert "TRANSCRIPT_CANARY" not in encoded
+        encoded = json.dumps(asdict(result), default=str)
+        assert _matches(fixture[expect_key], json.loads(encoded), str(root), "usage") is None
+        assert "TRANSCRIPT_CANARY" not in encoded
+        return result
+
+    check_batch("refused_sources", "expect_refused")
+    result = check_batch("sources", "expect")
     cumulative = [fact for fact in result.facts if fact.kind is UsageKind.CUMULATIVE]
     first, second, decrease, archived = cumulative
     assert first.counter_series is not None

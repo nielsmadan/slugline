@@ -47,7 +47,6 @@ from slugline.usage import UsageAdmission, UsageSource, read_usage
 # This example assumes trusted configuration already established exclusive provenance.
 report = read_usage([
     UsageSource(Agent.CODEX, Path("/trusted/isolated/codex"), UsageAdmission.EXCLUSIVE),
-    UsageSource(Agent.PI, Path("/trusted/shared/pi/sessions"), UsageAdmission.MIXED_OR_UNKNOWN),
 ])
 for fact in report.facts:
     print(fact.session, fact.kind, fact.timestamp_ms, fact.counts.input_tokens)
@@ -57,8 +56,9 @@ for coverage in report.coverage:
 ```
 
 Use `EXCLUSIVE` only if everything eligible under that physical root has acceptable, externally
-verified lineage. If the root is mixed or its lineage is unknown, refuse the entire scope before
-opening any records. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
+verified lineage. Mark a mixed or unknown home `MIXED_OR_UNKNOWN`, without trying to admit
+its children. Any batch containing an excluded or mixed/unknown source performs no filesystem
+access and yields incomplete coverage. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
 for root layouts, incomplete coverage, and the distinction between an observation and a billable
 increment.
 

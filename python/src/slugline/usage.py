@@ -68,6 +68,7 @@ class UsageCode(StrEnum):
     MALFORMED_RECORD = "malformed_record"
     INCOMPLETE_RECORD = "incomplete_record"
     MISSING_SESSION_ID = "missing_session_id"
+    MISSING_USAGE = "missing_usage"
     INVALID_USAGE = "invalid_usage"
     INVALID_TIMESTAMP = "invalid_timestamp"
 

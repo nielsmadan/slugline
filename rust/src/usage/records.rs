@@ -37,7 +37,10 @@ fn timestamp(value: &Value, numeric: bool) -> Option<Timestamp> {
 
 impl UsageCounts {
     fn parse(agent: Agent, value: &Value) -> (Self, bool) {
-        let mut valid = value.is_object();
+        let mut valid = value.is_object()
+            && (agent != Agent::Claude
+                || value["cache_creation"].is_object()
+                || value["cache_creation"].is_null());
         let mut count = |field: &Value| {
             let number = field.as_u64();
             valid &= number.is_some() || field.is_null();
@@ -138,6 +141,10 @@ impl Reader<'_> {
     }
 
     fn emit(&mut self, observation: Observation<'_>, envelope_time: &Value, line: u64) {
+        if observation.usage.is_null() {
+            self.note(UsageCode::MissingUsage, Some(line));
+            return;
+        }
         let (counts, valid) = UsageCounts::parse(self.agent, observation.usage);
         let empty = counts == UsageCounts::default();
         if !valid || empty {

@@ -85,11 +85,13 @@ with tempfile.TemporaryDirectory() as tmp:
     series = usage.facts[0].counter_series
     assert series is not None and series.scope is UsageCounterScope.REPORTED_SESSION_IN_SOURCE
     assert series == usage.facts[1].counter_series
-    refused = read_usage(
-        [UsageSource(slugline.Agent.CODEX, codex, UsageAdmission.MIXED_OR_UNKNOWN)]
-    )
+    refused = read_usage([
+        UsageSource(slugline.Agent.CODEX, codex, UsageAdmission.EXCLUSIVE),
+        UsageSource(slugline.Agent.PI, home / "shared", UsageAdmission.MIXED_OR_UNKNOWN),
+    ])
     assert refused.facts == () and not refused.complete
-    assert refused.coverage[0].diagnostics[0].code is UsageCode.MIXED_OR_UNKNOWN
+    assert refused.coverage[0].diagnostics[0].code is UsageCode.CONFLICTING_ADMISSION
+    assert refused.coverage[1].diagnostics[0].code is UsageCode.MIXED_OR_UNKNOWN
 """
 
 

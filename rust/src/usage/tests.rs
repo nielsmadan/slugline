@@ -40,18 +40,20 @@ fn denied_homes_have_no_filesystem_access_even_with_valid_rollouts_and_sidecars(
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let relative_rollout = format!("sessions/2026/12/20/{ROLLOUT}");
-    let canaries = [
-        file(&home, format!("rejected/{relative_rollout}"), CONTENT),
-        file(&home, format!("mixed/{relative_rollout}"), CONTENT),
-        file(&home, "mixed/session_index.jsonl", CONTENT),
-        file(&home, "unsupported/sessions.db", CONTENT),
-        file(&home, "unsupported/sessions.db-wal", CONTENT),
-        file(&home, "unsupported/sessions.db-shm", CONTENT),
-    ];
+    for path in [
+        format!("rejected/{relative_rollout}"),
+        format!("mixed/{relative_rollout}"),
+        "mixed/session_index.jsonl".into(),
+        "unsupported/sessions.db".into(),
+        "unsupported/sessions.db-wal".into(),
+        "unsupported/sessions.db-shm".into(),
+    ] {
+        file(&home, path, CONTENT);
+    }
     let live = file(&home, format!("approved/{relative_rollout}"), CONTENT);
-    let index = file(&home, "approved/session_index.jsonl", CONTENT);
-    let sidecar = file(&home, format!("approved/{relative_rollout}-wal"), CONTENT);
-    let lookalike = file(
+    file(&home, "approved/session_index.jsonl", CONTENT);
+    file(&home, format!("approved/{relative_rollout}-wal"), CONTENT);
+    file(
         &home,
         "approved/sessions/2026/12/20/settings.jsonl",
         CONTENT,
@@ -73,7 +75,26 @@ fn denied_homes_have_no_filesystem_access_even_with_valid_rollouts_and_sidecars(
         ),
         source(Agent::Codex, &home, "approved", UsageAdmission::Exclusive),
     ];
-    let (result, access) = probe(&sources);
+    let (refused, access) = probe(&sources);
+    assert_eq!(access, []);
+    assert!(refused.facts.is_empty());
+    let codes: Vec<_> = refused
+        .coverage
+        .iter()
+        .map(|report| report.diagnostics[0].code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            UsageCode::Excluded,
+            UsageCode::MixedOrUnknown,
+            UsageCode::ConflictingAdmission,
+            UsageCode::ConflictingAdmission,
+            UsageCode::ConflictingAdmission,
+        ]
+    );
+
+    let (result, access) = probe(&sources[3..]);
     assert_eq!(result.facts[0].source, live);
     assert_eq!(result.facts[0].counts.input_tokens, Some(4));
     assert_eq!(result.facts.len(), 1);
@@ -95,17 +116,77 @@ fn denied_homes_have_no_filesystem_access_even_with_valid_rollouts_and_sidecars(
         .collect();
     assert_eq!(
         codes,
-        [
-            UsageCode::Excluded,
-            UsageCode::MixedOrUnknown,
-            UsageCode::ConflictingAdmission,
-            UsageCode::UnsupportedHarness,
-            UsageCode::UnsupportedFormat
-        ]
+        [UsageCode::UnsupportedHarness, UsageCode::UnsupportedFormat]
     );
-    for path in canaries.iter().chain([&index, &sidecar, &lookalike]) {
-        assert_eq!(fs::read_to_string(path).unwrap(), CONTENT);
+}
+
+fn assert_conflict(exclusive: &Path, refused: &Path) {
+    for admission in [UsageAdmission::Excluded, UsageAdmission::MixedOrUnknown] {
+        let inputs = [
+            UsageSource {
+                agent: Agent::Codex,
+                root: exclusive.to_path_buf(),
+                admission: UsageAdmission::Exclusive,
+            },
+            UsageSource {
+                agent: Agent::Codex,
+                root: refused.to_path_buf(),
+                admission,
+            },
+        ];
+        let (result, events) = probe(&inputs);
+        assert_eq!(events, []);
+        assert!(result.facts.is_empty());
+        assert!(!result.complete);
+        assert_eq!(
+            result.coverage[0].diagnostics[0].code,
+            UsageCode::ConflictingAdmission
+        );
     }
+}
+
+#[test]
+fn a_refusal_covers_parent_and_child_in_both_directions() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    file(
+        &home,
+        format!("codex/sessions/2026/12/20/{ROLLOUT}"),
+        CONTENT,
+    );
+    let child = home.join("codex");
+    assert_conflict(&child, &home);
+    assert_conflict(&home, &child);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_apfs_data_volume_alias_cannot_hide_a_refused_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    file(
+        &home,
+        format!("codex/sessions/2026/12/20/{ROLLOUT}"),
+        CONTENT,
+    );
+    let root = home.join("codex");
+    let alias = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+    assert_ne!(root, alias);
+    for spelling in [&root, &alias] {
+        let fixture = UsageSource {
+            agent: Agent::Codex,
+            root: spelling.clone(),
+            admission: UsageAdmission::Exclusive,
+        };
+        let (positive, events) = probe(&[fixture]);
+        assert!(positive.complete);
+        assert_eq!(positive.facts[0].session.id, "native-thread");
+        assert_eq!(events.last().unwrap().0, Access::OpenContent);
+    }
+    assert_conflict(&root, &alias);
+    assert_conflict(&alias, &root);
+    assert_conflict(&alias, &home);
+    assert_conflict(&home, &alias);
 }
 
 #[test]

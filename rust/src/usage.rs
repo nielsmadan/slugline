@@ -96,6 +96,7 @@ pub enum UsageCode {
     MalformedRecord,
     IncompleteRecord,
     MissingSessionId,
+    MissingUsage,
     InvalidUsage,
     InvalidTimestamp,
 }
@@ -164,12 +165,15 @@ fn possibly_overlap(left: &Path, right: &Path) -> bool {
     true
 }
 
-fn refusal(sources: &[UsageSource], index: usize) -> Option<UsageCode> {
+fn refusal(sources: &[UsageSource], index: usize, has_refusal: bool) -> Option<UsageCode> {
     let input = &sources[index];
     match input.admission {
         UsageAdmission::Excluded => return Some(UsageCode::Excluded),
         UsageAdmission::MixedOrUnknown => return Some(UsageCode::MixedOrUnknown),
         UsageAdmission::Exclusive => (),
+    }
+    if has_refusal {
+        return Some(UsageCode::ConflictingAdmission);
     }
     if !valid_root(&input.root) {
         return Some(UsageCode::InvalidRoot);
@@ -188,7 +192,7 @@ fn refusal(sources: &[UsageSource], index: usize) -> Option<UsageCode> {
 }
 
 /// The caller must attest that the entire root is exclusive using external, trusted provenance.
-/// Neither paths nor records can prove whether their contents have excluded lineage.
+/// A batch containing any excluded or uncertain root yields no facts and performs no filesystem access.
 pub fn read_usage(sources: &[UsageSource]) -> UsageRead {
     read(sources, &mut |_, _| {})
 }
@@ -204,6 +208,10 @@ type Observe<'a> = dyn FnMut(Access, &Path) + 'a;
 
 fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
     let mut facts = Vec::new();
+    // Distinct spellings can alias physically even without symlinks.
+    let has_refusal = sources
+        .iter()
+        .any(|source| source.admission != UsageAdmission::Exclusive);
     let coverage: Vec<_> = sources
         .iter()
         .enumerate()
@@ -214,7 +222,7 @@ fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
                 complete: true,
                 diagnostics: Vec::new(),
             };
-            if let Some(code) = refusal(sources, index) {
+            if let Some(code) = refusal(sources, index, has_refusal) {
                 coverage.note(code, None, None);
             } else {
                 files::read(input, &mut coverage, &mut facts, observe);

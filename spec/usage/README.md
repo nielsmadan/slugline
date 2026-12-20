@@ -18,14 +18,22 @@ Each source specifies an agent, an absolute physical root, and one of three requ
 Use physical paths from trusted configuration, not symlink aliases, volume aliases, paths supplied by
 a transcript, or arbitrary parent directories. The attestation must cover the real filesystem scope,
 including any alternate names and writers that can move records into the scope during a read. The
-reader does not authenticate that attestation; if provenance can only be established by opening
-records, mark the root `MIXED_OR_UNKNOWN`. Do not
-promote a child of a mixed home to `EXCLUSIVE` without separate trusted provenance. Submit all
-related requests together: overlapping inputs in the batch are refused, including ambiguous
-case/Unicode path comparisons. There is no ambient home, environment or transcript-based root
-lookup. Root and child components are opened without following symlinks; candidate files must be
-single-link regular files. Do not mount other shares into an admitted tree. Directory traversal
-rejects device changes below the admitted root.
+reader does not authenticate that attestation. If provenance can only be established by opening
+records, refuse the **entire harness home** as `MIXED_OR_UNKNOWN`, including metadata, archives
+and child stores; do not try to admit particular files or subdirectories in that home.
+
+Submit related requests together. If any declaration is `EXCLUDED` or `MIXED_OR_UNKNOWN`, the
+whole batch yields no facts. Every `EXCLUSIVE` input in it reports `CONFLICTING_ADMISSION`.
+Distinct paths can address the same storage without symlinks, and the reader does not resolve,
+stat, or open refused paths to prove separation. Splitting a batch is not evidence that roots are
+separate. Use an exclusive-only call only when trusted provenance already establishes which
+physical roots are safe. Apparent ancestor/descendant overlaps among exclusive inputs are also
+refused.
+
+There is no ambient home, environment or transcript-based root lookup. Root and child components
+are opened without following symlinks; candidate files must be single-link regular files. Do not
+mount other shares into an admitted tree. Directory traversal rejects device changes below the
+admitted root.
 
 Exclusion and unsupported-harness decisions occur before filesystem access. Covered layouts are:
 
@@ -47,9 +55,12 @@ unsupported. These four agents report `UNSUPPORTED_HARNESS` without opening any 
 A coverage row with diagnostics is incomplete even if it yielded some facts. Unsupported sources,
 invalid counters, malformed or unfinished records, missing identity, unsafe paths and observed file
 changes are explicit. Diagnostics contain codes, paths and line numbers, never transcript text or
-raw parser errors. Facts contain selected native metadata only, not titles, prompts, tool payloads,
-results, summaries, or prices. A missing bucket is `None`, distinct from a native zero; a clean
-store with no eligible usage rows is not evidence that every request had zero usage.
+raw parser errors. An assistant record with absent or null `usage` reports `MISSING_USAGE` and
+emits no fact. A present non-null value of the wrong shape, invalid bucket, or no recognized
+count reports `INVALID_USAGE`; valid counts in a partially malformed object are kept. Both
+codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
+from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,
+summaries, or prices.
 
 ## Interpreting facts
 
@@ -66,9 +77,11 @@ store with no eligible usage rows is not evidence that every request had zero us
 - `native_field` distinguishes the persisted channels. Claude assistant `message.usage` and Pi
   assistant, tool-result, explicit usage, compaction and branch-summary usage are incremental-shaped
   observations. An ID such as Claude's `message.id` or Pi's entry `id` is carried as `native_event_id`
-  where present. The same native operation can be serialized more than once (e.g. split Claude
-  messages), or copied across files/branches. Codex `last_token_usage` may be reported again in a
-  token-count event; it is not guaranteed to be a fresh transaction. This API never deduplicates.
+  where present. Claude can write separate assistant blocks for one response with the same
+  `message.id` and repeated or differing `message.usage` observations. Treat each as a raw block,
+  not as an independent request to sum. Copies across files/branches may repeat it again.
+  Codex `last_token_usage` can likewise repeat across token-count events. The reader keeps all
+  observations and does not choose which to count.
 - Codex `total_token_usage` is `CUMULATIVE`. In Python, `counter_series` groups by `(session,
   source, counter_scope)`; `counter_scope` is `REPORTED_SESSION_IN_SOURCE`. A group identifies
   observations from one file, not a continuity guarantee or a reset epoch. No initial baseline is
@@ -96,8 +109,9 @@ reports 120 for `thread-X`; it is a separate counter series, not a baseline or a
 ## Conformance
 
 `native.json` is synthetic. `files` maps relative fixture paths to JSONL row arrays or verbatim text;
-`sources` lists admitted/refused scopes relative to the fixture root. `expect` matches an object
-subset with exact array order and length, and `{home}` stands for the temporary root. The Rust and
-Python conformance suites both run it. Rust's boundary tests additionally instrument native
-filesystem entry points and test refusal, sidecars, links, an attempted path swap and unsupported
-formats without touching any real store.
+`sources` lists one batch relative to the fixture root; `refused_sources` is a second batch with
+refusal declarations. `expect` and `expect_refused` match object subsets with exact array order
+and length; `{home}` stands for the temporary root. Both Rust and Python run the fixture.
+Rust's boundary tests record native filesystem access and cover both directions of parent/child
+and macOS Data volume alias overlap, sidecars, links, a path swap, and unsupported formats. All
+content used by these tests is synthetic.
