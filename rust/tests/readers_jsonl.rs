@@ -1029,8 +1029,9 @@ fn resume_guard_and_seed_key_mismatches_are_rejected() {
     assert!(rejected(&base));
     fs::remove_file(path.with_extension("settings.json")).unwrap();
     let copy = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    fs::write(&path, &copy).unwrap();
+    let replacement = path.with_extension("replacement.jsonl");
+    fs::write(&replacement, &copy).unwrap();
+    fs::rename(&replacement, &path).unwrap();
     assert!(rejected(&base));
     let mut truncated = resume_options(&parse(source.as_ref(), &raw).0);
     let header = copy.iter().position(|b| *b == b'\n').unwrap() + 1;
