@@ -16,7 +16,7 @@ def scan(root, mode):
         and key not in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
     }
     with tempfile.TemporaryDirectory(prefix="slugline-secrets-") as directory:
-        temporary = Path(directory)
+        temporary = Path(directory).resolve()
         resolved = subprocess.run(
             ["betterleaks", "config", "show", "toml"],
             env=environment,

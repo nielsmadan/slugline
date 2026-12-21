@@ -64,12 +64,13 @@ class SecretScanTests(unittest.TestCase):
 
     def test_temp_directory_inside_worktree_keeps_untracked_siblings(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "repo"
-            root.mkdir()
+            checkout = Path(directory) / "repo"
+            checkout.mkdir()
+            root = checkout.resolve()
             subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=10)
             (root / "clean.txt").write_text("clean\n")
             self.assertEqual(scan(root, "worktree"), 0)
-            with patch("check_secrets.tempfile.tempdir", str(root)):
+            with patch("check_secrets.tempfile.tempdir", str(checkout)):
                 self.assertEqual(scan(root, "worktree"), 0)
                 token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
                 (root / "sibling.txt").write_text(token + "\n")
