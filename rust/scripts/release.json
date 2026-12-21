@@ -22,7 +22,7 @@
         ["just", "-f", "rust/Justfile", "lock"],
         ["cargo", "update", "-p", "slugline", "--manifest-path", "python/native/Cargo.toml"]
       ],
-      "checks": [["just", "-f", "rust/Justfile", "check-package"]],
+      "checks": [["{python}", "rust/scripts/package_qa.py"]],
       "message": "chore: release Rust {version}"
     }
   ],
