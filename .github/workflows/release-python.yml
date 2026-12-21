@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-python
+  cancel-in-progress: false
+
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: never
@@ -28,7 +32,6 @@ jobs:
     timeout-minutes: 30
     outputs:
       release-commit: ${{ steps.identity.outputs.release-commit }}
-      version: ${{ steps.project.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -157,6 +160,8 @@ jobs:
           enable-cache: false
 
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
 
       - name: Run checks on native runner
         if: matrix.native
@@ -221,6 +226,8 @@ jobs:
           enable-cache: false
 
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
 
       - name: Run checks on native runner
         if: matrix.native

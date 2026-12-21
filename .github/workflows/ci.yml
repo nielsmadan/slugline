@@ -31,6 +31,8 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: rust
@@ -61,6 +63,8 @@ jobs:
           version: "0.13.9"
           enable-cache: false
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: python/native
@@ -101,6 +105,8 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.11"
@@ -119,17 +125,19 @@ jobs:
         with:
           persist-credentials: false
       - uses: extractions/setup-just@v4.0.0
-      - name: Install pinned actionlint
+        with:
+          just-version: "1.59.0"
+      - name: Install pinned arbitre
         run: |
-          mkdir -p "$RUNNER_TEMP/actionlint"
+          mkdir -p "$RUNNER_TEMP/arbitre"
           curl --fail --silent --show-error --location \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
-            --output "$RUNNER_TEMP/actionlint/archive.tar.gz"
+            https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_amd64.tar.gz \
+            --output "$RUNNER_TEMP/arbitre/archive.tar.gz"
           printf '%s  %s\n' \
-            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
-            "$RUNNER_TEMP/actionlint/archive.tar.gz" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/actionlint/archive.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
-          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
+            158fc62366da34cf3461e2b606ca64026c62bbc1c85b2e4b97d31a64ed9a13e9 \
+            "$RUNNER_TEMP/arbitre/archive.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/arbitre/archive.tar.gz" -C "$RUNNER_TEMP/arbitre" arbitre
+          echo "$RUNNER_TEMP/arbitre" >> "$GITHUB_PATH"
       - name: Lint workflows
         run: just check-workflow
 
@@ -143,8 +151,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
       - name: Install gitleaks
         run: |
+          set -o pipefail
           mkdir -p "$RUNNER_TEMP/bin"
           curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz | tar -xz -C "$RUNNER_TEMP/bin" gitleaks
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

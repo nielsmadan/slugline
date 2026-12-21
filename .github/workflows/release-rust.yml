@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-rust
+  cancel-in-progress: false
+
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: never
@@ -85,6 +89,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
 
       - name: Run full release gates
         working-directory: release-source
@@ -204,10 +210,11 @@ jobs:
         working-directory: rust
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked --no-verify
+        run: cargo publish --locked --no-verify # arbitre ignore=use-trusted-publishing
 
       - name: Confirm crates.io serves the verified crate
         run: |
+          set -o pipefail
           expected=$(sha256sum "release-bundle/dist/slugline-${VERSION}.crate" | cut -d' ' -f1)
           published=$(curl --fail --silent --show-error --retry 5 --retry-delay 10 \
             --retry-all-errors --user-agent "$CRATES_USER_AGENT" "$CRATE_URL" \
@@ -220,6 +227,7 @@ jobs:
   publish-github:
     needs: [verify, publish-crates]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

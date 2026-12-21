@@ -24,7 +24,7 @@ check-secrets:
     just -f rust/Justfile check-secrets
 
 check-workflow:
-    actionlint
+    arbitre
 
 [positional-arguments]
 release component *args:
