@@ -304,8 +304,15 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.verify.outputs.release-commit }}
         run: |
-          curtains ci publish \
+          curtains ci notes \
             --config python/scripts/release.json \
             "$RELEASE_TAG" \
+            > "$RUNNER_TEMP/release-notes.md"
+          curtains ci publish \
+            --config python/scripts/release.json \
+            --not-latest \
+            "$RELEASE_TAG" "$RELEASE_COMMIT" \
+            --notes "$RUNNER_TEMP/release-notes.md" \
             dist/*
