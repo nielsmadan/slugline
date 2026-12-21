@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       release-commit: ${{ steps.identity.outputs.release-commit }}
+      version: ${{ steps.project.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -267,11 +268,37 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    outputs:
+      reused: ${{ steps.existing.outputs.reused }}
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
           path: dist
           merge-multiple: true
+
+      # Rebuilt native wheels are not byte-identical, so a retry must not re-upload files PyPI serves.
+      - name: Skip files PyPI already serves
+        id: existing
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.error, urllib.request
+          url = f"https://pypi.org/pypi/slugline/{os.environ['VERSION']}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  served = {f["filename"] for f in json.load(response)["urls"]}
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              served = set()
+          reused = sorted(p.name for p in pathlib.Path("dist").iterdir() if p.name in served)
+          for name in reused:
+              print(f"PyPI already serves {name}")
+              pathlib.Path("dist", name).unlink()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"reused={'true' if reused else 'false'}", file=output)
+          PY
 
       - uses: astral-sh/setup-uv@v10.4.0
         with:
@@ -279,7 +306,12 @@ jobs:
           enable-cache: false
 
       - name: Publish distributions to PyPI
-        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple dist/*
+        run: |
+          if compgen -G "dist/*" > /dev/null; then
+            uv publish --trusted-publishing always --check-url https://pypi.org/simple dist/*
+          else
+            echo "PyPI already serves every distribution"
+          fi
 
   publish-github-release:
     needs: [verify, publish-pypi]
@@ -300,6 +332,28 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Attach the files PyPI serves
+        if: needs.publish-pypi.outputs.reused == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.request
+          url = f"https://pypi.org/pypi/slugline/{os.environ['VERSION']}/json"
+          with urllib.request.urlopen(url, timeout=30) as response:
+              files = json.load(response)["urls"]
+          for file in files:
+              path = pathlib.Path("dist", file["filename"])
+              if not path.exists():
+                  continue
+              with urllib.request.urlopen(file["url"], timeout=120) as response:
+                  data = response.read()
+              if hashlib.sha256(data).hexdigest() != file["digests"]["sha256"]:
+                  raise SystemExit(f"{file['filename']}: download does not match PyPI's sha256")
+              path.write_bytes(data)
+              print(f"attaching PyPI's {file['filename']}")
+          PY
 
       - name: Publish GitHub release
         env:
