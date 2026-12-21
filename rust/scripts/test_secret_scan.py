@@ -62,6 +62,19 @@ class SecretScanTests(unittest.TestCase):
                 result.update(stderr=b"skipped Git content over a limit")
                 self.assertEqual(scan(root, "worktree"), 2)
 
+    def test_temp_directory_inside_worktree_keeps_untracked_siblings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=10)
+            (root / "clean.txt").write_text("clean\n")
+            self.assertEqual(scan(root, "worktree"), 0)
+            with patch("check_secrets.tempfile.tempdir", str(root)):
+                self.assertEqual(scan(root, "worktree"), 0)
+                token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+                (root / "sibling.txt").write_text(token + "\n")
+                self.assertEqual(scan(root, "worktree"), 1)
+
     def test_modes_use_index_worktree_and_all_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "repo"

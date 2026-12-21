@@ -106,9 +106,23 @@ def scan(root, mode):
                     timeout=30,
                     stderr=subprocess.DEVNULL,
                 )
+                tracked = set(
+                    filter(
+                        None,
+                        subprocess.check_output(
+                            ["git", "ls-files", "--cached", "-z"],
+                            cwd=root,
+                            env=environment,
+                            timeout=30,
+                            stderr=subprocess.DEVNULL,
+                        ).split(b"\0"),
+                    )
+                )
                 for name in set(filter(None, names.split(b"\0"))):
                     relative = Path(os.fsdecode(name))
                     path = root / relative
+                    if name not in tracked and path.is_relative_to(temporary):
+                        continue
                     if any(
                         (root / part).is_symlink()
                         for part in [relative, *relative.parents]
