@@ -172,7 +172,8 @@ jobs:
           cd python
           uv sync --locked --no-install-project --group dev
           uv pip install --python .venv/bin/python ziglang==0.14.1
-          .venv/bin/maturin build --release --zig --compatibility manylinux2014 \
+          export PATH="$PWD/.venv/bin:$PATH"
+          maturin build --release --zig --compatibility manylinux2014 \
             --target "${{ matrix.target }}" \
             --manifest-path native/Cargo.toml \
             --out dist --locked

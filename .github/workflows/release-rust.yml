@@ -97,7 +97,7 @@ jobs:
         env:
           CARGO_HOME: ${{ github.workspace }}/release-source/.cache/cargo-home
         run: |
-          just check
+          just -f rust/Justfile check
 
       - name: Verify extracted crate archives
         working-directory: release-source
