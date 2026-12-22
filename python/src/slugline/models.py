@@ -28,6 +28,7 @@ def _require_int(name: str, value: object, lo: int, hi: int) -> int:
 
 
 class Agent(StrEnum):
+    ANTIGRAVITY = "antigravity"
     CLAUDE = "claude"
     CODEX = "codex"
     CURSOR = "cursor"
@@ -140,6 +141,7 @@ class Roots:
     opencode_legacy_storage: Path
     pi_sessions: Path
     archive: Path | None = None
+    antigravity_data: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,11 +157,15 @@ class Roots:
             "opencode_legacy_storage": str(self.opencode_legacy_storage),
             "pi_sessions": str(self.pi_sessions),
             "archive": str(self.archive) if self.archive is not None else None,
+            "antigravity_data": (
+                str(self.antigravity_data) if self.antigravity_data is not None else ""
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Roots:
         archive = data.get("archive")
+        antigravity_data = data.get("antigravity_data")
         return cls(
             claude_projects=Path(data["claude_projects"]),
             codex_sessions=Path(data["codex_sessions"]),
@@ -173,6 +179,9 @@ class Roots:
             opencode_legacy_storage=Path(data["opencode_legacy_storage"]),
             pi_sessions=Path(data["pi_sessions"]),
             archive=Path(archive) if archive is not None else None,
+            antigravity_data=(
+                Path(antigravity_data) if antigravity_data not in (None, "") else None
+            ),
         )
 
 

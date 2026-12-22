@@ -379,3 +379,53 @@ fn an_unsupported_codex_format_is_incomplete_and_unopened() {
     assert!(report.facts.is_empty());
     assert!(!report.complete);
 }
+
+#[test]
+fn antigravity_usage_prefers_full_transcript_and_rejects_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let id1 = "11111111-1111-4111-8111-111111111111";
+    let id2 = "22222222-2222-4222-8222-222222222222";
+    let outside = file(
+        &home,
+        "outside.jsonl",
+        "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-20T23:59:00Z\",\"input_tokens\":5,\"output_tokens\":2}\n",
+    );
+    let _compact = file(
+        &home,
+        format!("ag/brain/{id1}/.system_generated/logs/transcript.jsonl"),
+        "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-20T23:59:00Z\",\"model\":\"compact\",\"input_tokens\":1}\n",
+    );
+    let full = file(
+        &home,
+        format!("ag/brain/{id1}/.system_generated/logs/transcript_full.jsonl"),
+        "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-20T23:59:00Z\",\"model\":\"gemini-test\",\"input_tokens\":10,\"cache_read_tokens\":3,\"output_tokens\":4}\n",
+    );
+    let sym_dir = home.join(format!("ag/brain/{id2}/.system_generated/logs"));
+    fs::create_dir_all(&sym_dir).unwrap();
+    let sym_path = sym_dir.join("transcript_full.jsonl");
+    symlink(&outside, &sym_path).unwrap();
+
+    let (result, access) = probe(&[source(
+        Agent::Antigravity,
+        &home,
+        "ag",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(!result.complete);
+    assert_eq!(result.facts.len(), 1);
+    assert_eq!(result.facts[0].session.id, id1);
+    assert_eq!(result.facts[0].source, full);
+    assert_eq!(result.facts[0].model.as_deref(), Some("gemini-test"));
+    assert_eq!(result.facts[0].counts.input_tokens, Some(10));
+    assert_eq!(result.facts[0].counts.cache_read_input_tokens, Some(3));
+    assert_eq!(result.facts[0].counts.output_tokens, Some(4));
+    assert_eq!(result.coverage[0].diagnostics.len(), 1);
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+    assert_eq!(result.coverage[0].diagnostics[0].source, Some(sym_path));
+    assert!(access.contains(&(Access::OpenContent, full)));
+    assert!(!access.iter().any(|(_, p)| p == &outside));
+}

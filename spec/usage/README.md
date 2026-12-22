@@ -44,6 +44,7 @@ Exclusion and unsupported-harness decisions occur before filesystem access. Cove
 
 | Harness | Explicit root | Plain JSONL read |
 | --- | --- | --- |
+| Antigravity | Antigravity CLI app data directory | `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`). |
 | Claude Code | `projects` directory | `<project>/<uuid>.jsonl`, `<project>/<uuid>/subagents/agent-<hex>.jsonl`. |
 | Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl` and `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`. |
 | Pi | Pi sessions directory | `<time>_<uuid>.jsonl` at the root, in project directories, and in a project's `subagents/` directory. Pi session versions 1–3 and legacy headers without a version. |
@@ -71,7 +72,9 @@ summaries, or prices.
 
 - `session` is the exact native identifier scoped by `Agent`. File names are never the ID fallback.
   Codex uses the thread ID if provided, not the root session ID. Claude subagent records use their
-  `agentId`, not the containing session's ID. Pi uses the session header ID.
+  `agentId`, not the containing session's ID. Pi uses the session header ID. Antigravity JSONL
+  records do not repeat the conversation UUID per line, so its canonical session ID is the `<uuid>`
+  directory under `brain/<uuid>/`.
 - `record_line` is the one-based physical JSONL line (blank and malformed lines count). Facts
   follow native line order **within a file**. There is no global chronological order across files.
   On a Codex line with both channels, `last_token_usage` precedes `total_token_usage` in the result.
@@ -79,10 +82,12 @@ summaries, or prices.
   is the native request-start time if present; `record_timestamp_ms` separately preserves envelope
   time. Elsewhere the event and envelope times coincide when given. Neither mtime nor session
   activity supplies a missing event time. No timestamp or bucket is made up.
-- `native_field` distinguishes the persisted channels. Claude assistant `message.usage` and Pi
-  assistant, tool-result, explicit usage, compaction and branch-summary usage are incremental-shaped
-  observations. An ID such as Claude's `message.id` or Pi's entry `id` is carried as `native_event_id`
-  where present. Claude can write separate assistant blocks for one response with the same
+- `native_field` distinguishes the persisted channels. Antigravity `PLANNER_RESPONSE`
+  (`antigravity_planner_response_usage`) and `CHECKPOINT` (`antigravity_checkpoint_usage`), Claude
+  assistant `message.usage`, and Pi assistant, tool-result, explicit usage, compaction and
+  branch-summary usage are incremental-shaped observations. An ID such as Antigravity's
+  `step_index`, Claude's `message.id` or Pi's entry `id` is carried as `native_event_id` where
+  present. Claude can write separate assistant blocks for one response with the same
   `message.id` and repeated or differing `message.usage` observations. Treat each as a raw block,
   not as an independent request to sum. Copies across files/branches may repeat it again.
   Codex `last_token_usage` can likewise repeat across token-count events. The reader keeps all

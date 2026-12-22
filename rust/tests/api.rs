@@ -17,6 +17,7 @@ const NOW: i64 = 1_786_360_200_000;
 
 fn context(base: &Path) -> DiscoveryContext {
     let env: BTreeMap<String, String> = [
+        ("ANTIGRAVITY_APP_DATA_DIR", "antigravity"),
         ("CODEX_HOME", "codex"),
         ("CODEX_SESSIONS_DIR", "codex/sessions"),
         ("XDG_DATA_HOME", "data"),
@@ -120,6 +121,7 @@ fn discover_merges_agents_and_reports_missing_stores() {
     assert_eq!(
         failing,
         [
+            Agent::Antigravity,
             Agent::Codex,
             Agent::Cursor,
             Agent::Devin,

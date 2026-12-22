@@ -45,6 +45,8 @@ class UsageCounterScope(StrEnum):
 
 
 class UsageField(StrEnum):
+    ANTIGRAVITY_PLANNER_RESPONSE_USAGE = "antigravity_planner_response_usage"
+    ANTIGRAVITY_CHECKPOINT_USAGE = "antigravity_checkpoint_usage"
     CLAUDE_MESSAGE_USAGE = "claude_message_usage"
     CODEX_LAST_TOKEN_USAGE = auto()
     CODEX_TOTAL_TOKEN_USAGE = auto()

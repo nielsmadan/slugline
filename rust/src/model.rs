@@ -10,6 +10,7 @@ pub type Timestamp = i64;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Agent {
+    Antigravity,
     Claude,
     Codex,
     Cursor,
@@ -20,7 +21,8 @@ pub enum Agent {
 }
 
 impl Agent {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::Antigravity,
         Self::Claude,
         Self::Codex,
         Self::Cursor,
@@ -32,6 +34,7 @@ impl Agent {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
@@ -221,6 +224,8 @@ pub struct Roots {
     pub opencode_legacy_storage: PathBuf,
     pub pi_sessions: PathBuf,
     pub archive: Option<PathBuf>,
+    #[serde(default)]
+    pub antigravity_data: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +296,7 @@ mod tests {
 
     #[test]
     fn agents_parse_display_and_serialize() {
-        assert_eq!(Agent::ALL.len(), 7);
+        assert_eq!(Agent::ALL.len(), 8);
         for agent in Agent::ALL {
             assert_eq!(agent.to_string(), agent.as_str());
             assert_eq!(agent.as_str().parse::<Agent>().unwrap(), agent);

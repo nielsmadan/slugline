@@ -19,6 +19,7 @@ use std::{
 
 fn context(base: &Path) -> DiscoveryContext {
     let env: BTreeMap<String, String> = [
+        ("ANTIGRAVITY_APP_DATA_DIR", "antigravity"),
         ("CODEX_HOME", "codex"),
         ("XDG_DATA_HOME", "data"),
         ("XDG_CONFIG_HOME", "config"),

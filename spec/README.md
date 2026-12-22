@@ -1,7 +1,7 @@
 # Shared conformance fixtures
 
 Portable, synthetic fixtures that every Slugline implementation must pass live under `spec/fixtures/`.
-They cover all seven agents, entry origins, byte-offset tail reads and diagnostics. Keep fixture bytes
+They cover all eight agents, entry origins, byte-offset tail reads and diagnostics. Keep fixture bytes
 portable and never add real transcripts.
 
 Rust runs them in `rust/tests/conformance.rs` and Python runs them in
@@ -52,7 +52,10 @@ outside a fenced code block, or right after another wrapper): `<system-reminder>
 `<command-message>` and `<command-args>` become one `command` message. Unclosed tags, inline
 mentions and fenced code stay literal `human` text. Tool results are never split. A Codex user
 message that starts with `<environment_context>` or `<skill>` is one `meta` `system` entry with
-that subtype, and Codex `agent_*` event text (such as `agent_reasoning`) is `assistant`.
+that subtype, and Codex `agent_*` event text (such as `agent_reasoning`) is `assistant`. An
+Antigravity `USER_INPUT` extracts `<USER_REQUEST>` as user text (splitting standard wrappers inside
+it) and emits `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` blocks as automated `meta`
+`system` entries while preserving any text outside those tags.
 `automated` is true for every `system`, `peer` and `subagent` entry and for command output, and for
 every entry of a subagent or non-interactive session.
 
@@ -74,8 +77,8 @@ The runner creates an empty temporary home directory, writes `files`, then creat
 running `schema_sql` and then `seed_sql` (if present) on a new SQLite database, closes it and sets
 the modification time of the database and any `-wal` or `-shm` file to `mtime_ms`. Store roots are
 the defaults resolved from that home with an empty environment, for example
-`.claude/projects`, `.codex/sessions`, `.codex/session_index.jsonl`, `.cursor/projects`,
-`.cursor/chats`, `.local/share/devin/cli/sessions.db`, `.factory/sessions`,
+`.gemini/antigravity-cli`, `.claude/projects`, `.codex/sessions`, `.codex/session_index.jsonl`,
+`.cursor/projects`, `.cursor/chats`, `.local/share/devin/cli/sessions.db`, `.factory/sessions`,
 `.local/share/opencode/opencode.db` and `.pi/agent/sessions`.
 
 A file's contents are either a string, written as UTF-8 exactly, or an array of lines, each

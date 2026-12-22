@@ -1,8 +1,8 @@
 # Slugline
 
 Slugline is a stateless, read-only library (Rust core with Python bindings) that discovers and
-parses the local session stores of coding agents (Claude Code, Codex, Cursor, Devin, Droid,
-OpenCode, Pi) into one versioned model.
+parses the local session stores of coding agents (Antigravity, Claude Code, Codex, Cursor, Devin,
+Droid, OpenCode, Pi) into one versioned model.
 
 ## Layout
 
@@ -32,11 +32,11 @@ Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time,
 - `find_session` / `read_session`: one session by `agent:id`, discovering only that agent. A missing
   session is authoritative only when the result is `complete`.
 - `read_raw`: the full transcript of a discovered session.
-- `read_from_offset`: the complete lines appended to a Claude, Codex, Droid or Pi transcript since a
-  `TailCursor`, and the cursor to resume from. Pass the previous read's session as the seed. The
-  cursor records the file's identity and a digest of the bytes before its offset, so a replaced or
-  rewritten transcript fails with `ResumeRejected` instead of returning the wrong entries; read it
-  again from an initial `TailCursor`.
+- `read_from_offset`: the complete lines appended to an Antigravity, Claude, Codex, Droid or Pi
+  transcript since a `TailCursor`, and the cursor to resume from. Pass the previous read's session
+  as the seed. The cursor records the file's identity and a digest of the bytes before its offset,
+  so a replaced or rewritten transcript fails with `ResumeRejected` instead of returning the wrong
+  entries; read it again from an initial `TailCursor`.
 
 In Rust, the lower-level `sources` module exposes each agent's reader and the hooks callers use to
 keep their own caches. See [`python/README.md`](python/README.md) for Python usage and

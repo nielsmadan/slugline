@@ -1,6 +1,6 @@
 //! The shared reader for agents that store one JSONL transcript per session.
 
-mod scan;
+pub(crate) mod scan;
 mod titles;
 
 use super::{
@@ -57,7 +57,7 @@ pub fn transcript(raw: &RawSession) -> Option<&Path> {
     Dependencies::of(raw).map(|dependencies| dependencies.transcript.as_path())
 }
 
-fn compressed(path: &Path) -> bool {
+pub(crate) fn compressed(path: &Path) -> bool {
     path.extension().is_some_and(|x| x == "zst")
         && path
             .file_stem()
@@ -233,6 +233,16 @@ pub(crate) fn archive_kind(path: &Path) -> Result<ArchiveKind> {
             found = ArchiveKind::Agent(agent);
             return false;
         }
+        if record["step_index"].is_u64()
+            && matches!(
+                record["source"].as_str(),
+                Some("USER_EXPLICIT" | "MODEL" | "SYSTEM" | "SYSTEM_SDK")
+            )
+            && record["type"].is_string()
+        {
+            found = ArchiveKind::Agent(Agent::Antigravity);
+            return false;
+        }
         if record.get("type").is_none()
             && record["role"].is_string()
             && record["message"].is_object()
@@ -281,7 +291,7 @@ fn record_id(record: &Value, line: u64) -> String {
         .unwrap_or_else(|| format!("record:{line}"))
 }
 
-const CONTINUATION: &str = "+";
+pub(crate) const CONTINUATION: &str = "+";
 
 /// Numbers one record's entries `{base}:{ordinal}`; a later segment split from the same block
 /// becomes `{base}:{ordinal}.{segment}`.
@@ -300,7 +310,7 @@ pub(crate) fn assign_source_ids(base: &str, entries: &mut [Entry]) {
     }
 }
 
-fn rejected(options: &ParseOptions, otherwise: Error) -> Error {
+pub(crate) fn rejected(options: &ParseOptions, otherwise: Error) -> Error {
     if options.guard.is_some() {
         Error::ResumeRejected
     } else {
@@ -308,7 +318,7 @@ fn rejected(options: &ParseOptions, otherwise: Error) -> Error {
     }
 }
 
-fn validate(options: &ParseOptions, path: &Path) -> Result<()> {
+pub(crate) fn validate(options: &ParseOptions, path: &Path) -> Result<()> {
     if options.start_offset == 0
         && (options.start_line > 0
             || options.start_index > 0
@@ -327,7 +337,7 @@ fn validate(options: &ParseOptions, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn newline_before(file: &File, path: &Path, offset: u64) -> Result<bool> {
+pub(crate) fn newline_before(file: &File, path: &Path, offset: u64) -> Result<bool> {
     let mut byte = [0_u8];
     file.read_exact_at(&mut byte, offset - 1)
         .map_err(|e| io(path, e))?;

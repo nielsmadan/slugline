@@ -1,5 +1,6 @@
 //! Readers for each agent's native session store.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -103,6 +104,10 @@ pub fn source_for_in(
 }
 
 fn registry_at(ctx: &DiscoveryContext, staging: Option<&Path>) -> Vec<Box<dyn Source>> {
+    let antigravity = staging.map_or_else(
+        || antigravity::Antigravity::new(ctx),
+        |path| antigravity::Antigravity::with_staging(ctx, path),
+    );
     let cursor = staging.map_or_else(
         || cursor::Cursor::new(ctx),
         |path| cursor::Cursor::with_staging(ctx, path),
@@ -113,6 +118,7 @@ fn registry_at(ctx: &DiscoveryContext, staging: Option<&Path>) -> Vec<Box<dyn So
         opencode::Opencode::with_staging,
     );
     vec![
+        Box::new(antigravity),
         Box::new(claude::Claude::new(ctx)),
         Box::new(codex::Codex::new(ctx)),
         Box::new(cursor),

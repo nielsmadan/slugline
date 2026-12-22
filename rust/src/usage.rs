@@ -38,7 +38,10 @@ pub enum UsageCounterScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UsageField {
+    AntigravityPlannerResponseUsage,
+    AntigravityCheckpointUsage,
     ClaudeMessageUsage,
     CodexLastTokenUsage,
     CodexTotalTokenUsage,
@@ -155,7 +158,10 @@ fn refusal(input: &UsageSource, has_refusal: bool) -> Option<UsageCode> {
     if !valid_root(&input.root) {
         return Some(UsageCode::InvalidRoot);
     }
-    if !matches!(input.agent, Agent::Claude | Agent::Codex | Agent::Pi) {
+    if !matches!(
+        input.agent,
+        Agent::Antigravity | Agent::Claude | Agent::Codex | Agent::Pi
+    ) {
         return Some(UsageCode::UnsupportedHarness);
     }
     None

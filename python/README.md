@@ -1,7 +1,7 @@
 # slugline
 
 Stateless, read-only Python bindings (PyO3 `abi3-py311` over the Rust core) for reading local
-coding-agent session stores (Claude Code, Codex, Cursor, Devin, Droid, OpenCode, Pi).
+coding-agent session stores (Antigravity, Claude Code, Codex, Cursor, Devin, Droid, OpenCode, Pi).
 
 ## Usage
 

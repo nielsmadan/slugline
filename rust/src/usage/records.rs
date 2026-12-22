@@ -47,6 +47,12 @@ impl UsageCounts {
             number
         };
         let counts = match agent {
+            Agent::Antigravity => Self {
+                input_tokens: count(&value["input_tokens"]),
+                output_tokens: count(&value["output_tokens"]),
+                cache_read_input_tokens: count(&value["cache_read_tokens"]),
+                ..Self::default()
+            },
             Agent::Claude => Self {
                 input_tokens: count(&value["input_tokens"]),
                 output_tokens: count(&value["output_tokens"]),
@@ -201,6 +207,38 @@ impl Reader<'_> {
                 .or_else(|| self.meta.effort.clone()),
             provider_effort: observation.provider_effort.map(str::to_owned),
         });
+    }
+
+    fn antigravity(&mut self, record: &Value, line: u64) {
+        let has_tokens = !record["input_tokens"].is_null()
+            || !record["output_tokens"].is_null()
+            || !record["cache_read_tokens"].is_null();
+        let field = match text(&record["type"]) {
+            Some("PLANNER_RESPONSE") => UsageField::AntigravityPlannerResponseUsage,
+            Some("CHECKPOINT") if has_tokens => UsageField::AntigravityCheckpointUsage,
+            _ => return,
+        };
+        if !has_tokens {
+            self.note(UsageCode::MissingUsage, Some(line));
+            return;
+        }
+        let step_id = record["step_index"].as_u64().map(|step| step.to_string());
+        self.emit(
+            Observation {
+                usage: record,
+                timestamp: &record["created_at"],
+                numeric_time: false,
+                field,
+                event_id: step_id.as_deref(),
+                cwd: None,
+                model: text(&record["model"]),
+                provider: None,
+                effort: None,
+                provider_effort: None,
+            },
+            &record["created_at"],
+            line,
+        );
     }
 
     fn claude(&mut self, record: &Value, line: u64) {
@@ -391,6 +429,7 @@ impl Reader<'_> {
                 }
             };
             match self.agent {
+                Agent::Antigravity => self.antigravity(&record, line),
                 Agent::Claude => self.claude(&record, line),
                 Agent::Codex => self.codex(&record, line),
                 Agent::Pi => self.pi(&record, line),
@@ -412,13 +451,14 @@ pub(super) fn read(
     agent: Agent,
     path: &Path,
     claude_subagent: bool,
+    session_id: Option<&str>,
     coverage: &mut UsageCoverage,
 ) -> Vec<UsageFact> {
     Reader {
         agent,
         path,
         claude_subagent,
-        session_id: None,
+        session_id: session_id.map(str::to_owned),
         discard_file: false,
         meta: Meta::default(),
         pi_efforts: HashMap::new(),

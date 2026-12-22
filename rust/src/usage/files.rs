@@ -221,11 +221,30 @@ impl Walk<'_, '_> {
     }
 
     fn file(&mut self, parent: &OwnedFd, name: &str, expected: &Stat, path: &Path, layout: Layout) {
+        self.read_file(parent, name, expected, path, layout.subagent(), None);
+    }
+
+    fn read_file(
+        &mut self,
+        parent: &OwnedFd,
+        name: &str,
+        expected: &Stat,
+        path: &Path,
+        claude_subagent: bool,
+        session_id: Option<&str>,
+    ) {
         let (file, before) = match open_file(parent, name, expected, path, self.observe) {
             Ok(opened) => opened,
             Err(code) => return self.note(code, path),
         };
-        let observations = records::read(&file, self.agent, path, layout.subagent(), self.coverage);
+        let observations = records::read(
+            &file,
+            self.agent,
+            path,
+            claude_subagent,
+            session_id,
+            self.coverage,
+        );
         let unchanged = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|after| {
             same_inode(&before, &after)
                 && after.st_nlink == 1
@@ -310,6 +329,147 @@ impl Walk<'_, '_> {
             Err(err) => self.note(directory_error(err), &path),
         }
     }
+
+    fn open_subdir(
+        &mut self,
+        parent: &OwnedFd,
+        base: &Stat,
+        name: &str,
+        path: &Path,
+        optional: bool,
+    ) -> Option<(OwnedFd, Stat)> {
+        let expected = match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) if optional => return None,
+            Err(err) => {
+                self.note(directory_error(err), path);
+                return None;
+            }
+        };
+        if expected.st_dev != base.st_dev
+            || FileType::from_raw_mode(expected.st_mode) != FileType::Directory
+        {
+            self.note(UsageCode::UnsafePath, path);
+            return None;
+        }
+        match fs::openat(parent, name, DIR_FLAGS, Mode::empty()).and_then(|fd| {
+            let stat = fs::fstat(&fd)?;
+            Ok((fd, stat))
+        }) {
+            Ok((fd, stat)) if same_inode(&expected, &stat) => Some((fd, stat)),
+            Ok(_) => {
+                self.note(UsageCode::UnsafePath, path);
+                None
+            }
+            Err(err) => {
+                self.note(directory_error(err), path);
+                None
+            }
+        }
+    }
+
+    fn antigravity_store(&mut self, fd: &OwnedFd, base: &Stat, root: &Path) {
+        let brain_path = root.join("brain");
+        let Some((brain_fd, brain_stat)) = self.open_subdir(fd, base, "brain", &brain_path, false)
+        else {
+            return;
+        };
+        (self.observe)(Access::Discover, &brain_path);
+        let Ok(entries) = Dir::read_from(&brain_fd) else {
+            return self.note(UsageCode::SourceUnavailable, &brain_path);
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => match entry.file_name().to_str() {
+                    Ok(name) if !name.starts_with('.') => names.push(name.to_owned()),
+                    Ok(_) => (),
+                    Err(_) => self.note(UsageCode::UnsafePath, &brain_path),
+                },
+                Err(_) => self.note(UsageCode::SourceUnavailable, &brain_path),
+            }
+        }
+        names.sort_unstable();
+        for id in names {
+            if !uuid(&id) {
+                continue;
+            }
+            let session_path = brain_path.join(&id);
+            let Some((session_fd, session_stat)) =
+                self.open_subdir(&brain_fd, &brain_stat, &id, &session_path, true)
+            else {
+                continue;
+            };
+            (self.observe)(Access::Discover, &session_path);
+            let sysgen_path = session_path.join(".system_generated");
+            let Some((sysgen_fd, sysgen_stat)) = self.open_subdir(
+                &session_fd,
+                &session_stat,
+                ".system_generated",
+                &sysgen_path,
+                true,
+            ) else {
+                continue;
+            };
+            (self.observe)(Access::Discover, &sysgen_path);
+            let logs_path = sysgen_path.join("logs");
+            let Some((logs_fd, logs_stat)) =
+                self.open_subdir(&sysgen_fd, &sysgen_stat, "logs", &logs_path, true)
+            else {
+                continue;
+            };
+            (self.observe)(Access::Discover, &logs_path);
+            match Dir::read_from(&logs_fd) {
+                Ok(log_entries) => {
+                    let mut log_names = Vec::new();
+                    for entry in log_entries {
+                        match entry {
+                            Ok(entry) => match entry.file_name().to_str() {
+                                Ok(name) if !name.starts_with('.') => {
+                                    log_names.push(name.to_owned());
+                                }
+                                Ok(_) => (),
+                                Err(_) => self.note(UsageCode::UnsafePath, &logs_path),
+                            },
+                            Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
+                        }
+                    }
+                    log_names.sort_unstable();
+                    for name in log_names {
+                        let known =
+                            matches!(name.as_str(), "transcript_full.jsonl" | "transcript.jsonl");
+                        if !known
+                            && (name.strip_suffix(".jsonl").is_some()
+                                || name.strip_suffix(".jsonl.zst").is_some())
+                        {
+                            self.note(UsageCode::UnsupportedFormat, &logs_path.join(&name));
+                        }
+                    }
+                }
+                Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
+            }
+            for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let file_path = logs_path.join(filename);
+                match fs::statat(&logs_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => {
+                        if stat.st_dev != logs_stat.st_dev
+                            || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                        {
+                            self.note(UsageCode::UnsafePath, &file_path);
+                        } else {
+                            self.read_file(&logs_fd, filename, &stat, &file_path, false, Some(&id));
+                        }
+                        break;
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(err) => {
+                        self.note(directory_error(err), &file_path);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn read(
@@ -328,6 +488,7 @@ pub(super) fn read(
     let root = &input.root;
     let Directory { fd, stat } = admitted.root;
     match input.agent {
+        Agent::Antigravity => walk.antigravity_store(&fd, &stat, root),
         Agent::Claude => walk.dir(&fd, &stat, root, Layout::ClaudeRoot),
         Agent::Pi => walk.dir(&fd, &stat, root, Layout::PiRoot),
         Agent::Codex => {

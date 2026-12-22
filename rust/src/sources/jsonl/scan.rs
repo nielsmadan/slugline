@@ -23,14 +23,14 @@ struct Policy {
     emit_torn: bool,
 }
 
-pub(super) struct Scan {
-    pub(super) consumed: u64,
-    pub(super) lines: u64,
-    pub(super) malformed: u64,
+pub(crate) struct Scan {
+    pub(crate) consumed: u64,
+    pub(crate) lines: u64,
+    pub(crate) malformed: u64,
     policy: Policy,
-    pub(super) torn: bool,
+    pub(crate) torn: bool,
     invalid_tail: bool,
-    pub(super) recheck: bool,
+    pub(crate) recheck: bool,
 }
 
 /// Counts from a stateless scan of a JSONL file.
@@ -40,7 +40,7 @@ pub struct Tally {
 }
 
 impl Scan {
-    pub(super) const fn new(recent: bool, emit_torn: bool) -> Self {
+    pub(crate) const fn new(recent: bool, emit_torn: bool) -> Self {
         Self {
             consumed: 0,
             lines: 0,
@@ -52,14 +52,14 @@ impl Scan {
         }
     }
 
-    pub(super) const fn resumed(mut self, consumed: u64, lines: u64, malformed: u64) -> Self {
+    pub(crate) const fn resumed(mut self, consumed: u64, lines: u64, malformed: u64) -> Self {
         self.consumed = consumed;
         self.lines = lines;
         self.malformed = malformed;
         self
     }
 
-    pub(super) const fn reported_malformed(&self) -> u64 {
+    pub(crate) const fn reported_malformed(&self) -> u64 {
         self.malformed + self.invalid_tail as u64
     }
 
@@ -71,15 +71,15 @@ impl Scan {
     }
 }
 
-pub(super) fn recent(metadata: &fs::Metadata, now_ms: Timestamp) -> bool {
+pub(crate) fn recent(metadata: &fs::Metadata, now_ms: Timestamp) -> bool {
     now_ms.saturating_sub(modified_ms(metadata)) < RECENT_MS
 }
 
-pub(super) fn modified_ms(metadata: &fs::Metadata) -> Timestamp {
+pub(crate) fn modified_ms(metadata: &fs::Metadata) -> Timestamp {
     metadata.mtime() * 1000 + metadata.mtime_nsec() / 1_000_000
 }
 
-pub(super) fn scan(
+pub(crate) fn scan(
     reader: &mut dyn BufRead,
     path: &Path,
     state: &mut Scan,
@@ -124,7 +124,7 @@ pub(super) fn scan(
     Ok(())
 }
 
-pub(super) fn open_regular(path: &Path) -> Result<File> {
+pub(crate) fn open_regular(path: &Path) -> Result<File> {
     let metadata = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
     if !metadata.is_file() {
         return Err(Error::InvalidArgument(

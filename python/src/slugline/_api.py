@@ -32,6 +32,7 @@ _T = TypeVar("_T")
 
 _ROOT_ENV_KEYS = frozenset(
     {
+        "ANTIGRAVITY_APP_DATA_DIR",
         "CLAUDE_CONFIG_DIR",
         "SESSION_TRACKER_PROJECTS_DIR",
         "CODEX_HOME",

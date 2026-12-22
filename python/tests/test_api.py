@@ -55,7 +55,8 @@ def _write_claude_session(home: Path, session_id: str, lines: list[dict[str, obj
 def test_constants_and_enums() -> None:
     assert SCHEMA_VERSION == 1
     assert TAIL_CHECK_BYTES == 4096
-    assert len(Agent) == 7
+    assert len(Agent) == 8
+    assert Agent.parse("antigravity") is Agent.ANTIGRAVITY
     assert Agent.parse("claude") is Agent.CLAUDE
     assert Kind.parse("message") is Kind.MESSAGE
     assert EntryOrigin.parse("human") is EntryOrigin.HUMAN
@@ -110,18 +111,21 @@ def test_entry_from_dict_accepts_unknown_or_missing_origin() -> None:
 
 
 def test_resolve_roots_honours_env_overrides_and_ignores_unrelated_non_utf8(tmp_path: Path) -> None:
+    custom_antigravity = tmp_path / "custom-antigravity"
     custom_claude = tmp_path / "custom-claude"
     custom_codex = tmp_path / "custom-codex"
     custom_xdg = tmp_path / "xdg-data"
     roots = resolve_roots(
         str(tmp_path),
         {
+            "ANTIGRAVITY_APP_DATA_DIR": str(custom_antigravity),
             "CLAUDE_CONFIG_DIR": str(custom_claude),
             "CODEX_HOME": str(custom_codex),
             "XDG_DATA_HOME": str(custom_xdg),
             "UNRELATED_BAD_BYTES": "bad\udce9value",
         },
     )
+    assert roots.antigravity_data == custom_antigravity
     assert roots.claude_projects == custom_claude / "projects"
     assert roots.codex_sessions == custom_codex / "sessions"
     assert roots.codex_session_index == custom_codex / "session_index.jsonl"

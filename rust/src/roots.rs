@@ -20,6 +20,8 @@ pub fn resolve_roots(home: &Path, env: &BTreeMap<String, String>) -> Result<Root
         .unwrap_or_else(|| home.join(".cursor"));
     let opencode_data = xdg_data.join("opencode");
     Ok(Roots {
+        antigravity_data: value("ANTIGRAVITY_APP_DATA_DIR")
+            .unwrap_or_else(|| home.join(".gemini/antigravity-cli")),
         claude_projects: value("SESSION_TRACKER_PROJECTS_DIR").unwrap_or_else(|| {
             value("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.join(".claude"))
@@ -68,6 +70,7 @@ mod tests {
     fn defaults_live_under_home() {
         let home = Path::new("/h");
         let roots = resolve_roots(home, &BTreeMap::new()).unwrap();
+        assert_eq!(roots.antigravity_data, home.join(".gemini/antigravity-cli"));
         assert_eq!(roots.claude_projects, home.join(".claude/projects"));
         assert_eq!(roots.codex_sessions, home.join(".codex/sessions"));
         assert_eq!(
@@ -115,6 +118,7 @@ mod tests {
         let roots = resolve_roots(
             home,
             &env(&[
+                ("ANTIGRAVITY_APP_DATA_DIR", "/ag"),
                 ("CLAUDE_CONFIG_DIR", "/c"),
                 ("CODEX_HOME", "/x"),
                 ("XDG_DATA_HOME", "/d"),
@@ -127,6 +131,7 @@ mod tests {
             ]),
         )
         .unwrap();
+        assert_eq!(roots.antigravity_data, Path::new("/ag"));
         assert_eq!(roots.claude_projects, Path::new("/c/projects"));
         assert_eq!(roots.codex_sessions, Path::new("/x/sessions"));
         assert_eq!(

@@ -295,8 +295,8 @@ pub fn read_raw(ctx: &DiscoveryContext, raw: &RawSession) -> Result<SessionTrans
     })
 }
 
-/// Reads the complete lines appended to an uncompressed Claude, Codex, Droid or Pi transcript
-/// since `cursor`, without discovery.
+/// Reads the complete lines appended to an uncompressed Antigravity, Claude, Codex, Droid or Pi
+/// transcript since `cursor`, without discovery.
 ///
 /// A nonzero `cursor.offset` must follow a newline and not exceed the file length. When the cursor
 /// carries a `file_identity` or `prefix_digest` (every `next_cursor` does), a transcript that was
@@ -328,17 +328,30 @@ pub fn read_from_offset(
         window: Vec::new(),
     };
     let mut entries = Vec::new();
-    let parsed = jsonl::parse_file_from_offset(
-        agent,
-        path,
-        &options,
-        now_ms,
-        Some(&mut check),
-        &mut |entry| {
-            entries.push(entry);
-            Ok(())
-        },
-    )?;
+    let parsed = if agent == Agent::Antigravity {
+        sources::antigravity::parse_file_from_offset(
+            path,
+            &options,
+            now_ms,
+            Some(&mut check),
+            &mut |entry| {
+                entries.push(entry);
+                Ok(())
+            },
+        )?
+    } else {
+        jsonl::parse_file_from_offset(
+            agent,
+            path,
+            &options,
+            now_ms,
+            Some(&mut check),
+            &mut |entry| {
+                entries.push(entry);
+                Ok(())
+            },
+        )?
+    };
     let (Some(offset), Some(line), Some(file_identity)) =
         (parsed.consumed, parsed.lines, parsed.file_identity)
     else {

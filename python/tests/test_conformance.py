@@ -63,6 +63,7 @@ def test_native_usage_fixture(tmp_path: Path) -> None:
 
 REQUIRED = frozenset(
     {
+        "antigravity",
         "claude",
         "codex",
         "cursor",

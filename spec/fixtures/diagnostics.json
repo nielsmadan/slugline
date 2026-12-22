@@ -40,6 +40,12 @@
         ],
         "diagnostics": [
           {
+            "agent": "antigravity",
+            "source": "{home}/.gemini/antigravity-cli/brain",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          },
+          {
             "agent": "codex",
             "source": "{home}/.codex/sessions",
             "code": "source_unavailable",
@@ -123,6 +129,12 @@
           }
         ],
         "diagnostics": [
+          {
+            "agent": "antigravity",
+            "source": "{home}/.gemini/antigravity-cli/brain",
+            "code": "source_unavailable",
+            "message": "Required session store could not be enumerated"
+          },
           {
             "agent": "codex",
             "source": "{home}/.codex/sessions",
