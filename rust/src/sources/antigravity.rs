@@ -1,35 +1,49 @@
-//! Antigravity CLI transcripts with `conversation_summaries.db` and `annotations/*.pbtxt` companions.
+//! Antigravity CLI conversations: native `conversations/<id>.db` steps when present, otherwise the
+//! exported transcripts, with `conversation_summaries.db` and `annotations/*.pbtxt` companions.
+
+mod metadata;
+mod native;
+mod proto;
+mod records;
+mod steps;
 
 use super::{
     Discovery, DiscoveryLookup, FileIdentity, Fingerprint, ParseObserver, ParseOptions,
     ParsedSession, PrivateSnapshot, RawSession, Source,
     jsonl::{
-        self, ArchiveKind, CONTINUATION, archive_kind, assign_source_ids, compressed,
-        newline_before, rejected,
+        ArchiveKind, archive_kind, compressed, newline_before, rejected,
         scan::{Scan, modified_ms, open_regular, recent, scan},
         validate,
     },
     sqlite,
-    value::{diagnostic, fingerprint, io, string, timestamp, tool_text},
+    value::{diagnostic, fingerprint, io},
 };
 use crate::{
-    Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Kind, Result, Searchable,
-    Session, SessionKey, Timestamp, TitleOrigin, origin,
+    Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Result, Session, SessionKey,
+    Timestamp, TitleOrigin,
 };
-use rusqlite::OptionalExtension;
+use metadata::{
+    Annotation, Summary, malformed_metadata, needs_recheck, read_annotation, read_summary,
+    resolve_cwd, snapshot_summaries, workspace_mapping_files,
+};
+use records::Emitter;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufReader, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
+use steps::Logs;
 
-const MAX_ANNOTATION_BYTES: u64 = 1024 * 1024;
+const STORE_ENUMERATION: &str = "Required session store could not be enumerated";
+const SESSION_METADATA: &str = "Session metadata could not be read";
+const NATIVE_ENUMERATION: &str = "Antigravity native conversations could not be enumerated";
 
-/// Reads Antigravity CLI transcripts and their companion metadata; supports byte-offset tail reads.
+/// Reads Antigravity CLI conversations and their companion metadata. Export-only sessions support
+/// byte-offset tail reads; sessions with a native conversation database are read whole.
 pub struct Antigravity {
     staging: Option<PathBuf>,
     archive: Option<PathBuf>,
@@ -85,6 +99,10 @@ impl Candidate {
 
 fn unavailable(path: &Path, message: &str) -> Diagnostic {
     diagnostic(Agent::Antigravity, path, "source_unavailable", message)
+}
+
+fn malformed_records(path: &Path, message: &str) -> Diagnostic {
+    diagnostic(Agent::Antigravity, path, "malformed_records", message)
 }
 
 fn check_regular_dir(path: &Path) -> std::result::Result<bool, Diagnostic> {
@@ -187,6 +205,46 @@ struct Dependencies<'a> {
     transcript: &'a Path,
     annotation: Option<&'a Path>,
     database: Option<&'a Path>,
+    native: Option<&'a Path>,
+}
+
+fn native_database(root: &Path, id: &str) -> PathBuf {
+    root.join("conversations").join(format!("{id}.db"))
+}
+
+fn export_logs(root: &Path, id: &str) -> PathBuf {
+    root.join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+}
+
+// `Dependencies::from_raw` decodes this order, and indexers persist it inside `RawSession`.
+fn live_dependencies(root: &Path, id: &str, transcript: PathBuf) -> Vec<PathBuf> {
+    let sibling = ["transcript_full.jsonl", "transcript.jsonl"]
+        .into_iter()
+        .map(|name| export_logs(root, id).join(name))
+        .filter(|path| *path != transcript)
+        .collect::<Vec<_>>();
+    let mut dependencies = vec![
+        transcript,
+        root.join("annotations").join(format!("{id}.pbtxt")),
+    ];
+    dependencies.extend(sqlite::dependencies(
+        &root.join("conversation_summaries.db"),
+    ));
+    dependencies.extend(sqlite::dependencies(&native_database(root, id)));
+    dependencies.extend(sibling);
+    dependencies.extend(workspace_mapping_files(root));
+    dependencies
+}
+
+fn is_native_database(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "db")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir == "conversations")
 }
 
 impl<'a> Dependencies<'a> {
@@ -196,783 +254,364 @@ impl<'a> Dependencies<'a> {
                 transcript,
                 annotation: None,
                 database: None,
+                native: None,
             }),
-            [transcript, annotation, database, ..] => Ok(Self {
+            [transcript, annotation, database, rest @ ..] => Ok(Self {
                 transcript,
                 annotation: Some(annotation),
                 database: Some(database),
+                native: rest
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .find(|path| is_native_database(path)),
             }),
             _ => Err(Error::InvalidArgument(
                 "Antigravity source has invalid dependencies".into(),
             )),
         }
     }
-}
 
-#[derive(Default, Debug, PartialEq, Eq)]
-struct Annotation {
-    title: Option<String>,
-    archived: bool,
-}
-
-fn parse_pbtxt_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if bytes.get(start) != Some(&b'"') {
-        return None;
+    fn data_root(&self) -> Option<&Path> {
+        self.database.and_then(Path::parent)
     }
-    let mut out = Vec::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let text = String::from_utf8(out).ok()?;
-                return Some((text, i + 1));
-            }
-            b'\\' => {
-                i += 1;
-                let escaped = *bytes.get(i)?;
-                match escaped {
-                    b'"' => out.push(b'"'),
-                    b'\\' => out.push(b'\\'),
-                    b'\'' => out.push(b'\''),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'0'..=b'7' => {
-                        let mut val = u16::from(escaped - b'0');
-                        for _ in 0..2 {
-                            if let Some(&d) = bytes.get(i + 1)
-                                && (b'0'..=b'7').contains(&d)
-                            {
-                                val = val * 8 + u16::from(d - b'0');
-                                i += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(u8::try_from(val).ok()?);
-                    }
-                    other => out.push(other),
-                }
-                i += 1;
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    None
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'#') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            return i;
+struct Metadata {
+    annotation: Annotation,
+    summary: Summary,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct NativeFailure {
+    diagnostic: Diagnostic,
+    transient: bool,
+}
+
+impl NativeFailure {
+    fn new(database: &Path, message: &str, transient: bool) -> Self {
+        Self {
+            diagnostic: unavailable(database, message),
+            transient,
         }
     }
 }
 
-fn skip_pbtxt_block(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 1_usize;
-    let mut i = start + 1;
-    while i < bytes.len() && depth > 0 {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                let (_, next) = parse_pbtxt_string(bytes, i)?;
-                i = next;
-            }
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    (depth == 0).then_some(i)
-}
-
-fn parse_annotation(text: &str) -> std::result::Result<Annotation, ()> {
-    let bytes = text.as_bytes();
-    let mut out = Annotation::default();
-    let mut i = 0;
-    while i < bytes.len() {
-        i = skip_ws_and_comments(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-        if matches!(bytes[i], b',' | b';') {
-            i += 1;
-            continue;
-        }
-        let key_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let after_key = i;
-        let key = &bytes[key_start..after_key];
-        i = skip_ws_and_comments(bytes, after_key);
-        if bytes.get(i) == Some(&b'{') {
-            i = skip_pbtxt_block(bytes, i).ok_or(())?;
-            continue;
-        }
-        if bytes.get(i) != Some(&b':') {
-            i = if after_key == key_start {
-                (after_key + 1).min(bytes.len())
-            } else {
-                after_key
-            };
-            continue;
-        }
-        i = skip_ws_and_comments(bytes, i + 1);
-        match bytes.get(i) {
-            Some(&b'"') => {
-                let (value, next) = parse_pbtxt_string(bytes, i).ok_or(())?;
-                if key == b"title" {
-                    let trimmed = value.trim();
-                    if !trimmed.is_empty() {
-                        out.title = Some(trimmed.to_owned());
-                    }
-                }
-                i = next;
-            }
-            Some(&b'{') => {
-                i = skip_pbtxt_block(bytes, i).ok_or(())?;
-            }
-            Some(_) => {
-                let val_start = i;
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && !matches!(bytes[i], b',' | b';' | b'}' | b'#')
-                {
-                    i += 1;
-                }
-                if key == b"archived" {
-                    out.archived = &bytes[val_start..i] == b"true";
-                }
-            }
-            None => break,
-        }
-    }
-    Ok(out)
-}
-
-fn read_annotation(path: &Path) -> (Annotation, Option<Diagnostic>) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            if meta.len() > MAX_ANNOTATION_BYTES {
-                return (
-                    Annotation::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        path,
-                        "malformed_metadata",
-                        "Antigravity annotation exceeds maximum size",
-                    )),
-                );
-            }
-            let Ok(file) = open_regular(path) else {
-                return (
-                    Annotation::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        path,
-                        "metadata_unavailable",
-                        "Antigravity annotation could not be read",
-                    )),
-                );
-            };
-            let mut bytes = Vec::new();
-            if file
-                .take(MAX_ANNOTATION_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-            {
-                return (
-                    Annotation::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        path,
-                        "metadata_unavailable",
-                        "Antigravity annotation could not be read",
-                    )),
-                );
-            }
-            if bytes.len() as u64 > MAX_ANNOTATION_BYTES {
-                return (
-                    Annotation::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        path,
-                        "malformed_metadata",
-                        "Antigravity annotation exceeds maximum size",
-                    )),
-                );
-            }
-            let Ok(text) = String::from_utf8(bytes) else {
-                return (
-                    Annotation::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        path,
-                        "malformed_metadata",
-                        "Antigravity annotation is not valid UTF-8",
-                    )),
-                );
-            };
-            parse_annotation(&text).map_or_else(
-                |()| {
-                    (
-                        Annotation::default(),
-                        Some(diagnostic(
-                            Agent::Antigravity,
-                            path,
-                            "malformed_metadata",
-                            "Antigravity annotation could not be parsed",
-                        )),
-                    )
-                },
-                |ann| (ann, None),
-            )
-        }
-        Ok(_) => (
-            Annotation::default(),
-            Some(diagnostic(
-                Agent::Antigravity,
-                path,
-                "metadata_unavailable",
-                "Antigravity annotation is not a regular file",
-            )),
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Annotation::default(), None),
-        Err(_) => (
-            Annotation::default(),
-            Some(diagnostic(
-                Agent::Antigravity,
-                path,
-                "metadata_unavailable",
-                "Antigravity annotation metadata could not be read",
-            )),
-        ),
-    }
-}
-
-#[derive(Default)]
-struct Summary {
-    title: Option<String>,
-    cwd: Option<PathBuf>,
-    parent: Option<String>,
-    subagent: bool,
-    archived: bool,
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = *bytes.get(i + 1)?;
-            let lo = *bytes.get(i + 2)?;
-            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
-                return None;
-            }
-            let pair = [hi, lo];
-            let hex = std::str::from_utf8(&pair).ok()?;
-            let byte = u8::from_str_radix(hex, 16).ok()?;
-            if byte == 0 {
-                return None;
-            }
-            out.push(byte);
-            i += 3;
-        } else if bytes[i] == 0 {
-            return None;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn workspace_cwd(raw_uris: &str) -> Option<PathBuf> {
-    let uris: Vec<String> = serde_json::from_str(raw_uris).ok()?;
-    for uri in uris {
-        let stripped = uri
-            .strip_prefix("file://localhost/")
-            .or_else(|| uri.strip_prefix("file:///"));
-        let Some(rest) = stripped else {
-            continue;
-        };
-        let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
-        let Some(decoded) = percent_decode(path_part) else {
-            continue;
-        };
-        let candidate = PathBuf::from(format!("/{decoded}"));
-        if candidate.is_absolute() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn query_summary_row(
-    conn: &rusqlite::Connection,
+fn open_native(
     database: &Path,
-    id: &str,
-    summary: &mut Summary,
-) -> Option<Diagnostic> {
-    let Ok(exists) = sqlite::table_exists(conn, "conversation_summaries") else {
-        return Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity summaries schema could not be inspected",
-        ));
-    };
-    if !exists {
-        return None;
-    }
-    let Ok(cols) = sqlite::columns(conn, "conversation_summaries") else {
-        return Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity summaries schema could not be inspected",
-        ));
-    };
-    if !cols.contains("conversation_id") {
-        return None;
-    }
-    let query = format!(
-        "SELECT {}, {}, {}, {}, {} FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-        sqlite::optional(&cols, "title"),
-        sqlite::optional(&cols, "preview"),
-        sqlite::optional(&cols, "workspace_uris"),
-        sqlite::optional(&cols, "parent_conversation_id"),
-        sqlite::optional(&cols, "agent_name"),
-    );
-    let row = conn
-        .query_row(&query, [id], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })
-        .optional();
-    match row {
-        Ok(Some((title, preview, uris, parent, agent_name))) => {
-            let clean =
-                |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-            summary.title = clean(title).or_else(|| clean(preview));
-            summary.cwd = clean(uris).and_then(|u| workspace_cwd(&u));
-            summary.parent = clean(parent);
-            summary.subagent = summary.parent.is_some() || clean(agent_name).is_some();
-            None
-        }
-        Ok(None) => None,
-        Err(_) => Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity summary row could not be read",
-        )),
-    }
-}
-
-fn query_fts_archived(
-    conn: &rusqlite::Connection,
-    database: &Path,
-    id: &str,
-    summary: &mut Summary,
-) -> Option<Diagnostic> {
-    let Ok(exists) = sqlite::table_exists(conn, "conversations_fts") else {
-        return Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity archive index schema could not be inspected",
-        ));
-    };
-    if !exists {
-        return None;
-    }
-    let Ok(cols) = sqlite::columns(conn, "conversations_fts") else {
-        return Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity archive index schema could not be inspected",
-        ));
-    };
-    if !cols.contains("conversation_id") || !cols.contains("archived") {
-        return None;
-    }
-    match conn
-        .query_row(
-            "SELECT MAX(archived) FROM conversations_fts WHERE conversation_id = ?1",
-            [id],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-    {
-        Ok(Some(archived)) => {
-            summary.archived = archived.unwrap_or(0) != 0;
-            None
-        }
-        Ok(None) => None,
-        Err(_) => Some(diagnostic(
-            Agent::Antigravity,
-            database,
-            "malformed_metadata",
-            "Antigravity archive index row could not be read",
-        )),
-    }
-}
-
-fn read_summary(
-    database: &Path,
-    snapshot: Option<&Arc<PrivateSnapshot>>,
     staging: Option<&Path>,
-    id: &str,
-) -> (Summary, Option<Diagnostic>) {
-    let owned_snapshot;
-    let snap = if let Some(existing) = snapshot {
-        existing.as_ref()
-    } else {
-        match fs::symlink_metadata(database) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                return (
-                    Summary::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        database,
-                        "metadata_unavailable",
-                        "Antigravity summaries database is not a regular file",
-                    )),
-                );
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return (Summary::default(), None);
-            }
-            Err(_) => {
-                return (
-                    Summary::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        database,
-                        "metadata_unavailable",
-                        "Antigravity summaries database metadata could not be read",
-                    )),
-                );
-            }
-        }
-        match sqlite::snapshot_at(database, staging) {
-            Ok((snap, _)) => {
-                owned_snapshot = snap;
-                owned_snapshot.as_ref()
-            }
-            Err(_) => {
-                return (
-                    Summary::default(),
-                    Some(diagnostic(
-                        Agent::Antigravity,
-                        database,
-                        "metadata_unavailable",
-                        "Antigravity summaries database could not be snapshotted",
-                    )),
-                );
-            }
-        }
+) -> std::result::Result<(Arc<PrivateSnapshot>, rusqlite::Connection), NativeFailure> {
+    const UNREAD: &str = "Antigravity native conversation could not be read";
+    let (snapshot, _) = sqlite::snapshot_at(database, staging)
+        .map_err(|_| NativeFailure::new(database, UNREAD, true))?;
+    let connection = sqlite::open(&snapshot)
+        .and_then(|connection| native::check(&connection).map(|()| connection))
+        .map_err(|_| NativeFailure::new(database, UNREAD, false))?;
+    Ok((snapshot, connection))
+}
+
+fn unsupported_transcript(path: &Path, message: &str) -> Diagnostic {
+    diagnostic(Agent::Antigravity, path, "unsupported_transcript", message)
+}
+
+enum Native<'a> {
+    Absent,
+    Readable(&'a Path),
+    Unreadable(NativeFailure),
+}
+
+fn native_state<'a>(deps: &Dependencies<'a>) -> Native<'a> {
+    let Some(database) = deps.native else {
+        return Native::Absent;
     };
-    let Ok(conn) = sqlite::open(snap) else {
-        return (
-            Summary::default(),
-            Some(diagnostic(
-                Agent::Antigravity,
-                database,
-                "metadata_unavailable",
-                "Antigravity summaries database could not be opened",
-            )),
-        );
-    };
-    let Ok(tx) = conn.unchecked_transaction() else {
-        return (
-            Summary::default(),
-            Some(diagnostic(
-                Agent::Antigravity,
-                database,
-                "metadata_unavailable",
-                "Antigravity summaries transaction could not be started",
-            )),
-        );
-    };
-    let mut summary = Summary::default();
-    let diag = query_summary_row(&tx, database, id, &mut summary)
-        .or_else(|| query_fts_archived(&tx, database, id, &mut summary));
-    (summary, diag)
-}
-
-fn entry(role: &str, kind: Kind, origin: EntryOrigin, text: String, record: &Value) -> Entry {
-    Entry {
-        session: SessionKey {
-            agent: Agent::Antigravity,
-            id: String::new(),
-        },
-        index: 0,
-        source_id: String::new(),
-        timestamp: timestamp(&record["created_at"]),
-        timestamp_raw: string(record, "created_at"),
-        role: role.into(),
-        kind,
-        origin,
-        subtype: None,
-        tool_name: None,
-        automated: false,
-        text,
-        searchable: Searchable::Text,
+    match fs::symlink_metadata(database) {
+        Ok(meta) if meta.is_file() => Native::Readable(database),
+        Ok(_) => Native::Unreadable(NativeFailure::new(
+            database,
+            "Antigravity native conversation is not a regular file",
+            false,
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Native::Absent,
+        Err(_) => Native::Unreadable(NativeFailure::new(
+            database,
+            "Antigravity native conversation metadata could not be read",
+            true,
+        )),
     }
 }
 
-fn push_user_segments(entries: &mut Vec<Entry>, text: &str, record: &Value) {
-    let mut started = false;
-    for segment in origin::split_user_text(text) {
-        let mut item = entry("user", segment.kind, segment.origin, segment.text, record);
-        item.subtype = segment.subtype;
-        item.automated = segment.automated;
-        if started {
-            item.source_id = CONTINUATION.into();
-        }
-        started = true;
-        entries.push(item);
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    entries: u64,
+    malformed: u64,
+}
+
+const fn whole_read(
+    session: Session,
+    diagnostics: Vec<Diagnostic>,
+    recheck: bool,
+    counts: Counts,
+) -> ParsedSession {
+    ParsedSession {
+        session,
+        complete: diagnostics.is_empty(),
+        diagnostics,
+        recheck,
+        consumed: None,
+        lines: None,
+        entries: counts.entries,
+        malformed: counts.malformed,
+        torn: false,
+        boundary_session: None,
+        boundary_entries: None,
+        file_identity: None,
+        companions: None,
+        content_hash: None,
     }
 }
 
-const USER_TAGS: [(&str, &str, Option<&str>); 3] = [
-    ("<USER_REQUEST>", "</USER_REQUEST>", None),
-    (
-        "<ADDITIONAL_METADATA>",
-        "</ADDITIONAL_METADATA>",
-        Some("additional_metadata"),
-    ),
-    (
-        "<USER_SETTINGS_CHANGE>",
-        "</USER_SETTINGS_CHANGE>",
-        Some("user_settings_change"),
-    ),
-];
-
-fn find_next_tag(text: &str) -> Option<(usize, usize, usize, usize, Option<&'static str>)> {
-    USER_TAGS
-        .iter()
-        .filter_map(|(open, close, subtype)| {
-            let start = text.find(open)?;
-            let inner_start = start + open.len();
-            let rel_end = text[inner_start..].find(close)?;
-            Some((
-                start,
-                inner_start,
-                inner_start + rel_end,
-                inner_start + rel_end + close.len(),
-                *subtype,
-            ))
-        })
-        .min_by_key(|(start, _, _, _, _)| *start)
-}
-
-fn user_input_entries(record: &Value) -> Vec<Entry> {
-    let Some(content) = string(record, "content") else {
-        return Vec::new();
-    };
-    let source = record["source"].as_str().unwrap_or("");
-    if matches!(source, "SYSTEM" | "SYSTEM_SDK") {
-        if content.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut item = entry("system", Kind::Meta, EntryOrigin::System, content, record);
-        item.subtype = Some("user_input".into());
-        item.automated = true;
-        return vec![item];
-    }
-    let mut entries = Vec::new();
-    let mut rest = content.as_str();
-    let mut matched_any = false;
-    while let Some((start, inner_start, inner_end, after, subtype)) = find_next_tag(rest) {
-        matched_any = true;
-        let leading = rest[..start].trim();
-        if !leading.is_empty() {
-            push_user_segments(&mut entries, leading, record);
-        }
-        let inner = &rest[inner_start..inner_end];
-        if let Some(meta_subtype) = subtype {
-            let body = inner.trim();
-            if !body.is_empty() {
-                let mut item = entry("user", Kind::Meta, EntryOrigin::System, body.into(), record);
-                item.subtype = Some(meta_subtype.into());
-                item.automated = true;
-                entries.push(item);
-            }
-        } else {
-            let trimmed = inner.trim_matches('\n');
-            if !trimmed.trim().is_empty() {
-                push_user_segments(&mut entries, trimmed, record);
-            }
-        }
-        rest = &rest[after..];
-    }
-    let trailing = rest.trim();
-    if !trailing.is_empty() {
-        push_user_segments(
-            &mut entries,
-            if matched_any { trailing } else { &content },
-            record,
-        );
-    }
-    entries
-}
-
-fn planner_response_entries(record: &Value) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    if let Some(thinking) = string(record, "thinking").filter(|s| !s.trim().is_empty()) {
-        let mut item = entry(
-            "assistant",
-            Kind::Meta,
-            EntryOrigin::Assistant,
-            thinking,
-            record,
-        );
-        item.subtype = Some("reasoning".into());
-        entries.push(item);
-    }
-    if let Some(content) = string(record, "content").filter(|s| !s.trim().is_empty()) {
-        entries.push(entry(
-            "assistant",
-            Kind::Message,
-            EntryOrigin::Assistant,
-            content,
-            record,
-        ));
-    }
-    if let Some(calls) = record["tool_calls"].as_array() {
-        let mut merged_text = Vec::new();
-        let mut first_tool_name = None;
-        for call in calls {
-            let name = string(call, "name");
-            let args = tool_text(&call["args"]);
-            let text = [name.clone(), args]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.trim().is_empty() {
-                continue;
-            }
-            if first_tool_name.is_none() {
-                first_tool_name = name;
-            }
-            merged_text.push(text);
-        }
-        if !merged_text.is_empty() {
-            let mut item = entry(
-                "assistant",
-                Kind::Tool,
-                EntryOrigin::ToolCall,
-                merged_text.join("\n"),
-                record,
-            );
-            item.tool_name = first_tool_name;
-            entries.push(item);
-        }
-    }
-    entries
-}
-
-fn normalize(record: &Value) -> Vec<Entry> {
-    let kind = record["type"].as_str().unwrap_or("");
-    let source = record["source"].as_str().unwrap_or("");
-    match kind {
-        "USER_INPUT" => user_input_entries(record),
-        "PLANNER_RESPONSE" => planner_response_entries(record),
-        _ => {
-            let text = string(record, "content")
-                .or_else(|| string(record, "error"))
-                .filter(|s| !s.trim().is_empty());
-            let Some(text) = text else {
-                return Vec::new();
-            };
-            let subtype = (!kind.is_empty()).then(|| kind.to_ascii_lowercase());
-            if source == "MODEL" {
-                let mut item = entry("tool", Kind::Tool, EntryOrigin::ToolResult, text, record);
-                item.subtype = subtype;
-                item.searchable = Searchable::ToolResult;
-                vec![item]
-            } else {
-                let mut item = entry("system", Kind::Meta, EntryOrigin::System, text, record);
-                item.subtype = subtype;
-                item.automated = true;
-                vec![item]
-            }
-        }
-    }
-}
-
-fn record_id(record: &Value, line: u64) -> String {
-    record["step_index"]
-        .as_u64()
-        .map_or_else(|| format!("record:{line}"), |step| format!("step:{step}"))
-}
-
-fn update_timestamps(session: &mut Session, record: &Value) {
-    if let Some(ts) = timestamp(&record["created_at"]) {
-        session.started_at = Some(session.started_at.map_or(ts, |old| old.min(ts)));
-        session.updated_at = Some(session.updated_at.map_or(ts, |old| old.max(ts)));
-    }
+struct Prepared {
+    session: Session,
+    origin: Option<EntryOrigin>,
+    step_count: Option<u64>,
+    diagnostics: Vec<Diagnostic>,
+    recheck: bool,
 }
 
 impl Antigravity {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the single pass over one open file together"
-    )]
+    fn metadata(&self, deps: &Dependencies<'_>, raw: &RawSession, id: &str) -> Metadata {
+        let (annotation, ann_diag) = deps
+            .annotation
+            .map_or_else(|| (Annotation::default(), None), read_annotation);
+        let (summary, db_diag) = deps.database.map_or_else(
+            || (Summary::default(), None),
+            |db| read_summary(db, raw.snapshot.as_ref(), self.staging.as_deref(), id),
+        );
+        Metadata {
+            annotation,
+            summary,
+            diagnostics: ann_diag.into_iter().chain(db_diag).collect(),
+        }
+    }
+
+    fn session(
+        &self,
+        key: SessionKey,
+        path: &Path,
+        raw: &RawSession,
+        annotation: Annotation,
+        summary: Summary,
+        cwd: Option<PathBuf>,
+    ) -> Session {
+        let native_title = annotation.title.or(summary.title);
+        Session {
+            key,
+            title_origin: native_title.as_ref().map(|_| TitleOrigin::Native),
+            title: native_title,
+            source_updated_at: None,
+            cwd,
+            branch: None,
+            started_at: None,
+            updated_at: None,
+            parent: summary.parent.map(|pid| SessionKey {
+                agent: Agent::Antigravity,
+                id: pid,
+            }),
+            source: raw.source.clone(),
+            archived: self.archived(path) || annotation.archived || summary.archived,
+        }
+    }
+
+    fn prepare(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies<'_>,
+        id: &str,
+        seed: Option<Session>,
+        native_cwd: impl FnOnce() -> std::result::Result<Option<PathBuf>, Diagnostic>,
+    ) -> Prepared {
+        let Metadata {
+            annotation,
+            summary,
+            mut diagnostics,
+        } = self.metadata(deps, raw, id);
+        let origin = summary.subagent.then_some(EntryOrigin::Subagent);
+        let step_count = summary.step_count;
+        let session = seed.unwrap_or_else(|| {
+            let (cwd, cwd_diagnostics) = resolve_cwd(deps.data_root(), id, &summary, native_cwd);
+            diagnostics.extend(cwd_diagnostics);
+            let key = SessionKey {
+                agent: Agent::Antigravity,
+                id: id.to_owned(),
+            };
+            self.session(key, deps.transcript, raw, annotation, summary, cwd)
+        });
+        Prepared {
+            recheck: needs_recheck(&diagnostics),
+            session,
+            origin,
+            step_count,
+            diagnostics,
+        }
+    }
+
+    fn unreadable(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies<'_>,
+        id: &str,
+        failure: NativeFailure,
+    ) -> ParsedSession {
+        let mut prepared = self.prepare(raw, deps, id, None, || Ok(None));
+        prepared.diagnostics.push(failure.diagnostic);
+        whole_read(
+            prepared.session,
+            prepared.diagnostics,
+            prepared.recheck || failure.transient,
+            Counts::default(),
+        )
+    }
+
+    fn parse_native(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies<'_>,
+        database: &Path,
+        connection: &rusqlite::Connection,
+        id: &str,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<ParsedSession> {
+        let transaction = connection.unchecked_transaction()?;
+        let path = deps.transcript;
+        let Prepared {
+            mut session,
+            origin,
+            step_count,
+            mut diagnostics,
+            recheck,
+        } = self.prepare(raw, deps, id, None, || {
+            native::workspace(&transaction).map_err(|_| {
+                malformed_metadata(
+                    database,
+                    "Antigravity native workspace could not be decoded",
+                )
+            })
+        });
+        let logs = Logs::read(path.parent().unwrap_or(path), self.now_ms);
+        diagnostics.extend(logs.diagnostics());
+        session.source_updated_at = std::iter::once(path.to_path_buf())
+            .chain(sqlite::dependencies(database))
+            .filter_map(|dependency| fs::symlink_metadata(dependency).ok())
+            .filter(fs::Metadata::is_file)
+            .map(|meta| modified_ms(&meta))
+            .max();
+        let mut emitter = Emitter {
+            origin,
+            derive_title: true,
+            index: 0,
+        };
+        let read = native::read(&transaction, &logs, &mut |step| {
+            emitter.record(&mut session, 0, &step.into_record(), emit)
+        })?;
+        if read.malformed != 0 {
+            diagnostics.push(malformed_records(
+                database,
+                &format!(
+                    "{} Antigravity native steps could not be decoded",
+                    read.malformed
+                ),
+            ));
+        }
+        if read.unverified != 0 {
+            diagnostics.push(unsupported_transcript(
+                database,
+                &format!(
+                    "{} Antigravity native steps could not be fully verified",
+                    read.unverified
+                ),
+            ));
+        }
+        if read.gaps || step_count.is_some_and(|count| count != read.count) {
+            diagnostics.push(unsupported_transcript(
+                database,
+                "Antigravity native steps differ from the recorded trajectory",
+            ));
+        }
+        Ok(whole_read(
+            session,
+            diagnostics,
+            logs.recheck() || recheck,
+            Counts {
+                entries: emitter.index,
+                malformed: read.malformed,
+            },
+        ))
+    }
+
     fn parse_impl(
         &self,
         raw: &RawSession,
         options: &ParseOptions,
-        mut observer: Option<&mut dyn ParseObserver>,
+        observer: Option<&mut dyn ParseObserver>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
         let deps = Dependencies::from_raw(raw)?;
         let path = deps.transcript;
         validate(options, path)?;
-        let offset = options.start_offset;
-        let mut file = open_regular(path)?;
         let id = if raw.key.id.is_empty() {
             session_id_from_path(path)
         } else {
             raw.key.id.clone()
         };
+        let native_failure = match native_state(&deps) {
+            Native::Absent => None,
+            Native::Unreadable(failure) => Some(failure),
+            Native::Readable(database) => {
+                if options.guard.is_some() {
+                    return Err(Error::ResumeRejected);
+                }
+                sqlite::require_full_read(Agent::Antigravity, options)?;
+                match open_native(database, self.staging.as_deref()) {
+                    Ok((_snapshot, connection)) => {
+                        return self.parse_native(raw, &deps, database, &connection, &id, emit);
+                    }
+                    Err(failure) => Some(failure),
+                }
+            }
+        };
+        let Some(failure) = native_failure else {
+            return self.parse_export(raw, &deps, &id, options, observer, emit);
+        };
+        if fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(self.unreadable(raw, &deps, &id, failure));
+        }
+        let mut parsed = self.parse_export(raw, &deps, &id, options, observer, emit)?;
+        parsed.diagnostics.push(failure.diagnostic);
+        parsed.complete = false;
+        parsed.recheck |= failure.transient;
+        Ok(parsed)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the single pass over one open file together"
+    )]
+    fn parse_export(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies<'_>,
+        id: &str,
+        options: &ParseOptions,
+        mut observer: Option<&mut dyn ParseObserver>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<ParsedSession> {
+        let path = deps.transcript;
+        let offset = options.start_offset;
+        let mut file = open_regular(path)?;
         let key = SessionKey {
             agent: Agent::Antigravity,
-            id: id.clone(),
+            id: id.to_owned(),
         };
         let metadata = file.metadata().map_err(|e| io(path, e))?;
         let identity = FileIdentity {
@@ -1024,62 +663,37 @@ impl Antigravity {
             ));
         }
 
-        let mut diagnostics = Vec::new();
-        let (annotation, ann_diag) = deps
-            .annotation
-            .map_or_else(|| (Annotation::default(), None), read_annotation);
-        let ann_unavailable = ann_diag
-            .as_ref()
-            .is_some_and(|d| d.code == "metadata_unavailable");
-        diagnostics.extend(ann_diag);
-        let (summary, db_diag) = deps.database.map_or_else(
-            || (Summary::default(), None),
-            |db| read_summary(db, raw.snapshot.as_ref(), self.staging.as_deref(), &id),
-        );
-        let db_unavailable = db_diag
-            .as_ref()
-            .is_some_and(|d| d.code == "metadata_unavailable");
-        diagnostics.extend(db_diag);
-
-        let native_title = annotation.title.or(summary.title);
-        let session_origin = summary.subagent.then_some(EntryOrigin::Subagent);
-        let derive = offset == 0 || options.seed_session.is_some();
-        let mut session = options.seed_session.clone().unwrap_or_else(|| Session {
-            key: key.clone(),
-            title: native_title.clone(),
-            title_origin: native_title.as_ref().map(|_| TitleOrigin::Native),
-            source_updated_at: None,
-            cwd: summary.cwd,
-            branch: None,
-            started_at: None,
-            updated_at: None,
-            parent: summary.parent.map(|pid| SessionKey {
-                agent: Agent::Antigravity,
-                id: pid,
-            }),
-            source: raw.source.clone(),
-            archived: self.archived(path) || annotation.archived || summary.archived,
-        });
+        let Prepared {
+            mut session,
+            origin: session_origin,
+            step_count,
+            mut diagnostics,
+            recheck: metadata_recheck,
+        } = self.prepare(raw, deps, id, options.seed_session.clone(), || Ok(None));
+        let expected_steps = step_count.filter(|_| offset == 0);
         session.source_updated_at = Some(modified_ms(&metadata));
-        let mut index = options.start_index;
+        let mut emitter = Emitter {
+            origin: session_origin,
+            derive_title: offset == 0 || options.seed_session.is_some(),
+            index: options.start_index,
+        };
         let mut boundary = None;
+        let mut clipped = 0_u64;
+        let mut seen_steps = BTreeSet::new();
         let mut visit = |line: u64, record: &Value, terminated: bool| {
             if !terminated {
-                boundary = Some((session.clone(), index));
+                boundary = Some((session.clone(), emitter.index));
             }
-            update_timestamps(&mut session, record);
-            let mut items = normalize(record);
-            assign_source_ids(&record_id(record, line), &mut items);
-            for mut item in items {
-                if derive {
-                    super::derive_title(&mut session, &item);
-                }
-                item.session = session.key.clone();
-                item.index = index;
-                origin::apply_session_automated(&mut item, session_origin);
-                index += 1;
-                emit(item)?;
+            if record["truncated_fields"]
+                .as_array()
+                .is_some_and(|fields| !fields.is_empty())
+            {
+                clipped += 1;
             }
+            if let Some(step) = record["step_index"].as_u64() {
+                seen_steps.insert(step);
+            }
+            emitter.record(&mut session, line, record, emit)?;
             Ok(true)
         };
         let is_recent = recent(&metadata, self.now_ms);
@@ -1094,22 +708,38 @@ impl Antigravity {
             .map_err(|e| io(path, e))?;
         scan(&mut reader, path, &mut state, observer, &mut visit)?;
 
+        let index = emitter.index;
         let (boundary_session, boundary_entries) =
             boundary.unwrap_or_else(|| (session.clone(), index));
         let malformed = state.reported_malformed();
         if malformed > 0 {
-            diagnostics.push(diagnostic(
-                Agent::Antigravity,
+            diagnostics.push(malformed_records(
                 path,
-                "malformed_records",
                 &format!("{malformed} nonempty records were not valid JSON objects"),
+            ));
+        }
+        if clipped > 0 {
+            diagnostics.push(unsupported_transcript(
+                path,
+                &format!("{clipped} Antigravity transcript records have clipped content"),
+            ));
+        }
+        if let Some(expected) = expected_steps
+            && expected != seen_steps.len() as u64
+        {
+            diagnostics.push(unsupported_transcript(
+                path,
+                &format!(
+                    "Antigravity transcript covers {} of {expected} recorded steps",
+                    seen_steps.len()
+                ),
             ));
         }
         Ok(ParsedSession {
             session,
             complete: diagnostics.is_empty(),
             diagnostics,
-            recheck: state.recheck || ann_unavailable || db_unavailable,
+            recheck: state.recheck || metadata_recheck,
             consumed: Some(state.consumed),
             lines: Some(state.lines),
             entries: index,
@@ -1127,32 +757,20 @@ impl Antigravity {
 fn list_live_dirs(brain: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<PathBuf> {
     let mut live_dirs = Vec::new();
     let Ok(meta) = fs::symlink_metadata(brain) else {
-        diagnostics.push(unavailable(
-            brain,
-            "Required session store could not be enumerated",
-        ));
+        diagnostics.push(unavailable(brain, STORE_ENUMERATION));
         return live_dirs;
     };
     if !meta.is_dir() {
-        diagnostics.push(unavailable(
-            brain,
-            "Required session store could not be enumerated",
-        ));
+        diagnostics.push(unavailable(brain, STORE_ENUMERATION));
         return live_dirs;
     }
     let Ok(entries) = fs::read_dir(brain) else {
-        diagnostics.push(unavailable(
-            brain,
-            "Required session store could not be enumerated",
-        ));
+        diagnostics.push(unavailable(brain, STORE_ENUMERATION));
         return live_dirs;
     };
     for entry in entries {
         let Ok(entry) = entry else {
-            diagnostics.push(unavailable(
-                brain,
-                "Required session store could not be enumerated",
-            ));
+            diagnostics.push(unavailable(brain, STORE_ENUMERATION));
             continue;
         };
         let path = entry.path();
@@ -1167,6 +785,147 @@ fn list_live_dirs(brain: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<PathBu
     }
     live_dirs.sort();
     live_dirs
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+struct Live<'a> {
+    root: &'a Path,
+    summaries: PathBuf,
+    summaries_dependencies: Vec<PathBuf>,
+    staging: Option<&'a Path>,
+    lookup: Option<&'a dyn DiscoveryLookup>,
+    snapshot: LazySnapshot,
+}
+
+impl Live<'_> {
+    fn candidate(
+        &mut self,
+        id: String,
+        transcript: PathBuf,
+        native: Option<&Path>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Candidate> {
+        let source = native.map_or_else(|| transcript.clone(), Path::to_path_buf);
+        let dependencies = live_dependencies(self.root, &id, transcript);
+        let (Ok(mut fp), Ok(modified)) = (fingerprint(&dependencies), modified_ns(&source)) else {
+            diagnostics.push(unavailable(&source, SESSION_METADATA));
+            return None;
+        };
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id,
+        };
+        let source = source.to_string_lossy().into_owned();
+        let known = self
+            .lookup
+            .and_then(|lookup| lookup.known(&source))
+            .is_some_and(|known| known.key == key && known.fingerprint == fp);
+        let snapshot = if known {
+            None
+        } else if let Some((snap, snap_fp)) =
+            self.snapshot
+                .acquire(&self.summaries, self.staging, diagnostics)
+        {
+            if fingerprint(&self.summaries_dependencies).ok().as_ref() == Some(snap_fp) {
+                Some(Arc::clone(snap))
+            } else {
+                if let Ok(refreshed) = fingerprint(&dependencies) {
+                    fp = refreshed;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        Some(Candidate {
+            live: true,
+            modified,
+            raw: RawSession {
+                key,
+                source,
+                dependencies,
+                fingerprint: fp,
+                snapshot,
+            },
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NativeKind {
+    Database,
+    Legacy,
+    Irregular,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct NativeConversation {
+    id: String,
+    path: PathBuf,
+    kind: NativeKind,
+}
+
+fn native_conversations(
+    conversations: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<NativeConversation> {
+    let entries = match check_regular_dir(conversations) {
+        Ok(false) => return Vec::new(),
+        Ok(true) => fs::read_dir(conversations),
+        Err(diag) => {
+            diagnostics.push(diag);
+            return Vec::new();
+        }
+    };
+    let Ok(entries) = entries else {
+        diagnostics.push(unavailable(conversations, NATIVE_ENUMERATION));
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            diagnostics.push(unavailable(conversations, NATIVE_ENUMERATION));
+            continue;
+        };
+        let path = entry.path();
+        let kind = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("db") => NativeKind::Database,
+            Some("pb") => NativeKind::Legacy,
+            _ => continue,
+        };
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|id| valid_id(id))
+        else {
+            diagnostics.push(unavailable(
+                &path,
+                "Antigravity native conversation name is not a valid session id",
+            ));
+            continue;
+        };
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_file() => found.push(NativeConversation {
+                id: id.to_owned(),
+                path,
+                kind,
+            }),
+            Ok(_) => found.push(NativeConversation {
+                id: id.to_owned(),
+                path,
+                kind: NativeKind::Irregular,
+            }),
+            Err(_) => diagnostics.push(unavailable(&path, SESSION_METADATA)),
+        }
+    }
+    found.sort();
+    found
 }
 
 fn discover_archived(
@@ -1188,7 +947,7 @@ fn discover_archived(
         let source = path.to_string_lossy().into_owned();
         let dependencies = vec![path.clone()];
         let Ok(fp) = fingerprint(&dependencies) else {
-            diagnostics.push(unavailable(&path, "Session metadata could not be read"));
+            diagnostics.push(unavailable(&path, SESSION_METADATA));
             continue;
         };
         let cached = lookup
@@ -1205,7 +964,7 @@ fn discover_archived(
             }
         }
         let Ok(modified) = modified_ns(&path) else {
-            diagnostics.push(unavailable(&path, "Session metadata could not be read"));
+            diagnostics.push(unavailable(&path, SESSION_METADATA));
             continue;
         };
         let id = cached.map_or_else(|| session_id_from_path(&path), |k| k.key.id);
@@ -1244,40 +1003,14 @@ impl LazySnapshot {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<(&Arc<PrivateSnapshot>, &Fingerprint)> {
         if matches!(self, Self::Pending) {
-            match fs::symlink_metadata(database) {
-                Ok(meta) if meta.is_file() => {
-                    if let Ok((snap, fp)) = sqlite::snapshot_at(database, staging) {
-                        *self = Self::Ready(snap, fp);
-                    } else {
-                        diagnostics.push(diagnostic(
-                            Agent::Antigravity,
-                            database,
-                            "metadata_unavailable",
-                            "Antigravity summaries database could not be snapshotted",
-                        ));
-                        *self = Self::Failed;
-                    }
+            *self = match snapshot_summaries(database, staging) {
+                Ok(Some((snap, fp))) => Self::Ready(snap, fp),
+                Ok(None) => Self::Absent,
+                Err(failure) => {
+                    diagnostics.push(failure);
+                    Self::Failed
                 }
-                Ok(_) => {
-                    diagnostics.push(diagnostic(
-                        Agent::Antigravity,
-                        database,
-                        "metadata_unavailable",
-                        "Antigravity summaries database is not a regular file",
-                    ));
-                    *self = Self::Failed;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => *self = Self::Absent,
-                Err(_) => {
-                    diagnostics.push(diagnostic(
-                        Agent::Antigravity,
-                        database,
-                        "metadata_unavailable",
-                        "Antigravity summaries database metadata could not be read",
-                    ));
-                    *self = Self::Failed;
-                }
-            }
+            };
         }
         match self {
             Self::Ready(snap, fp) => Some((snap, fp)),
@@ -1291,10 +1024,6 @@ impl Source for Antigravity {
         Agent::Antigravity
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep live and archived discovery orchestration together"
-    )]
     fn discover_with(
         &self,
         ctx: &DiscoveryContext,
@@ -1303,24 +1032,26 @@ impl Source for Antigravity {
         if ctx.roots.antigravity_data.as_os_str().is_empty() {
             return Ok(Discovery {
                 sessions: Vec::new(),
-                diagnostics: vec![unavailable(
-                    &ctx.roots.antigravity_data,
-                    "Required session store could not be enumerated",
-                )],
+                diagnostics: vec![unavailable(&ctx.roots.antigravity_data, STORE_ENUMERATION)],
                 advisories: Vec::new(),
                 complete_agents: BTreeSet::new(),
             });
         }
-        let brain = ctx.roots.antigravity_data.join("brain");
-        let annotations_dir = ctx.roots.antigravity_data.join("annotations");
-        let summaries_db = ctx.roots.antigravity_data.join("conversation_summaries.db");
-        let db_deps = sqlite::dependencies(&summaries_db);
+        let root = ctx.roots.antigravity_data.as_path();
+        let brain = root.join("brain");
+        let summaries = root.join("conversation_summaries.db");
+        let mut live = Live {
+            root,
+            summaries_dependencies: sqlite::dependencies(&summaries),
+            summaries,
+            staging: self.staging.as_deref(),
+            lookup,
+            snapshot: LazySnapshot::Pending,
+        };
         let mut diagnostics = Vec::new();
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
-        let live_dirs = list_live_dirs(&brain, &mut diagnostics);
-        let mut lazy_snap = LazySnapshot::Pending;
 
-        for dir in live_dirs {
+        for dir in list_live_dirs(&brain, &mut diagnostics) {
             let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
                 diagnostics.push(unavailable(
                     &dir,
@@ -1336,68 +1067,49 @@ impl Source for Antigravity {
                     continue;
                 }
             };
-            let source = transcript.to_string_lossy().into_owned();
-            let mut dependencies = vec![
-                transcript.clone(),
-                annotations_dir.join(format!("{id}.pbtxt")),
-            ];
-            dependencies.extend(db_deps.iter().cloned());
-            let Ok(mut fp) = fingerprint(&dependencies) else {
-                diagnostics.push(unavailable(
-                    &transcript,
-                    "Session metadata could not be read",
-                ));
-                continue;
-            };
-            let Ok(modified) = modified_ns(&transcript) else {
-                diagnostics.push(unavailable(
-                    &transcript,
-                    "Session metadata could not be read",
-                ));
-                continue;
-            };
-            let key = SessionKey {
-                agent: Agent::Antigravity,
-                id: id.clone(),
-            };
-            let known = lookup
-                .and_then(|l| l.known(&source))
-                .filter(|k| k.key == key && k.fingerprint == fp);
-            let snapshot = if known.is_some() {
-                None
-            } else if let Some((snap, snap_fp)) =
-                lazy_snap.acquire(&summaries_db, self.staging.as_deref(), &mut diagnostics)
+            if let Some(candidate) = live.candidate(id.clone(), transcript, None, &mut diagnostics)
             {
-                if fingerprint(&db_deps).ok().as_ref() == Some(snap_fp) {
-                    Some(Arc::clone(snap))
-                } else {
-                    if let Ok(refreshed) = fingerprint(&dependencies) {
-                        fp = refreshed;
-                    }
-                    None
-                }
-            } else {
-                None
-            };
-            let candidate = Candidate {
-                live: true,
-                modified,
-                raw: RawSession {
-                    key,
-                    source,
-                    dependencies,
-                    fingerprint: fp,
-                    snapshot,
-                },
-            };
-            if chosen.get(&id).is_none_or(|old| candidate.beats(old)) {
                 chosen.insert(id, candidate);
             }
         }
 
+        let natives = native_conversations(&root.join("conversations"), &mut diagnostics);
+        let unexported: Vec<_> = natives
+            .iter()
+            .filter(|native| {
+                native.kind == NativeKind::Database && !chosen.contains_key(&native.id)
+            })
+            .collect();
+        for native in unexported {
+            let transcript = export_logs(root, &native.id).join("transcript_full.jsonl");
+            if let Some(candidate) = live.candidate(
+                native.id.clone(),
+                transcript,
+                Some(&native.path),
+                &mut diagnostics,
+            ) {
+                chosen.insert(native.id.clone(), candidate);
+            }
+        }
         if let Some(archive) = &self.archive {
             discover_archived(archive, lookup, &mut chosen, &mut diagnostics);
         }
+        diagnostics.extend(
+            natives
+                .iter()
+                .filter(|native| !chosen.contains_key(&native.id))
+                .filter_map(|native| match native.kind {
+                    NativeKind::Database => None,
+                    NativeKind::Legacy => Some(unsupported_transcript(
+                        &native.path,
+                        "Antigravity legacy conversation has no readable export",
+                    )),
+                    NativeKind::Irregular => Some(unavailable(
+                        &native.path,
+                        "Antigravity native conversation is not a regular file",
+                    )),
+                }),
+        );
 
         let complete_agents = if diagnostics.is_empty() {
             BTreeSet::from([Agent::Antigravity])
@@ -1423,7 +1135,11 @@ impl Source for Antigravity {
     }
 
     fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
-        jsonl::transcript(raw)
+        let deps = Dependencies::from_raw(raw).ok()?;
+        match native_state(&deps) {
+            Native::Absent => Some(deps.transcript),
+            Native::Readable(_) | Native::Unreadable(_) => None,
+        }
     }
 
     fn drifted(&self, raw: &RawSession) -> bool {
@@ -1463,69 +1179,6 @@ pub(crate) fn parse_file_from_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn pbtxt_handles_non_ascii_comments_separators_and_nested_blocks() {
-        let text = "# archived:true\n# café\nmeta { title:\"nested\" archived:true }\nmeta_colon:{ title:\"nested2\" }\ntitle:\"Real \\\"Title\\\"\" archived:true;\n";
-        let ann = parse_annotation(text).unwrap();
-        assert_eq!(ann.title.as_deref(), Some("Real \"Title\""));
-        assert!(ann.archived);
-
-        // Non-ASCII outside quotes never panics.
-        let non_ascii = "café title:\"Ok\" archived:false,";
-        let ann2 = parse_annotation(non_ascii).unwrap();
-        assert_eq!(ann2.title.as_deref(), Some("Ok"));
-        assert!(!ann2.archived);
-
-        // Unclosed quote returns Err.
-        assert!(parse_annotation("title:\"unclosed").is_err());
-    }
-
-    #[test]
-    fn workspace_cwd_validates_uris_and_percent_encoding() {
-        assert_eq!(
-            workspace_cwd(r#"["file:///Users/me/my%20repo?x=1#y"]"#),
-            Some(PathBuf::from("/Users/me/my repo"))
-        );
-        assert_eq!(
-            workspace_cwd(r#"["file://localhost/tmp/work"]"#),
-            Some(PathBuf::from("/tmp/work"))
-        );
-        assert_eq!(workspace_cwd(r#"["file://evil.example/etc/passwd"]"#), None);
-        assert_eq!(workspace_cwd(r#"["file:///tmp/%+1"]"#), None);
-        assert_eq!(workspace_cwd(r#"["file:///tmp/%00bad"]"#), None);
-    }
-
-    #[test]
-    fn user_input_handles_any_tag_order_and_preserves_trailing_text() {
-        let rec = json!({
-            "step_index": 0,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "created_at": "2026-08-10T10:00:00Z",
-            "content": "<USER_SETTINGS_CHANGE>\nModel\n</USER_SETTINGS_CHANGE>\n<USER_REQUEST>\nHello\n</USER_REQUEST>\nExtra note"
-        });
-        let entries = user_input_entries(&rec);
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].subtype.as_deref(), Some("user_settings_change"));
-        assert!(entries[0].automated);
-        assert_eq!(entries[1].origin, EntryOrigin::Human);
-        assert_eq!(entries[1].text, "Hello");
-        assert_eq!(entries[2].origin, EntryOrigin::Human);
-        assert_eq!(entries[2].text, "Extra note");
-
-        let sys_rec = json!({
-            "step_index": 1,
-            "source": "SYSTEM_SDK",
-            "type": "USER_INPUT",
-            "content": "<USER_REQUEST>\nInjected\n</USER_REQUEST>"
-        });
-        let sys_entries = user_input_entries(&sys_rec);
-        assert_eq!(sys_entries.len(), 1);
-        assert_eq!(sys_entries[0].origin, EntryOrigin::System);
-        assert!(sys_entries[0].automated);
-    }
 
     #[test]
     fn compressed_offset_read_is_rejected_at_offset_zero() {

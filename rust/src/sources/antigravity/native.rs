@@ -1,0 +1,565 @@
+use super::{
+    metadata::workspace_path,
+    proto::{Malformed, Message},
+    steps::{
+        ASK_QUESTION, CANCELED, CHECKPOINT, CODE_ACTION, CONVERSATION_HISTORY, Call, DONE,
+        EPHEMERAL_MESSAGE, ERROR, ERROR_MESSAGE, GENERIC, GREP_SEARCH, LIST_DIRECTORY, Logs,
+        PLANNER_RESPONSE, RUN_COMMAND, RUNNING, SEARCH_WEB, SYSTEM_MESSAGE, Step, TOOL_ERROR,
+        USER_INPUT, UserMatch, VIEW_FILE, spec,
+    },
+};
+use crate::{Result, sources::sqlite};
+use rusqlite::{Connection, OptionalExtension, Row, types::ValueRef};
+use serde_json::Value;
+use std::{collections::BTreeSet, path::PathBuf};
+
+#[derive(Clone, Copy)]
+enum DecodeError {
+    Malformed,
+    Unsupported,
+}
+
+impl From<Malformed> for DecodeError {
+    fn from(_: Malformed) -> Self {
+        Self::Malformed
+    }
+}
+
+type DecodeResult<T> = std::result::Result<T, DecodeError>;
+
+const fn status(code: u64) -> Option<&'static str> {
+    match code {
+        2 => Some(RUNNING),
+        3 => Some(DONE),
+        6 => Some(CANCELED),
+        7 => Some(ERROR),
+        _ => None,
+    }
+}
+
+fn time(metadata: &Message<'_>) -> DecodeResult<Option<jiff::Timestamp>> {
+    let Some(stamp) = metadata.message(1)? else {
+        return Ok(None);
+    };
+    let seconds = i64::from_ne_bytes(stamp.integer(1)?.unwrap_or_default().to_ne_bytes());
+    let nanos = i32::try_from(stamp.integer(2)?.unwrap_or_default())
+        .map_err(|_| DecodeError::Unsupported)?;
+    jiff::Timestamp::new(seconds, nanos)
+        .map(Some)
+        .map_err(|_| DecodeError::Unsupported)
+}
+
+fn text_fields(message: &Message<'_>, fields: &[u32]) -> DecodeResult<Vec<String>> {
+    fields
+        .iter()
+        .map(|field| message.texts(*field))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map(|texts| {
+            texts
+                .into_iter()
+                .flatten()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .map_err(DecodeError::from)
+}
+
+fn nested_text(message: &Message<'_>, field: u32, parts: &[u32]) -> DecodeResult<Vec<String>> {
+    Ok(message
+        .messages(field)?
+        .iter()
+        .map(|nested| text_fields(nested, parts))
+        .collect::<DecodeResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>())
+}
+
+fn joined(texts: &[String]) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    let unique = texts
+        .iter()
+        .map(String::as_str)
+        .filter(|text| seen.insert(*text))
+        .collect::<Vec<_>>();
+    (!unique.is_empty()).then(|| unique.join("\n"))
+}
+
+fn blob<'a>(row: &'a Row<'_>, index: usize) -> rusqlite::Result<Option<&'a [u8]>> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => Ok(Some(bytes)),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            String::new(),
+            other.data_type(),
+        )),
+    }
+}
+
+struct NativeRow<'a> {
+    index: u64,
+    kind: u64,
+    status: u64,
+    metadata: Option<&'a [u8]>,
+    error: Option<&'a [u8]>,
+    payload: Option<&'a [u8]>,
+    format: Option<u64>,
+}
+
+impl<'a> NativeRow<'a> {
+    fn read(row: &'a Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            index: row.get(0)?,
+            kind: row.get(1)?,
+            status: row.get(2)?,
+            metadata: blob(row, 3)?,
+            error: blob(row, 4)?,
+            payload: blob(row, 5)?,
+            format: row.get(6)?,
+        })
+    }
+
+    fn stub(&self) -> DecodeResult<Step> {
+        let kind = spec(self.kind);
+        let created_at = match self.metadata {
+            Some(metadata) => metadata_time(&Message::parse(metadata)?)?,
+            None => None,
+        };
+        Ok(Step {
+            index: self.index,
+            kind: kind.map_or_else(String::new, |spec| spec.name.into()),
+            source: kind.map_or_else(String::new, |spec| spec.source.into()),
+            status: status(self.status).unwrap_or_default().into(),
+            created_at,
+            ..Step::default()
+        })
+    }
+}
+
+struct Decoded {
+    step: Step,
+    witness: Vec<String>,
+    complete: bool,
+}
+
+fn metadata_time(metadata: &Message<'_>) -> DecodeResult<Option<String>> {
+    Ok(time(metadata)?.map(|stamp| stamp.to_string()))
+}
+
+fn planner(body: &Message<'_>, mut step: Step) -> DecodeResult<Step> {
+    step.content = body.text(1)?.or(body.text(8)?).map(str::to_owned);
+    step.thinking = body.text(3)?.map(str::to_owned);
+    step.tool_calls = Some(
+        body.messages(7)?
+            .into_iter()
+            .map(|call| {
+                let name = call
+                    .text(2)?
+                    .or(call.text(9)?)
+                    .filter(|name| !name.is_empty())
+                    .ok_or(DecodeError::Unsupported)?;
+                let args = call
+                    .text(3)?
+                    .map_or(Value::Null, |args| Value::String(args.into()));
+                Ok(Call::new(name.into(), args))
+            })
+            .collect::<DecodeResult<Vec<_>>>()?,
+    );
+    Ok(step)
+}
+
+fn error_text(message: &Message<'_>) -> DecodeResult<Option<String>> {
+    Ok(joined(&text_fields(message, &[2, 3])?))
+}
+
+fn code_action_text(body: &Message<'_>) -> DecodeResult<Vec<String>> {
+    let mut edits = Vec::new();
+    for action in body.messages(1)? {
+        for change in action.messages(1)? {
+            for location in change.messages(4)? {
+                edits.extend(nested_text(&location, 6, &[2])?);
+            }
+        }
+    }
+    if !edits.is_empty() {
+        return Ok(edits);
+    }
+    Ok(body
+        .messages(2)?
+        .iter()
+        .map(|result| nested_text(result, 1, &[8]))
+        .collect::<DecodeResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>())
+}
+
+fn question_text(body: &Message<'_>) -> DecodeResult<Vec<String>> {
+    Ok(body
+        .messages(1)?
+        .iter()
+        .map(|question| {
+            Ok([
+                text_fields(question, &[1, 4])?,
+                nested_text(question, 2, &[1, 2])?,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>())
+        })
+        .collect::<DecodeResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>())
+}
+
+fn tool_content(kind: &str, body: &Message<'_>) -> DecodeResult<(Vec<String>, bool)> {
+    let mut texts = match kind {
+        GENERIC => nested_text(body, 2, &[1])?,
+        RUN_COMMAND => [text_fields(body, &[2])?, nested_text(body, 21, &[1])?]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        VIEW_FILE => text_fields(body, &[1, 4])?,
+        LIST_DIRECTORY => nested_text(body, 3, &[1])?,
+        GREP_SEARCH => nested_text(body, 4, &[1, 3, 4])?,
+        SEARCH_WEB => text_fields(body, &[5])?,
+        CODE_ACTION => code_action_text(body)?,
+        ASK_QUESTION => question_text(body)?,
+        TOOL_ERROR => Vec::new(),
+        _ => return Err(DecodeError::Unsupported),
+    };
+    // CODE_ACTION payloads hold only part of the edit, so they need a matching export.
+    let complete = kind != CODE_ACTION
+        && (!texts.is_empty() || matches!(kind, LIST_DIRECTORY | GREP_SEARCH | TOOL_ERROR));
+    if kind == LIST_DIRECTORY {
+        texts.splice(0..0, text_fields(body, &[1])?);
+    }
+    Ok((texts, complete))
+}
+
+fn system_text(name: &str, body: &Message<'_>) -> DecodeResult<Option<Vec<String>>> {
+    Ok(Some(match name {
+        CHECKPOINT => text_fields(body, &[4, 5])?,
+        EPHEMERAL_MESSAGE => text_fields(body, &[1])?,
+        SYSTEM_MESSAGE => [
+            text_fields(body, &[1])?,
+            nested_text(body, 2, &[2])?,
+            nested_text(body, 4, &[2, 3, 4])?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
+        ERROR_MESSAGE => nested_text(body, 3, &[9, 2])?,
+        CONVERSATION_HISTORY => Vec::new(),
+        _ => return Ok(None),
+    }))
+}
+
+impl Decoded {
+    fn decode(row: &NativeRow<'_>) -> DecodeResult<Self> {
+        if row.format.is_some_and(|format| format != 0) {
+            return Err(DecodeError::Unsupported);
+        }
+        let spec = spec(row.kind).ok_or(DecodeError::Unsupported)?;
+        let payload = Message::parse(row.payload.ok_or(DecodeError::Unsupported)?)?;
+        if payload.integer(1)? != Some(row.kind) || payload.integer(4)? != Some(row.status) {
+            return Err(DecodeError::Malformed);
+        }
+        let mut step = row.stub()?;
+        if step.created_at.is_none()
+            && let Some(meta) = payload.message(5)?
+        {
+            step.created_at = metadata_time(&meta)?;
+        }
+        let body = payload
+            .message(spec.field)?
+            .ok_or(DecodeError::Unsupported)?;
+        let mut complete = status(row.status).is_some();
+        let witness = match spec.name {
+            USER_INPUT => {
+                let prompt = body.text(2)?.ok_or(DecodeError::Malformed)?;
+                step.content = Some(prompt.to_owned());
+                Vec::new()
+            }
+            PLANNER_RESPONSE => {
+                step = planner(&body, step)?;
+                Vec::new()
+            }
+            name => {
+                if let Some(text) = system_text(name, &body)? {
+                    text
+                } else {
+                    let (text, recovered) = tool_content(name, &body)?;
+                    complete &=
+                        recovered || matches!(step.status.as_str(), RUNNING | CANCELED | ERROR);
+                    text
+                }
+            }
+        };
+        if !matches!(spec.name, PLANNER_RESPONSE | USER_INPUT) {
+            step.content = joined(&witness);
+        }
+        if matches!(step.status.as_str(), ERROR | CANCELED) {
+            let error = row
+                .error
+                .map(Message::parse)
+                .transpose()?
+                .or(payload.message(31)?);
+            if let Some(error) = error {
+                step.error = error_text(&error)?;
+            }
+        }
+        Ok(Self {
+            step,
+            witness,
+            complete,
+        })
+    }
+
+    fn matches_content(&self, candidate: &Step) -> bool {
+        if self.step.error.as_ref().is_some_and(|native| {
+            candidate
+                .error
+                .as_ref()
+                .is_some_and(|export| native != export)
+        }) {
+            return false;
+        }
+        match self.step.kind.as_str() {
+            USER_INPUT => candidate.user_match(self.step.text()).is_some(),
+            PLANNER_RESPONSE => {
+                candidate.text() == self.step.text()
+                    && candidate.reasoning() == self.step.reasoning()
+                    && candidate.calls() == self.step.calls()
+            }
+            GENERIC => candidate.text().trim() == self.step.text().trim(),
+            _ => {
+                !self.witness.is_empty()
+                    && self
+                        .witness
+                        .iter()
+                        .all(|text| contains_text(candidate.text(), text))
+            }
+        }
+    }
+
+    fn reconcile(mut self, logs: &Logs) -> Reconciled {
+        let unverified = |step| Reconciled {
+            step,
+            verified: false,
+        };
+        if self.complete && self.step.kind != USER_INPUT {
+            return Reconciled {
+                step: self.step,
+                verified: true,
+            };
+        }
+        let (export, corroborated) = match select_export(logs, &self.step, |candidate| {
+            self.matches_content(candidate)
+        }) {
+            Selection::Ambiguous => return unverified(self.step),
+            Selection::NoMatch => {
+                return Reconciled {
+                    step: self.step,
+                    verified: self.complete,
+                };
+            }
+            Selection::Found { step, corroborated } => (step, corroborated),
+        };
+        if self.step.kind == USER_INPUT {
+            if export.user_match(self.step.text()) != Some(UserMatch::Wrapped) {
+                return Reconciled {
+                    step: self.step,
+                    verified: self.complete,
+                };
+            }
+            if !corroborated {
+                return unverified(self.step);
+            }
+            self.step.content = export.content;
+            return Reconciled {
+                step: self.step,
+                verified: self.complete,
+            };
+        }
+        if corroborated && !self.step.status.is_empty() {
+            return Reconciled {
+                step: enrich(*export, &self.step),
+                verified: true,
+            };
+        }
+        unverified(self.step)
+    }
+}
+
+fn contains_text(content: &str, witness: &str) -> bool {
+    if content.contains(witness) {
+        return true;
+    }
+    let mut remaining = content;
+    for line in witness.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((_, rest)) = remaining.split_once(line.trim_end()) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    true
+}
+
+fn native_identity_matches(native: &Step, export: &Step) -> bool {
+    (native.kind.is_empty() || native.kind == export.kind)
+        && (native.source.is_empty() || native.source == export.source)
+        && (native.status.is_empty() || native.status == export.status)
+        && matching_time(native, export)
+}
+
+fn matching_time(native: &Step, export: &Step) -> bool {
+    let (Some(native), Some(timestamp)) = (native.time(), export.time()) else {
+        return false;
+    };
+    if native.as_second() != timestamp.as_second() {
+        return false;
+    }
+    let digits = export
+        .created_at
+        .as_deref()
+        .and_then(|time| time.split_once('.'))
+        .map_or(0, |(_, fraction)| {
+            fraction
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .take(9)
+                .count()
+        });
+    let precision = 10i32.pow(9 - u32::try_from(digits).unwrap_or_default());
+    native.subsec_nanosecond() / precision == timestamp.subsec_nanosecond() / precision
+}
+
+struct Reconciled {
+    step: Step,
+    verified: bool,
+}
+
+enum Selection {
+    NoMatch,
+    Ambiguous,
+    Found { step: Box<Step>, corroborated: bool },
+}
+
+fn select_export(logs: &Logs, native: &Step, matches: impl Fn(&Step) -> bool) -> Selection {
+    let mut found = logs.candidates(native.index).filter(|(candidate, _)| {
+        !candidate.truncated() && native_identity_matches(native, candidate) && matches(candidate)
+    });
+    let Some((selected, origin)) = found.next() else {
+        return Selection::NoMatch;
+    };
+    if found.any(|(other, _)| !selected.same_version(other)) {
+        return Selection::Ambiguous;
+    }
+    let corroborated = native.time() == selected.time()
+        || logs.candidates(native.index).any(|(candidate, kind)| {
+            kind != origin
+                && native_identity_matches(native, candidate)
+                && selected.same_version(candidate)
+        });
+    Selection::Found {
+        step: Box::new(selected.clone()),
+        corroborated,
+    }
+}
+
+fn enrich(export: Step, native: &Step) -> Step {
+    Step {
+        created_at: native.created_at.clone().or(export.created_at),
+        error: native.error.clone().or(export.error),
+        ..export
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NativeRead {
+    pub(super) unverified: u64,
+    pub(super) malformed: u64,
+    pub(super) count: u64,
+    pub(super) gaps: bool,
+}
+
+pub(super) fn check(connection: &Connection) -> Result<()> {
+    sqlite::require(
+        &sqlite::columns(connection, "steps")?,
+        &["idx", "step_type", "status", "step_payload"],
+        "Antigravity steps",
+    )
+}
+
+pub(super) fn read(
+    connection: &Connection,
+    logs: &Logs,
+    visit: &mut dyn FnMut(Step) -> Result<()>,
+) -> Result<NativeRead> {
+    let columns = sqlite::columns(connection, "steps")?;
+    let sql = format!(
+        "SELECT idx, step_type, status, {}, {}, step_payload, {} FROM steps ORDER BY idx",
+        sqlite::optional(&columns, "metadata"),
+        sqlite::optional(&columns, "error_details"),
+        sqlite::optional(&columns, "step_format")
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query([])?;
+    let mut result = NativeRead::default();
+    while let Some(row) = rows.next()? {
+        let expected = result.count;
+        result.count += 1;
+        let Ok(row) = NativeRow::read(row) else {
+            result.malformed += 1;
+            continue;
+        };
+        result.gaps |= row.index != expected;
+        match Decoded::decode(&row) {
+            Ok(decoded) => {
+                let reconciled = decoded.reconcile(logs);
+                result.unverified += u64::from(!reconciled.verified);
+                visit(reconciled.step)?;
+            }
+            Err(DecodeError::Malformed) => result.malformed += 1,
+            Err(DecodeError::Unsupported) => {
+                result.unverified += 1;
+                if let Ok(stub) = row.stub()
+                    && let Selection::Found { step, .. } =
+                        select_export(logs, &stub, |candidate| stub.time() == candidate.time())
+                {
+                    visit(enrich(*step, &stub))?;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn workspace(connection: &Connection) -> Result<Option<PathBuf>> {
+    if !sqlite::table_exists(connection, "trajectory_metadata_blob")? {
+        return Ok(None);
+    }
+    let data: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob WHERE id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let metadata = Message::parse(&data)?;
+    for workspace in metadata.messages(1)? {
+        if let Some(uri) = workspace.text(1)?
+            && let Some(path) = workspace_path(uri)
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(metadata.text(7)?.and_then(workspace_path))
+}

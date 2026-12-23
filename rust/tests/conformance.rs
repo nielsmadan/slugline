@@ -13,8 +13,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const REQUIRED: [&str; 11] = [
+const REQUIRED: [&str; 12] = [
     "antigravity",
+    "antigravity_native",
     "claude",
     "codex",
     "cursor",

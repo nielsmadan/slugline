@@ -4,8 +4,9 @@ use slugline::{
     Agent, DiscoveryContext, Entry, EntryOrigin, Error, Kind, Result, Searchable, SessionKey,
     TitleOrigin, resolve_roots,
     sources::{
-        Discovery, DiscoveryLookup, Fingerprint, KnownSource, ParseOptions, ParsedSession,
-        RawSession, Source, fingerprint_paths, source_for, source_for_in, sqlite,
+        Discovery, DiscoveryLookup, FileIdentity, Fingerprint, KnownSource, ParseOptions,
+        ParsedSession, RawSession, ResumeGuard, Source, fingerprint_paths, source_for,
+        source_for_in, sqlite,
     },
 };
 use std::{
@@ -412,8 +413,14 @@ fn readers_leave_every_store_file_unchanged() {
         .unwrap();
     let opencode = opencode_store(&ctx);
     mapping_session(&opencode);
+    antigravity_store(&ctx, "main");
     let before = tree(dir.path());
-    for agent in [Agent::Cursor, Agent::Devin, Agent::Opencode] {
+    for agent in [
+        Agent::Cursor,
+        Agent::Devin,
+        Agent::Opencode,
+        Agent::Antigravity,
+    ] {
         let source = source_for(&ctx, agent).unwrap();
         let found = discover(source.as_ref(), &ctx);
         assert!(found.complete_agents.contains(&agent), "{agent}");
@@ -440,7 +447,13 @@ fn sqlite_backed_readers_reject_offset_reads() {
     cursor(&ctx, "main");
     devin_session(&devin_store(&ctx), "main", "prompt");
     opencode_session(&opencode_store(&ctx), "main", "prompt");
-    for agent in [Agent::Cursor, Agent::Devin, Agent::Opencode] {
+    antigravity_store(&ctx, "main");
+    for agent in [
+        Agent::Cursor,
+        Agent::Devin,
+        Agent::Opencode,
+        Agent::Antigravity,
+    ] {
         let source = source_for(&ctx, agent).unwrap();
         let found = discover(source.as_ref(), &ctx);
         let raw = &found.sessions[0];
@@ -464,6 +477,228 @@ fn sqlite_backed_readers_reject_offset_reads() {
         let (parsed, entries) = parse(source.as_ref(), raw);
         assert_eq!((parsed.consumed, parsed.lines), (None, None), "{agent}");
         assert_eq!(parsed.entries, entries.len() as u64, "{agent}");
+    }
+}
+
+const NATIVE_PROMPT: &str = "080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074";
+const NATIVE_ANSWER: &str = "080f20032a080a0608a1c2e6d306a2010f0a0d6e617469766520616e73776572";
+
+fn antigravity_store(ctx: &DiscoveryContext, id: &str) -> PathBuf {
+    let root = &ctx.roots.antigravity_data;
+    fs::create_dir_all(root.join("brain")).unwrap();
+    Connection::open(root.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, \
+             title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '', \
+             step_count INTEGER, parent_conversation_id TEXT NOT NULL DEFAULT ''); \
+             INSERT INTO conversation_summaries VALUES ('main', 'Native title', '', 2, '');",
+        )
+        .unwrap();
+    let path = root.join("conversations").join(format!("{id}.db"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, \
+             status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, \
+             step_format INTEGER); \
+             INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, X'{NATIVE_PROMPT}', 0); \
+             INSERT INTO steps VALUES (1, 15, 3, NULL, NULL, X'{NATIVE_ANSWER}', 0);"
+        ))
+        .unwrap();
+    path
+}
+
+#[test]
+fn antigravity_native_sessions_are_read_whole_and_drift_with_their_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let database = antigravity_store(&ctx, "main");
+    let source = source_for(&ctx, Agent::Antigravity).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    let raw = find(&found, "main");
+    assert_eq!(source.transcript(raw), None);
+    assert_eq!(
+        texts(&parse(source.as_ref(), raw).1),
+        ["native prompt", "native answer"]
+    );
+    let guarded = source.parse(
+        raw,
+        &ParseOptions {
+            guard: Some(ResumeGuard {
+                key: raw.key.clone(),
+                identity: FileIdentity { dev: 0, ino: 0 },
+                companions: String::new(),
+            }),
+            ..ParseOptions::default()
+        },
+        None,
+        &mut |_| Ok(()),
+    );
+    assert!(matches!(guarded, Err(Error::ResumeRejected)));
+    assert!(!source.drifted(raw));
+    Connection::open(&database)
+        .unwrap()
+        .execute("DELETE FROM steps WHERE idx = 1", [])
+        .unwrap();
+    assert!(source.drifted(raw));
+}
+
+#[test]
+fn antigravity_native_conversations_beat_archived_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let database = antigravity_store(&ctx, "main");
+    write(
+        &ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join("antigravity/main.jsonl"),
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\
+         \"status\":\"DONE\",\"created_at\":\"2026-08-10T10:00:00Z\",\
+         \"content\":\"archived prompt\"}\n",
+    );
+    let source = source_for(&ctx, Agent::Antigravity).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    assert_eq!(found.sessions.len(), 1);
+    assert_eq!(found.sessions[0].source, database.to_string_lossy());
+    assert_eq!(
+        texts(&parse(source.as_ref(), &found.sessions[0]).1),
+        ["native prompt", "native answer"]
+    );
+}
+
+#[test]
+fn antigravity_reports_conversations_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let database = antigravity_store(&ctx, "main");
+    let root = &ctx.roots.antigravity_data;
+    let conversations = root.join("conversations");
+    write(&conversations.join("legacy.pb"), "legacy");
+    write(&conversations.join("bad id.db"), "not a conversation");
+    write(&conversations.join("notes.txt"), "not a conversation");
+    symlink(&database, conversations.join("link.db")).unwrap();
+    let source = source_for(&ctx, Agent::Antigravity).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    let ids: Vec<_> = found
+        .sessions
+        .iter()
+        .map(|raw| raw.key.id.as_str())
+        .collect();
+    assert_eq!(ids, ["main"]);
+    let mut problems: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diag| (diag.code.as_str(), diag.source.clone().unwrap()))
+        .collect();
+    problems.sort();
+    let at = |name: &str| conversations.join(name).to_string_lossy().into_owned();
+    assert_eq!(
+        problems,
+        [
+            ("source_unavailable", at("bad id.db")),
+            ("source_unavailable", at("link.db")),
+            ("unsupported_transcript", at("legacy.pb")),
+        ]
+    );
+    assert!(found.complete_agents.is_empty());
+
+    fs::remove_file(conversations.join("bad id.db")).unwrap();
+    fs::remove_file(conversations.join("link.db")).unwrap();
+    write(
+        &root.join("brain/legacy/.system_generated/logs/transcript_full.jsonl"),
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\
+         \"status\":\"DONE\",\"created_at\":\"2026-08-10T10:00:00Z\",\"content\":\"exported\"}\n",
+    );
+    fs::create_dir(conversations.join("legacy.db")).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    assert_eq!(found.diagnostics, []);
+    let (parsed, _) = parse(source.as_ref(), find(&found, "legacy"));
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .map(|diag| (diag.code.as_str(), diag.source.clone().unwrap()))
+            .collect::<Vec<_>>(),
+        [("source_unavailable", at("legacy.db"))]
+    );
+    let ids: Vec<_> = found
+        .sessions
+        .iter()
+        .map(|raw| raw.key.id.as_str())
+        .collect();
+    assert_eq!(ids, ["legacy", "main"]);
+    assert!(found.complete_agents.contains(&Agent::Antigravity));
+}
+
+#[test]
+fn antigravity_unsnapshottable_native_conversations_fall_back_and_ask_for_a_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let database = antigravity_store(&ctx, "main");
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/main/.system_generated/logs/transcript_full.jsonl"),
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\
+         \"status\":\"DONE\",\"created_at\":\"2026-08-10T10:00:00Z\",\"content\":\"exported prompt\"}\n",
+    );
+    let source = source_for(&ctx, Agent::Antigravity).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+    let (parsed, entries) = parse(source.as_ref(), find(&found, "main"));
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+    let export = ctx
+        .roots
+        .antigravity_data
+        .join("brain/main/.system_generated/logs/transcript_full.jsonl");
+    assert_eq!(texts(&entries), ["exported prompt"]);
+    assert!(parsed.recheck);
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .map(|diag| (diag.code.as_str(), diag.source.clone().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "unsupported_transcript",
+                export.to_string_lossy().into_owned()
+            ),
+            (
+                "source_unavailable",
+                database.to_string_lossy().into_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn antigravity_sessions_drift_with_their_export_logs_and_workspace_mappings() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    antigravity_store(&ctx, "main");
+    let root = ctx.roots.antigravity_data.clone();
+    let logs = root.join("brain/main/.system_generated/logs");
+    write(
+        &logs.join("transcript_full.jsonl"),
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\
+         \"status\":\"DONE\",\"created_at\":\"2026-08-10T10:00:00Z\",\"content\":\"native prompt\"}\n",
+    );
+    let source = source_for(&ctx, Agent::Antigravity).unwrap();
+    for changed in [
+        logs.join("transcript.jsonl"),
+        root.join("history.jsonl"),
+        root.join("cache/last_conversations.json"),
+    ] {
+        let found = discover(source.as_ref(), &ctx);
+        let raw = find(&found, "main");
+        assert!(!source.drifted(raw));
+        write(&changed, "{}\n");
+        assert!(source.drifted(raw), "{}", changed.display());
     }
 }
 

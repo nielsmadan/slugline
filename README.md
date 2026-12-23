@@ -37,6 +37,8 @@ Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time,
   as the seed. The cursor records the file's identity and a digest of the bytes before its offset,
   so a replaced or rewritten transcript fails with `ResumeRejected` instead of returning the wrong
   entries; read it again from an initial `TailCursor`.
+  An Antigravity conversation with a native database is read in full by `read_raw` and has no next
+  offset; a tail read of its exported transcript sees only that file.
 
 In Rust, the lower-level `sources` module exposes each agent's reader and the hooks callers use to
 keep their own caches. See [`python/README.md`](python/README.md) for Python usage and

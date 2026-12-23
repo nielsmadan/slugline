@@ -1,0 +1,950 @@
+{
+  "schema_version": 1,
+  "description": "Antigravity native conversations: native steps take precedence over exports (adding native-only steps and dropping rewound export steps) and are read when no export exists; unverified steps, step gaps, a step count mismatch and ambiguous or uncorroborated export context make a read incomplete while a bare export prompt needs no corroboration, and an unreadable database falls back to its export; clipped or short exports are incomplete, and the working directory falls back to the native trajectory, exact-ID history and cache mappings, then the parent.",
+  "now_ms": 1786360200000,
+  "mtime_ms": 1786356600000,
+  "files": {
+    ".gemini/antigravity-cli/brain/44444444-4444-4444-8444-444444444444/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:00Z",
+        "content": "<USER_REQUEST>\nFix the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCurrent time: 2026-08-10\n</ADDITIONAL_METADATA>"
+      },
+      {
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:01Z",
+        "content": "Running it.",
+        "thinking": "Need make",
+        "tool_calls": [
+          {
+            "name": "run_command",
+            "args": {
+              "CommandLine": "make"
+            }
+          }
+        ]
+      },
+      {
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:02Z",
+        "content": "rewound output"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/55555555-5555-4555-8555-555555555555/.system_generated/logs/transcript.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:10Z",
+        "content": "<USER_REQUEST>\nSummarize the log\n</USER_REQUEST>"
+      },
+      {
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:11Z",
+        "content": "First lines\n<truncated 40 bytes>\nlast lines",
+        "truncated_fields": [
+          "content"
+        ]
+      }
+    ],
+    ".gemini/antigravity-cli/brain/66666666-6666-4666-8666-666666666666/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:20Z",
+        "content": "<USER_REQUEST>\nCheck the parser\n</USER_REQUEST>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/77777777-7777-4777-8777-777777777777/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:30Z",
+        "content": "<USER_REQUEST>\nList the tests\n</USER_REQUEST>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:12Z",
+        "content": "<USER_REQUEST>\nFallback prompt\n</USER_REQUEST>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:13Z",
+        "content": "<USER_REQUEST>\nPlan it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\na\n</ADDITIONAL_METADATA>"
+      },
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:13Z",
+        "content": "<USER_REQUEST>\nPlan it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nb\n</ADDITIONAL_METADATA>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/ffffffff-ffff-4fff-8fff-ffffffffffff/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:14Z",
+        "content": "<USER_REQUEST>\nCheck precision\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nc\n</ADDITIONAL_METADATA>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/ffffffff-ffff-4fff-8fff-ffffffffffff/.system_generated/logs/transcript.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:14Z",
+        "content": "<USER_REQUEST>\nCheck precision\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nc\n</ADDITIONAL_METADATA>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/12121212-1212-4121-8121-121212121212/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:15Z",
+        "content": "<USER_REQUEST>\nSingle log\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nd\n</ADDITIONAL_METADATA>"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/13131313-1313-4131-8131-131313131313/.system_generated/logs/transcript_full.jsonl": [
+      {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-08-10T10:00:16Z",
+        "content": "Bare prompt"
+      }
+    ],
+    ".gemini/antigravity-cli/brain/88888888-8888-4888-8888-888888888888/.user_uploaded/notes.txt": "uploaded",
+    ".gemini/antigravity-cli/conversations/dddddddd-dddd-4ddd-8ddd-dddddddddddd.db": "not a database",
+    ".gemini/antigravity-cli/conversations/notes.txt": "not a conversation",
+    ".gemini/antigravity-cli/conversations/99999999-9999-4999-8999-999999999999.db": "not a database",
+    ".gemini/antigravity-cli/history.jsonl": [
+      {
+        "display": "Summarize the log",
+        "conversationId": "55555555-5555-4555-8555-555555555555",
+        "workspace": "/fixture/history"
+      },
+      {
+        "display": "Check the parser",
+        "conversationId": "66666666-6666-4666-8666-666666666666",
+        "workspace": "/fixture/one"
+      },
+      {
+        "display": "Check the parser",
+        "conversationId": "66666666-6666-4666-8666-666666666666",
+        "workspace": "file:///fixture/two"
+      }
+    ],
+    ".gemini/antigravity-cli/cache/last_conversations.json": "{\"/fixture/cached\": \"77777777-7777-4777-8777-777777777777\"}"
+  },
+  "databases": {
+    ".gemini/antigravity-cli/conversation_summaries.db": {
+      "schema_sql": "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '', step_count INTEGER, parent_conversation_id TEXT NOT NULL DEFAULT '');",
+      "seed_sql": "INSERT INTO conversation_summaries VALUES ('44444444-4444-4444-8444-444444444444', '', '', 4, ''); INSERT INTO conversation_summaries VALUES ('55555555-5555-4555-8555-555555555555', '', '', 2, ''); INSERT INTO conversation_summaries VALUES ('66666666-6666-4666-8666-666666666666', '', '', 1, '55555555-5555-4555-8555-555555555555'); INSERT INTO conversation_summaries VALUES ('77777777-7777-4777-8777-777777777777', '', '', 2, ''); INSERT INTO conversation_summaries VALUES ('88888888-8888-4888-8888-888888888888', '', '[\"file:///fixture/native%20only\"]', 2, ''); INSERT INTO conversation_summaries VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '', '', 3, ''); INSERT INTO conversation_summaries VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '', '', 2, ''); INSERT INTO conversation_summaries VALUES ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', '', '', 3, ''); INSERT INTO conversation_summaries VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', '', '', 1, ''); INSERT INTO conversation_summaries VALUES ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', '', '', 1, ''); INSERT INTO conversation_summaries VALUES ('ffffffff-ffff-4fff-8fff-ffffffffffff', '', '', 1, ''); INSERT INTO conversation_summaries VALUES ('12121212-1212-4121-8121-121212121212', '', '', 1, ''); INSERT INTO conversation_summaries VALUES ('13131313-1313-4131-8131-131313131313', '', '', 1, '');"
+    },
+    ".gemini/antigravity-cli/conversations/44444444-4444-4444-8444-444444444444.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER); CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608a0c2e6d3069a010f120d46697820746865206275696c64', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (1, 15, 3, X'080f20032a080a0608a1c2e6d306a2013f0a0b52756e6e696e672069742e1a094e656564206d616b653a25120b72756e5f636f6d6d616e641a167b22436f6d6d616e644c696e65223a226d616b65227d', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (2, 21, 3, X'081520032a0d0a0b08a5c2e6d3061080e59a77e2011312046d616b65aa010a0a086275696c64206f6b', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (3, 15, 3, X'080f20032a080a0608a6c2e6d306a201170a15546865206275696c6420706173736573206e6f772e', 0); INSERT INTO trajectory_metadata_blob VALUES ('main', X'0a1d0a1b66696c653a2f2f2f666978747572652f6e61746976652532307773');"
+    },
+    ".gemini/antigravity-cli/conversations/88888888-8888-4888-8888-888888888888.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608c8c2e6d3069a011312114578706c61696e20746865206361636865', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (1, 15, 3, X'080f20032a080a0608c9c2e6d306a201140a124974206d656d6f697a65732072656164732e', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608d2c2e6d3069a010f120d45646974207468652066696c65', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (1, 5, 3, X'080520032a080a0608d3c2e6d3065200', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (2, 999, 3, X'08e70720032a080a0608d4c2e6d306f20100', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608d5c2e6d3069a01091207476170206f6e65', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (2, 15, 3, X'080f20032a080a0608d6c2e6d306a201090a074761702074776f', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608d7c2e6d3069a010b1209436f756e74206f6e65', 0); INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (1, 15, 3, X'080f20032a080a0608d8c2e6d306a2010b0a09436f756e742074776f', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a080a0608adc2e6d3069a01091207506c616e206974', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/ffffffff-ffff-4fff-8fff-ffffffffffff.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a0e0a0c08aec2e6d3061080cab5ee019a0111120f436865636b20707265636973696f6e', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/12121212-1212-4121-8121-121212121212.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a0e0a0c08afc2e6d3061080cab5ee019a010c120a53696e676c65206c6f67', 0);"
+    },
+    ".gemini/antigravity-cli/conversations/13131313-1313-4131-8131-131313131313.db": {
+      "schema_sql": "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+      "seed_sql": "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, 14, 3, X'080e20032a0e0a0c08b0c2e6d3061080cab5ee019a010d120b426172652070726f6d7074', 0);"
+    }
+  },
+  "cases": [
+    {
+      "name": "discover native and export-only antigravity conversations",
+      "op": "discover",
+      "agent": "antigravity",
+      "expect": {
+        "sessions": [
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "12121212-1212-4121-8121-121212121212"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/12121212-1212-4121-8121-121212121212/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "13131313-1313-4131-8131-131313131313"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/13131313-1313-4131-8131-131313131313/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "44444444-4444-4444-8444-444444444444"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/44444444-4444-4444-8444-444444444444/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "55555555-5555-4555-8555-555555555555"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/55555555-5555-4555-8555-555555555555/.system_generated/logs/transcript.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "66666666-6666-4666-8666-666666666666"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/66666666-6666-4666-8666-666666666666/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "77777777-7777-4777-8777-777777777777"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/77777777-7777-4777-8777-777777777777/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "88888888-8888-4888-8888-888888888888"
+            },
+            "source": "{home}/.gemini/antigravity-cli/conversations/88888888-8888-4888-8888-888888888888.db"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "99999999-9999-4999-8999-999999999999"
+            },
+            "source": "{home}/.gemini/antigravity-cli/conversations/99999999-9999-4999-8999-999999999999.db"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            },
+            "source": "{home}/.gemini/antigravity-cli/conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            },
+            "source": "{home}/.gemini/antigravity-cli/conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+            },
+            "source": "{home}/.gemini/antigravity-cli/conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/.system_generated/logs/transcript_full.jsonl"
+          },
+          {
+            "key": {
+              "agent": "antigravity",
+              "id": "ffffffff-ffff-4fff-8fff-ffffffffffff"
+            },
+            "source": "{home}/.gemini/antigravity-cli/brain/ffffffff-ffff-4fff-8fff-ffffffffffff/.system_generated/logs/transcript_full.jsonl"
+          }
+        ],
+        "diagnostics": [],
+        "complete_agents": [
+          "antigravity"
+        ]
+      }
+    },
+    {
+      "name": "native steps add missing steps, drop rewound export steps and keep export context",
+      "op": "read_session",
+      "key": "antigravity:44444444-4444-4444-8444-444444444444",
+      "expect": {
+        "complete": true,
+        "diagnostics": [],
+        "transcript": {
+          "complete": true,
+          "recheck": false,
+          "diagnostics": [],
+          "session": {
+            "title": "Fix the build",
+            "title_origin": "derived",
+            "cwd": "/fixture/native ws",
+            "parent": null,
+            "started_at": 1786356000000,
+            "updated_at": 1786356006000,
+            "source": "{home}/.gemini/antigravity-cli/brain/44444444-4444-4444-8444-444444444444/.system_generated/logs/transcript_full.jsonl"
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Fix the build",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:0:1",
+              "timestamp": 1786356000000,
+              "timestamp_raw": "2026-08-10T10:00:00Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "additional_metadata",
+              "tool_name": null,
+              "automated": true,
+              "text": "Current time: 2026-08-10",
+              "searchable": "text"
+            },
+            {
+              "index": 2,
+              "source_id": "step:1:0",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "assistant",
+              "kind": "meta",
+              "origin": "assistant",
+              "subtype": "reasoning",
+              "tool_name": null,
+              "automated": false,
+              "text": "Need make",
+              "searchable": "text"
+            },
+            {
+              "index": 3,
+              "source_id": "step:1:1",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Running it.",
+              "searchable": "text"
+            },
+            {
+              "index": 4,
+              "source_id": "step:1:2",
+              "timestamp": 1786356001000,
+              "timestamp_raw": "2026-08-10T10:00:01Z",
+              "role": "assistant",
+              "kind": "tool",
+              "origin": "tool_call",
+              "subtype": null,
+              "tool_name": "run_command",
+              "automated": false,
+              "text": "run_command\n{\"CommandLine\": \"make\"}",
+              "searchable": "text"
+            },
+            {
+              "index": 5,
+              "source_id": "step:2:0",
+              "timestamp": 1786356005250,
+              "timestamp_raw": "2026-08-10T10:00:05.25Z",
+              "role": "tool",
+              "kind": "tool",
+              "origin": "tool_result",
+              "subtype": "run_command",
+              "tool_name": null,
+              "automated": false,
+              "text": "make\nbuild ok",
+              "searchable": "tool_result"
+            },
+            {
+              "index": 6,
+              "source_id": "step:3:0",
+              "timestamp": 1786356006000,
+              "timestamp_raw": "2026-08-10T10:00:06Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "The build passes now.",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a clipped export is incomplete and takes its cwd from prompt history",
+      "op": "read_session",
+      "key": "antigravity:55555555-5555-4555-8555-555555555555",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/brain/55555555-5555-4555-8555-555555555555/.system_generated/logs/transcript.jsonl"
+            }
+          ],
+          "session": {
+            "cwd": "/fixture/history",
+            "title": "Summarize the log"
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356010000,
+              "timestamp_raw": "2026-08-10T10:00:10Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Summarize the log",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:1:0",
+              "timestamp": 1786356011000,
+              "timestamp_raw": "2026-08-10T10:00:11Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "First lines\n<truncated 40 bytes>\nlast lines",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an ambiguous history mapping falls back to the parent's cwd",
+      "op": "read_session",
+      "key": "antigravity:66666666-6666-4666-8666-666666666666",
+      "expect": {
+        "complete": true,
+        "transcript": {
+          "complete": true,
+          "diagnostics": [],
+          "session": {
+            "cwd": "/fixture/history",
+            "parent": {
+              "agent": "antigravity",
+              "id": "55555555-5555-4555-8555-555555555555"
+            }
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356020000,
+              "timestamp_raw": "2026-08-10T10:00:20Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "subagent",
+              "subtype": null,
+              "tool_name": null,
+              "automated": true,
+              "text": "Check the parser",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an export short of the recorded step count is incomplete and takes its cwd from the cache",
+      "op": "read_session",
+      "key": "antigravity:77777777-7777-4777-8777-777777777777",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/brain/77777777-7777-4777-8777-777777777777/.system_generated/logs/transcript_full.jsonl"
+            }
+          ],
+          "session": {
+            "cwd": "/fixture/cached"
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356030000,
+              "timestamp_raw": "2026-08-10T10:00:30Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "List the tests",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a native conversation without exports is read from its steps",
+      "op": "read_session",
+      "key": "antigravity:88888888-8888-4888-8888-888888888888",
+      "expect": {
+        "complete": true,
+        "diagnostics": [],
+        "transcript": {
+          "complete": true,
+          "recheck": false,
+          "diagnostics": [],
+          "session": {
+            "title": "Explain the cache",
+            "cwd": "/fixture/native only",
+            "source": "{home}/.gemini/antigravity-cli/conversations/88888888-8888-4888-8888-888888888888.db"
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356040000,
+              "timestamp_raw": "2026-08-10T10:00:40Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Explain the cache",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:1:0",
+              "timestamp": 1786356041000,
+              "timestamp_raw": "2026-08-10T10:00:41Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "It memoizes reads.",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an unreadable native conversation without exports is incomplete",
+      "op": "read_session",
+      "key": "antigravity:99999999-9999-4999-8999-999999999999",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "recheck": false,
+          "diagnostics": [
+            {
+              "code": "source_unavailable",
+              "source": "{home}/.gemini/antigravity-cli/conversations/99999999-9999-4999-8999-999999999999.db"
+            }
+          ],
+          "session": {
+            "source": "{home}/.gemini/antigravity-cli/conversations/99999999-9999-4999-8999-999999999999.db"
+          },
+          "entries": []
+        }
+      }
+    },
+    {
+      "name": "unverified native steps make the read incomplete",
+      "op": "read_session",
+      "key": "antigravity:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db",
+              "message": "2 Antigravity native steps could not be fully verified"
+            }
+          ],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356050000,
+              "timestamp_raw": "2026-08-10T10:00:50Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Edit the file",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a gap in the native steps makes the read incomplete",
+      "op": "read_session",
+      "key": "antigravity:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db",
+              "message": "Antigravity native steps differ from the recorded trajectory"
+            }
+          ],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356053000,
+              "timestamp_raw": "2026-08-10T10:00:53Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Gap one",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:2:0",
+              "timestamp": 1786356054000,
+              "timestamp_raw": "2026-08-10T10:00:54Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Gap two",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "native steps short of the recorded step count make the read incomplete",
+      "op": "read_session",
+      "key": "antigravity:cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/conversations/cccccccc-cccc-4ccc-8ccc-cccccccccccc.db",
+              "message": "Antigravity native steps differ from the recorded trajectory"
+            }
+          ],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356055000,
+              "timestamp_raw": "2026-08-10T10:00:55Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Count one",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:1:0",
+              "timestamp": 1786356056000,
+              "timestamp_raw": "2026-08-10T10:00:56Z",
+              "role": "assistant",
+              "kind": "message",
+              "origin": "assistant",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Count two",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an unreadable native conversation falls back to its export and is incomplete",
+      "op": "read_session",
+      "key": "antigravity:dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "recheck": false,
+          "diagnostics": [
+            {
+              "code": "source_unavailable",
+              "source": "{home}/.gemini/antigravity-cli/conversations/dddddddd-dddd-4ddd-8ddd-dddddddddddd.db"
+            }
+          ],
+          "session": {
+            "source": "{home}/.gemini/antigravity-cli/brain/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.system_generated/logs/transcript_full.jsonl"
+          },
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356012000,
+              "timestamp_raw": "2026-08-10T10:00:12Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Fallback prompt",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "conflicting export versions leave a native prompt unverified",
+      "op": "read_session",
+      "key": "antigravity:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db",
+              "message": "1 Antigravity native steps could not be fully verified"
+            }
+          ],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356013000,
+              "timestamp_raw": "2026-08-10T10:00:13Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Plan it",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a second export log corroborates context recorded at coarser precision",
+      "op": "read_session",
+      "key": "antigravity:ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "expect": {
+        "complete": true,
+        "transcript": {
+          "complete": true,
+          "diagnostics": [],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356014500,
+              "timestamp_raw": "2026-08-10T10:00:14.5Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Check precision",
+              "searchable": "text"
+            },
+            {
+              "index": 1,
+              "source_id": "step:0:1",
+              "timestamp": 1786356014500,
+              "timestamp_raw": "2026-08-10T10:00:14.5Z",
+              "role": "user",
+              "kind": "meta",
+              "origin": "system",
+              "subtype": "additional_metadata",
+              "tool_name": null,
+              "automated": true,
+              "text": "c",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "uncorroborated export context leaves a native prompt unverified",
+      "op": "read_session",
+      "key": "antigravity:12121212-1212-4121-8121-121212121212",
+      "expect": {
+        "complete": false,
+        "transcript": {
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "unsupported_transcript",
+              "source": "{home}/.gemini/antigravity-cli/conversations/12121212-1212-4121-8121-121212121212.db",
+              "message": "1 Antigravity native steps could not be fully verified"
+            }
+          ],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356015500,
+              "timestamp_raw": "2026-08-10T10:00:15.5Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Single log",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a bare export prompt matching a native prompt needs no corroboration",
+      "op": "read_session",
+      "key": "antigravity:13131313-1313-4131-8131-131313131313",
+      "expect": {
+        "complete": true,
+        "transcript": {
+          "complete": true,
+          "diagnostics": [],
+          "entries": [
+            {
+              "index": 0,
+              "source_id": "step:0:0",
+              "timestamp": 1786356016500,
+              "timestamp_raw": "2026-08-10T10:00:16.5Z",
+              "role": "user",
+              "kind": "message",
+              "origin": "human",
+              "subtype": null,
+              "tool_name": null,
+              "automated": false,
+              "text": "Bare prompt",
+              "searchable": "text"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

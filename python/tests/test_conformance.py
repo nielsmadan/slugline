@@ -163,6 +163,7 @@ def test_invalid_exclusion_lists_raise(tmp_path: Path) -> None:
 REQUIRED = frozenset(
     {
         "antigravity",
+        "antigravity_native",
         "claude",
         "codex",
         "cursor",
