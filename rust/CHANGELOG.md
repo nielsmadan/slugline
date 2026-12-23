@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-23
+
+### Features
+
+- Add Antigravity CLI session and usage support
+
 ## 0.1.0 - 2026-12-21
 
 ### Features
