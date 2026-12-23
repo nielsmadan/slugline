@@ -14,7 +14,9 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
   `mypy.stubtest`, native Clippy `-D warnings`, pytest with fixtures required).
 - `just check-secrets`: gitleaks scan of the whole repository.
 - `just check-package`: packages and verifies both the Rust crate and Python wheel.
-- `just release <rust|python> --dry-run` previews a release. Never release, tag or push unless asked.
+- `just release <rust|python> --dry-run` previews a release; `just release all --dry-run` previews
+  both, and without `--dry-run` confirms once, then releases each package with changes, rust first.
+  Never release, tag or push unless asked.
 
 ## Invariants
 
