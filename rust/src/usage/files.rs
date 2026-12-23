@@ -18,6 +18,17 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+// Ancestors are only traversed and compared, so they open search-only; a read open of `/Users` or
+// `/System` is refused in sandboxes that still allow traversing them. 0x4000_0000 is macOS O_EXEC,
+// which rustix does not name; with O_DIRECTORY it is the platform's O_SEARCH.
+#[cfg(target_os = "macos")]
+const SEARCH: OFlags = OFlags::from_bits_retain(0x4000_0000);
+#[cfg(not(target_os = "macos"))]
+const SEARCH: OFlags = OFlags::RDONLY;
+const ANCESTOR_FLAGS: OFlags = SEARCH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
@@ -117,11 +128,15 @@ const fn directory_error(err: Errno) -> UsageCode {
 }
 
 fn open_root(path: &Path) -> Result<OwnedFd, UsageCode> {
-    let mut fd = fs::open("/", DIR_FLAGS, Mode::empty()).map_err(directory_error)?;
-    for component in path.iter().skip(1) {
-        fd = fs::openat(&fd, component, DIR_FLAGS, Mode::empty()).map_err(directory_error)?;
+    let components: Vec<_> = path.iter().skip(1).collect();
+    let Some((last, ancestors)) = components.split_last() else {
+        return fs::open("/", DIR_FLAGS, Mode::empty()).map_err(directory_error);
+    };
+    let mut fd = fs::open("/", ANCESTOR_FLAGS, Mode::empty()).map_err(directory_error)?;
+    for component in ancestors {
+        fd = fs::openat(&fd, *component, ANCESTOR_FLAGS, Mode::empty()).map_err(directory_error)?;
     }
-    Ok(fd)
+    fs::openat(&fd, *last, DIR_FLAGS, Mode::empty()).map_err(directory_error)
 }
 
 struct Directory {
@@ -168,7 +183,7 @@ pub(super) fn prepare(
     loop {
         let child = ancestors.last().unwrap_or(&root);
         let parent = Directory::new(
-            fs::openat(&child.fd, "..", DIR_FLAGS, Mode::empty()).map_err(directory_error)?,
+            fs::openat(&child.fd, "..", ANCESTOR_FLAGS, Mode::empty()).map_err(directory_error)?,
         )?;
         if same_inode(&child.stat, &parent.stat) {
             break;
