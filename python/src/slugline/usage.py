@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum, auto
@@ -185,12 +186,14 @@ def _coverage(data: dict[str, Any]) -> UsageCoverage:
     )
 
 
-def read_usage(sources: Iterable[UsageSource]) -> UsageRead:
+def read_usage(
+    sources: Iterable[UsageSource], *, exclude_file: str | os.PathLike[str] | None = None
+) -> UsageRead:
     payload = [
         {"agent": source.agent.value, "root": str(source.root), "admission": source.admission.value}
         for source in sources
     ]
-    data = json.loads(_call(_native.read_usage, json.dumps(payload)))
+    data = json.loads(_call(_native.read_usage, json.dumps(payload), exclude_file))
     return UsageRead(
         facts=tuple(_fact(item) for item in data["facts"]),
         coverage=tuple(_coverage(item) for item in data["coverage"]),

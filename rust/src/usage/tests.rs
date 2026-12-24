@@ -1,6 +1,11 @@
-use super::{Access, UsageAdmission, UsageCode, UsageRead, UsageSource, read};
-use crate::Agent;
+use super::{
+    Access, UsageAdmission, UsageCode, UsageRead, UsageSource, exclude::Exclusions, read,
+    read_excluding,
+};
+use crate::{Agent, Error};
+use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -29,7 +34,7 @@ fn source(agent: Agent, home: &Path, name: &str, admission: UsageAdmission) -> U
 
 fn probe(sources: &[UsageSource]) -> (UsageRead, Vec<(Access, PathBuf)>) {
     let mut access = Vec::new();
-    let result = read(sources, &mut |action, path| {
+    let result = read(sources, &Exclusions::default(), &mut |action, path| {
         access.push((action, path.to_path_buf()));
     });
     (result, access)
@@ -102,9 +107,19 @@ fn denied_homes_have_no_filesystem_access_even_with_valid_rollouts_and_sidecars(
         access,
         vec![
             (Access::OpenRoot, home.join("approved")),
+            (Access::OpenDirectory, home.join("approved/sessions")),
             (Access::Discover, home.join("approved/sessions")),
+            (Access::OpenDirectory, home.join("approved/sessions/2026")),
             (Access::Discover, home.join("approved/sessions/2026")),
+            (
+                Access::OpenDirectory,
+                home.join("approved/sessions/2026/12")
+            ),
             (Access::Discover, home.join("approved/sessions/2026/12")),
+            (
+                Access::OpenDirectory,
+                home.join("approved/sessions/2026/12/20")
+            ),
             (Access::Discover, home.join("approved/sessions/2026/12/20")),
             (Access::OpenContent, live),
         ]
@@ -306,7 +321,7 @@ fn no_follow_holds_if_a_candidate_changes_after_inspection() {
         "{}",
     );
     let input = source(Agent::Codex, &home, "approved", UsageAdmission::Exclusive);
-    let output = read(&[input], &mut |event, path| {
+    let output = read(&[input], &Exclusions::default(), &mut |event, path| {
         if event == Access::OpenContent {
             assert_eq!(path, live);
             fs::remove_file(path).unwrap();
@@ -428,4 +443,485 @@ fn antigravity_usage_prefers_full_transcript_and_rejects_symlinks() {
     assert_eq!(result.coverage[0].diagnostics[0].source, Some(sym_path));
     assert!(access.contains(&(Access::OpenContent, full)));
     assert!(!access.iter().any(|(_, p)| p == &outside));
+}
+
+struct ExclusionSetup {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    sources: Vec<UsageSource>,
+    list: PathBuf,
+}
+
+impl ExclusionSetup {
+    fn new(files: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        for relative in files {
+            file(&home, relative, CONTENT);
+        }
+        let sources = vec![source(
+            Agent::Codex,
+            &home,
+            "codex",
+            UsageAdmission::Exclusive,
+        )];
+        let list = home.join("exclude.json");
+        Self {
+            _temp: temp,
+            home,
+            sources,
+            list,
+        }
+    }
+
+    fn write_list(&self, sessions: &[&str], paths: &[&Path]) {
+        let list = serde_json::json!({"version": 1, "sessions": sessions, "paths": paths});
+        fs::write(&self.list, list.to_string()).unwrap();
+    }
+
+    fn probe(&self, during: &mut dyn FnMut(Access, &Path)) -> (UsageRead, Vec<(Access, PathBuf)>) {
+        let mut access = Vec::new();
+        let result = read_excluding(&self.sources, &self.list, &mut |action, path| {
+            during(action, path);
+            access.push((action, path.to_path_buf()));
+        })
+        .unwrap();
+        (result, access)
+    }
+}
+
+fn skipped(result: &UsageRead) -> Vec<&Path> {
+    result
+        .coverage
+        .iter()
+        .flat_map(|report| &report.diagnostics)
+        .filter(|d| d.code == UsageCode::Excluded)
+        .map(|d| d.source.as_deref().unwrap())
+        .collect()
+}
+
+fn opened(access: &[(Access, PathBuf)]) -> BTreeSet<&Path> {
+    access
+        .iter()
+        .filter(|(event, _)| *event == Access::OpenContent)
+        .map(|(_, path)| path.as_path())
+        .collect()
+}
+
+fn exclusion_fixture() -> Option<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/usage/exclusions.json");
+    match fs::read(&path) {
+        Ok(data) => Some(serde_json::from_slice(&data).unwrap()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("SLUGLINE_REQUIRE_FIXTURES").is_none() =>
+        {
+            None
+        }
+        Err(err) => panic!("{}: {err}", path.display()),
+    }
+}
+
+fn entries(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+}
+
+#[test]
+fn nothing_excluded_by_a_shared_case_is_ever_opened() {
+    let Some(fixture) = exclusion_fixture() else {
+        return;
+    };
+    let mut setup = ExclusionSetup::new(&[]);
+    for (relative, rows) in fixture["files"].as_object().unwrap() {
+        let lines: String = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.to_string() + "\n")
+            .collect();
+        file(&setup.home, relative, &lines);
+    }
+    for (link, target) in fixture["links"].as_object().unwrap() {
+        symlink(target.as_str().unwrap(), setup.home.join(link)).unwrap();
+    }
+    let sources: Vec<UsageSource> = serde_json::from_value(fixture["sources"].clone()).unwrap();
+    setup.sources = sources
+        .into_iter()
+        .map(|input| UsageSource {
+            root: setup.home.join(&input.root),
+            ..input
+        })
+        .collect();
+    let readable: Vec<_> = entries(&fixture["readable"])
+        .map(|relative| setup.home.join(relative))
+        .collect();
+    for case in fixture["valid"].as_array().unwrap() {
+        let text = case["list"].to_string();
+        fs::write(
+            &setup.list,
+            text.replace("{home}", setup.home.to_str().unwrap()),
+        )
+        .unwrap();
+        let unread = case.get("unread").into_iter().flat_map(entries);
+        let excluded: Vec<_> = entries(&case["excluded"])
+            .chain(unread)
+            .map(|relative| setup.home.join(relative))
+            .collect();
+        let (_, access) = setup.probe(&mut |_, _| {});
+        for (event, path) in &access {
+            assert!(
+                !excluded.iter().any(|e| path.starts_with(e)),
+                "{}: {event:?} {}",
+                case["name"],
+                path.display()
+            );
+        }
+        let expected: BTreeSet<_> = readable
+            .iter()
+            .filter(|file| !excluded.iter().any(|e| file.starts_with(e)))
+            .map(PathBuf::as_path)
+            .collect();
+        assert_eq!(opened(&access), expected, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_bad_list_fails_before_any_store_access() {
+    let setup = ExclusionSetup::new(&[&format!("codex/sessions/2026/12/20/{ROLLOUT}")]);
+    let attempt = || {
+        let mut access = Vec::new();
+        let result = read_excluding(&setup.sources, &setup.list, &mut |action, path| {
+            access.push((action, path.to_path_buf()));
+        });
+        assert_eq!(access, []);
+        result.unwrap_err()
+    };
+    assert!(matches!(attempt(), Error::Io { path, .. } if path == setup.list));
+    let mut refused = ExclusionSetup::new(&[]);
+    refused.sources[0].admission = UsageAdmission::Excluded;
+    let unread = |setup: &ExclusionSetup| {
+        read_excluding(&setup.sources, &setup.list, &mut |_, _| {}).unwrap_err()
+    };
+    assert!(matches!(unread(&refused), Error::Io { .. }));
+    fs::write(&refused.list, "{}").unwrap();
+    assert!(matches!(unread(&refused), Error::InvalidArgument(_)));
+    let Some(fixture) = exclusion_fixture() else {
+        return;
+    };
+    for case in fixture["invalid"].as_array().unwrap() {
+        fs::write(&setup.list, case["text"].as_str().unwrap()).unwrap();
+        assert!(
+            matches!(attempt(), Error::InvalidArgument(_)),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
+fn an_invalid_list_is_not_quoted_back() {
+    let setup = ExclusionSetup::new(&[]);
+    for text in [
+        r#"{"version":1,"sessions":[],"paths":[],"PRIVATE_KEY":1}"#,
+        r#"{"version":"PRIVATE_VALUE","sessions":[],"paths":[]}"#,
+        r#"{"version":1,"sessions":["PRIVATE_AGENT:x"],"paths":[]}"#,
+        r#"{"version":1,"sessions":[],"paths":["PRIVATE/relative"]}"#,
+    ] {
+        fs::write(&setup.list, text).unwrap();
+        let error = read_excluding(&setup.sources, &setup.list, &mut |_, _| {}).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("PRIVATE"), "{error}");
+    }
+    for (text, cause) in [
+        (r#"{"version":1,"#, "not valid JSON"),
+        (
+            r#"{"version":1,"sessions":[],"paths":[],"x":1}"#,
+            "expected only version, sessions and paths",
+        ),
+    ] {
+        fs::write(&setup.list, text).unwrap();
+        let error = read_excluding(&setup.sources, &setup.list, &mut |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+    }
+}
+
+#[test]
+fn a_listed_path_that_cannot_be_checked_fails_unless_nothing_would_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut setup = ExclusionSetup::new(&["locked/inside.jsonl"]);
+    let locked = setup.home.join("locked");
+    setup.write_list(&[], &[&locked.join("inside.jsonl")]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut access = Vec::new();
+    let exclusive = read_excluding(&setup.sources, &setup.list, &mut |action, path| {
+        access.push((action, path.to_path_buf()));
+    });
+    setup.sources.push(source(
+        Agent::Codex,
+        &setup.home,
+        "refused",
+        UsageAdmission::Excluded,
+    ));
+    let refused = read_excluding(&setup.sources, &setup.list, &mut |_, _| {});
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(exclusive, Err(Error::Io { .. })),
+        "permission checks need a non-root user"
+    );
+    assert_eq!(access, []);
+    assert!(!refused.unwrap().complete);
+}
+
+#[test]
+fn a_listed_file_replaced_during_the_read_stays_excluded() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let setup = ExclusionSetup::new(&[&relative]);
+    symlink(&setup.home, setup.home.join("alias")).unwrap();
+    let live = setup.home.join(&relative);
+    for listed in [live.clone(), setup.home.join("alias").join(&relative)] {
+        setup.write_list(&[], &[&listed]);
+        let (result, access) = setup.probe(&mut |event, _| {
+            if event == Access::OpenRoot {
+                let replacement = setup.home.join("replacement");
+                fs::write(&replacement, CONTENT).unwrap();
+                fs::rename(replacement, &live).unwrap();
+            }
+        });
+        assert_eq!(skipped(&result), [&live]);
+        assert_eq!(opened(&access), BTreeSet::new());
+    }
+}
+
+#[test]
+fn a_listed_folder_renamed_during_the_read_stays_excluded() {
+    let setup = ExclusionSetup::new(&[&format!("codex/sessions/2026/12/20/{ROLLOUT}")]);
+    let month = setup.home.join("codex/sessions/2026/12");
+    setup.write_list(&[], &[&month.join("20")]);
+    let (result, access) = setup.probe(&mut |event, path| {
+        if event == Access::Discover && path == month {
+            fs::rename(month.join("20"), month.join("21")).unwrap();
+        }
+    });
+    assert_eq!(opened(&access), BTreeSet::new());
+    assert_eq!(skipped(&result), [month.join("21")]);
+    assert!(result.facts.is_empty());
+}
+
+#[test]
+fn a_listed_folder_swapped_in_as_the_root_is_not_read() {
+    let setup = ExclusionSetup::new(&[
+        &format!("codex/sessions/2026/12/20/{ROLLOUT}"),
+        &format!("held/sessions/2026/12/20/{ROLLOUT}"),
+    ]);
+    let root = setup.home.join("codex");
+    let held = setup.home.join("held");
+    setup.write_list(&[], &[&held]);
+    let (result, access) = setup.probe(&mut |event, _| {
+        if event == Access::OpenRoot {
+            fs::rename(&root, setup.home.join("before")).unwrap();
+            fs::rename(&held, &root).unwrap();
+        }
+    });
+    assert_eq!(access, [(Access::OpenRoot, root.clone())]);
+    assert_eq!(skipped(&result), [&root]);
+}
+
+#[test]
+fn a_listed_folder_swapped_in_above_the_root_is_not_read() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let mut setup =
+        ExclusionSetup::new(&[&format!("parent/{relative}"), &format!("held/{relative}")]);
+    let parent = setup.home.join("parent");
+    let held = setup.home.join("held");
+    let root = parent.join("codex");
+    setup.sources[0].root = root.clone();
+    setup.write_list(&[], &[&held]);
+    let (result, access) = setup.probe(&mut |event, _| {
+        if event == Access::OpenRoot {
+            fs::rename(&parent, setup.home.join("before")).unwrap();
+            fs::rename(&held, &parent).unwrap();
+        }
+    });
+    assert_eq!(access, [(Access::OpenRoot, root.clone())]);
+    assert_eq!(skipped(&result), [&root]);
+}
+
+#[test]
+fn a_listed_path_that_cannot_be_followed_before_parent_components_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = ExclusionSetup::new(&["locked/target/inside.jsonl"]);
+    let locked = setup.home.join("locked");
+    symlink(locked.join("target"), locked.join("link")).unwrap();
+    let listed = setup.home.join("missing/../locked/link/../../elsewhere");
+    setup.write_list(&[], &[&listed]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = read_excluding(&setup.sources, &setup.list, &mut |_, _| {});
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result, Err(Error::Io { .. })),
+        "permission checks need a non-root user"
+    );
+}
+
+#[test]
+fn a_listed_file_renamed_into_place_before_the_open_is_not_read() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let setup = ExclusionSetup::new(&[&relative, "held.jsonl"]);
+    let live = setup.home.join(&relative);
+    let held = setup.home.join("held.jsonl");
+    setup.write_list(&[], &[&held]);
+    let (result, _) = setup.probe(&mut |event, _| {
+        if event == Access::OpenContent {
+            fs::rename(&held, &live).unwrap();
+        }
+    });
+    assert!(result.facts.is_empty());
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+}
+
+#[test]
+fn a_listed_folder_renamed_into_place_before_the_open_is_not_read() {
+    let setup = ExclusionSetup::new(&[
+        &format!("codex/sessions/2026/12/20/{ROLLOUT}"),
+        &format!("held/{ROLLOUT}"),
+    ]);
+    let day = setup.home.join("codex/sessions/2026/12/20");
+    let held = setup.home.join("held");
+    setup.write_list(&[], &[&held]);
+    let (result, access) = setup.probe(&mut |event, path| {
+        if event == Access::OpenDirectory && path == day {
+            fs::rename(&day, setup.home.join("before")).unwrap();
+            fs::rename(&held, &day).unwrap();
+        }
+    });
+    assert_eq!(opened(&access), BTreeSet::new());
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+}
+
+#[test]
+fn a_hard_link_to_a_listed_file_is_excluded() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let setup = ExclusionSetup::new(&["elsewhere/held.jsonl"]);
+    let live = setup.home.join(&relative);
+    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    fs::hard_link(setup.home.join("elsewhere/held.jsonl"), &live).unwrap();
+    setup.write_list(&[], &[&setup.home.join("elsewhere/held.jsonl")]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(skipped(&result), [&live]);
+    assert_eq!(opened(&access), BTreeSet::new());
+}
+
+#[test]
+fn an_excluded_unsupported_file_is_reported_as_excluded() {
+    let compressed = format!("codex/sessions/2026/12/20/{ROLLOUT}.zst");
+    let setup = ExclusionSetup::new(&[&compressed]);
+    setup.write_list(&["codex:11111111-1111-4111-8111-111111111111"], &[]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(skipped(&result), [setup.home.join(&compressed)]);
+    assert_eq!(result.coverage[0].diagnostics.len(), 1);
+    assert_eq!(opened(&access), BTreeSet::new());
+
+    let mut setup = ExclusionSetup::new(&[
+        "ag/brain/11111111-1111-4111-8111-111111111111/.system_generated/logs/other.jsonl",
+    ]);
+    let unknown = setup
+        .home
+        .join("ag/brain/11111111-1111-4111-8111-111111111111/.system_generated/logs/other.jsonl");
+    setup.sources = vec![source(
+        Agent::Antigravity,
+        &setup.home,
+        "ag",
+        UsageAdmission::Exclusive,
+    )];
+    setup.write_list(&[], &[&unknown]);
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert_eq!(skipped(&result), [&unknown]);
+    assert_eq!(result.coverage[0].diagnostics.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn other_spellings_of_a_listed_folder_are_excluded() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let setup = ExclusionSetup::new(&[&relative]);
+    let store = setup.home.join("codex/sessions");
+    let data_volume = Path::new("/System/Volumes/Data").join(store.strip_prefix("/").unwrap());
+    let other_case = setup.home.join("CODEX/Sessions");
+    for listed in [data_volume, other_case] {
+        // A case-sensitive volume has no second spelling to test.
+        if !listed.exists() {
+            continue;
+        }
+        setup.write_list(&[], &[&listed]);
+        let (result, access) = setup.probe(&mut |_, _| {});
+        assert_eq!(skipped(&result), [&store], "{}", listed.display());
+        assert_eq!(opened(&access), BTreeSet::new());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn on_data_volume(path: &Path) -> PathBuf {
+    Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_replaced_file_stays_excluded_in_any_spelling() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    for (root, listed_on_data_volume) in [("codex", true), ("CODEX", false)] {
+        let mut setup = ExclusionSetup::new(&[&relative]);
+        // A case-sensitive volume has no second spelling to test.
+        if !setup.home.join(root).exists() {
+            continue;
+        }
+        setup.sources[0].root = setup.home.join(root);
+        let live = setup.home.join(&relative);
+        let listed = if listed_on_data_volume {
+            on_data_volume(&live)
+        } else {
+            live.clone()
+        };
+        setup.write_list(&[], &[&listed]);
+        let (result, access) = setup.probe(&mut |event, _| {
+            if event == Access::OpenRoot {
+                let replacement = setup.home.join("replacement");
+                fs::write(&replacement, CONTENT).unwrap();
+                fs::rename(replacement, &live).unwrap();
+            }
+        });
+        assert_eq!(skipped(&result).len(), 1, "{root}");
+        assert_eq!(opened(&access), BTreeSet::new(), "{root}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_root_and_a_listed_folder_on_either_side_of_the_data_volume_match() {
+    let setup = ExclusionSetup::new(&[&format!("codex/sessions/2026/12/20/{ROLLOUT}")]);
+    let root = setup.home.join("codex");
+    for (spelled, listed) in [
+        (root.clone(), PathBuf::from("/System/Volumes/Data")),
+        (root.clone(), on_data_volume(&root)),
+        (on_data_volume(&root), root.clone()),
+    ] {
+        setup.write_list(&[], &[&listed]);
+        let mut sources = setup.sources.clone();
+        sources[0].root = spelled.clone();
+        let mut access = Vec::new();
+        let result = read_excluding(&sources, &setup.list, &mut |action, path| {
+            access.push((action, path.to_path_buf()));
+        })
+        .unwrap();
+        assert_eq!(access, [], "{}", listed.display());
+        assert_eq!(skipped(&result), [&spelled], "{}", listed.display());
+    }
 }

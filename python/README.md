@@ -56,11 +56,17 @@ for coverage in report.coverage:
 ```
 
 Use `EXCLUSIVE` only if everything eligible under that physical root has acceptable, externally
-verified lineage. Mark a mixed or unknown home `MIXED_OR_UNKNOWN`, without trying to admit
-its children. Any batch containing an excluded or mixed/unknown source performs no filesystem
-access and yields incomplete coverage. **An exclusive-only call cannot detect omitted refused
-homes.** If two exclusive roots physically overlap, both are reported as incomplete and skipped
-before discovery. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
+verified lineage, apart from what the call's exclusion list covers. Mark a mixed or unknown home
+`MIXED_OR_UNKNOWN`, without trying to admit its children. Any batch containing an excluded or
+mixed/unknown source opens no store and yields incomplete coverage. **An exclusive-only call cannot
+detect omitted refused homes.** If two exclusive roots physically overlap, both are reported as
+incomplete and skipped before discovery.
+
+`read_usage(sources, exclude_file=PATH)` never opens the sessions and paths named in a JSON list,
+reports each skipped entry as `EXCLUDED`, and raises on a missing or invalid list before any store
+is opened. `None`, the default, excludes nothing. The [exclusion list
+contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list)
+gives the format, matching rules and limits. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
 for root layouts, incomplete coverage, and the distinction between an observation and a billable
 increment.
 

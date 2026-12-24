@@ -91,6 +91,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert refused.facts == () and not refused.complete
     assert refused.coverage[0].diagnostics[0].code is UsageCode.CONFLICTING_ADMISSION
     assert refused.coverage[1].diagnostics[0].code is UsageCode.MIXED_OR_UNKNOWN
+    exclude_file = home / "exclude.json"
+    exclude_file.write_text(
+        json.dumps({"version": 1, "sessions": [], "paths": [str(log)]}), encoding="utf-8"
+    )
+    held = read_usage([admitted], exclude_file=exclude_file)
+    assert held.facts == () and not held.complete
+    assert held.coverage[0].diagnostics[0].code is UsageCode.EXCLUDED
     overlapping = read_usage([admitted, admitted])
     assert overlapping.facts == () and not overlapping.complete
     assert [row.diagnostics[0].code for row in overlapping.coverage] == [

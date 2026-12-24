@@ -47,6 +47,24 @@ For native token observations, use the separate `slugline.usage.read_usage` Pyth
 returns raw usage facts plus coverage, not transcripts or daily totals. See the
 [usage contract](spec/usage/README.md) for supported formats and counter semantics.
 
+To keep the usage read from opening particular sessions or files, for example transcripts holding a
+leaked credential, pass a list: `read_usage(sources, exclude_file=PATH)` in Python,
+`read_usage_excluding(&sources, path)` in Rust. It is a strict JSON file with all three keys:
+
+```json
+{"version": 1, "sessions": ["claude:<full id>", "codex:<full id>"], "paths": ["/abs/file-or-folder"]}
+```
+
+A session id excludes every file or folder below a source root whose name contains it. A path covers
+itself and everything under it, however it is spelled. Each skipped entry is reported as `EXCLUDED`
+and the read is incomplete; a missing or invalid list raises before any store is opened.
+
+The list matches names and paths, never contents, so forks, copies and other lineage are yours to
+list. Listing a Codex root session leaves its child threads readable: their files carry the child's
+id, and a child can hold its parent's text, so list the children too. The list applies to the usage
+read only: discovery and transcript reads ignore it. See [the exclusion list
+contract](spec/usage/README.md#exclusion-list) for the exact rules and limits.
+
 ## Checks
 
 ```sh

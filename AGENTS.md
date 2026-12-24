@@ -26,6 +26,8 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 - Never open an agent's SQLite database directly; copy it with its sidecars into a private temporary
   snapshot first.
 - Never write to an agent store. The library prints nothing.
+- The usage read opens nothing below a root without an `Admitted` entry from its exclusion list.
+  Discovery and transcript reads ignore the list.
 
 ## Conventions
 

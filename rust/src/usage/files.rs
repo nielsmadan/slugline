@@ -1,11 +1,18 @@
-use super::{Access, Observe, UsageCode, UsageCoverage, UsageFact, UsageSource, records};
+use super::{
+    Access, Observe, UsageCode, UsageCoverage, UsageFact, UsageSource,
+    exclude::{Admitted, Exclusions, same_inode},
+    records,
+};
 use crate::Agent;
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat},
     io::Errno,
 };
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -117,10 +124,6 @@ fn open_root(path: &Path) -> Result<OwnedFd, UsageCode> {
     Ok(fd)
 }
 
-fn same_inode(a: &Stat, b: &Stat) -> bool {
-    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
-}
-
 struct Directory {
     fd: OwnedFd,
     stat: Stat,
@@ -136,6 +139,7 @@ impl Directory {
 pub(super) struct AdmittedRoot {
     root: Directory,
     ancestors: Vec<Directory>,
+    real_path: Option<PathBuf>,
 }
 
 impl AdmittedRoot {
@@ -150,7 +154,14 @@ impl AdmittedRoot {
     }
 }
 
-pub(super) fn prepare(path: &Path, observe: &mut Observe<'_>) -> Result<AdmittedRoot, UsageCode> {
+pub(super) fn prepare(
+    path: &Path,
+    excluded: &Exclusions,
+    observe: &mut Observe<'_>,
+) -> Result<AdmittedRoot, UsageCode> {
+    if excluded.covers_root(path) {
+        return Err(UsageCode::Excluded);
+    }
     observe(Access::OpenRoot, path);
     let root = Directory::new(open_root(path)?)?;
     let mut ancestors = Vec::new();
@@ -164,16 +175,28 @@ pub(super) fn prepare(path: &Path, observe: &mut Observe<'_>) -> Result<Admitted
         }
         ancestors.push(parent);
     }
-    Ok(AdmittedRoot { root, ancestors })
+    // A listed folder can take the root's place between the check above and the open.
+    if std::iter::once(&root)
+        .chain(&ancestors)
+        .any(|directory| excluded.covers_identity(&directory.stat))
+    {
+        return Err(UsageCode::Excluded);
+    }
+    Ok(AdmittedRoot {
+        root,
+        ancestors,
+        real_path: excluded.real_root(path),
+    })
 }
 
 fn open_file(
     parent: &OwnedFd,
     name: &str,
-    before: &Stat,
+    entry: &Admitted,
     path: &Path,
     observe: &mut Observe<'_>,
 ) -> Result<(File, Stat), UsageCode> {
+    let before = entry.stat();
     if before.st_nlink != 1 || FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
         return Err(UsageCode::UnsafePath);
     }
@@ -194,6 +217,9 @@ struct Walk<'a, 'observer> {
     coverage: &'a mut UsageCoverage,
     facts: &'a mut Vec<UsageFact>,
     observe: &'a mut Observe<'observer>,
+    excluded: &'a Exclusions,
+    root: &'a Path,
+    real_root: Option<PathBuf>,
 }
 
 impl Walk<'_, '_> {
@@ -201,26 +227,51 @@ impl Walk<'_, '_> {
         self.coverage.note(code, Some(path), None);
     }
 
-    fn child(
+    /// `None` is an excluded entry, already noted. Opening one takes the `Admitted` this returns.
+    fn inspect(
         &mut self,
         parent: &OwnedFd,
-        expected: &Stat,
         name: &str,
         path: &Path,
-        layout: Layout,
-    ) {
-        let result = fs::openat(parent, name, DIR_FLAGS, Mode::empty()).and_then(|fd| {
+    ) -> Result<Option<Admitted>, Errno> {
+        let real_root = self.real_root.as_deref();
+        let entry = self
+            .excluded
+            .admit(parent, name, path, self.root, real_root)?;
+        if entry.is_none() {
+            self.note(UsageCode::Excluded, path);
+        }
+        Ok(entry)
+    }
+
+    fn open_dir(
+        &mut self,
+        parent: &OwnedFd,
+        name: &str,
+        expected: &Admitted,
+        path: &Path,
+    ) -> Option<(OwnedFd, Stat)> {
+        (self.observe)(Access::OpenDirectory, path);
+        let opened = fs::openat(parent, name, DIR_FLAGS, Mode::empty()).and_then(|fd| {
             let stat = fs::fstat(&fd)?;
             Ok((fd, stat))
         });
-        match result {
-            Ok((fd, stat)) if same_inode(expected, &stat) => self.dir(&fd, &stat, path, layout),
+        match opened {
+            Ok((fd, stat)) if same_inode(expected.stat(), &stat) => return Some((fd, stat)),
             Ok(_) => self.note(UsageCode::UnsafePath, path),
             Err(err) => self.note(directory_error(err), path),
         }
+        None
     }
 
-    fn file(&mut self, parent: &OwnedFd, name: &str, expected: &Stat, path: &Path, layout: Layout) {
+    fn file(
+        &mut self,
+        parent: &OwnedFd,
+        name: &str,
+        expected: &Admitted,
+        path: &Path,
+        layout: Layout,
+    ) {
         self.read_file(parent, name, expected, path, layout.subagent(), None);
     }
 
@@ -228,7 +279,7 @@ impl Walk<'_, '_> {
         &mut self,
         parent: &OwnedFd,
         name: &str,
-        expected: &Stat,
+        expected: &Admitted,
         path: &Path,
         claude_subagent: bool,
         session_id: Option<&str>,
@@ -275,26 +326,30 @@ impl Walk<'_, '_> {
         let compressed = name.strip_suffix(".jsonl.zst");
         let branch = layout.branch(name);
         let supported = plain.is_some_and(|stem| layout.accepts(stem));
-        if layout.leaf() && (compressed.is_some() || plain.is_some() && !supported) {
-            return self.note(UsageCode::UnsupportedFormat, &child_path);
-        }
-        if !supported && branch.is_none() {
+        let unsupported = layout.leaf() && (compressed.is_some() || plain.is_some() && !supported);
+        if !supported && !unsupported && branch.is_none() {
             return;
         }
-        let stat = match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
+        let admitted = match self.inspect(fd, name, &child_path) {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return,
             Err(err) => return self.note(directory_error(err), &child_path),
         };
+        let stat = admitted.stat();
+        if unsupported {
+            return self.note(UsageCode::UnsupportedFormat, &child_path);
+        }
         if stat.st_dev != base.st_dev || FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
         {
             return self.note(UsageCode::UnsafePath, &child_path);
         }
         if supported {
-            self.file(fd, name, &stat, &child_path, layout);
+            self.file(fd, name, &admitted, &child_path, layout);
         } else if let Some(next) = branch
             && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && let Some((fd, stat)) = self.open_dir(fd, name, &admitted, &child_path)
         {
-            self.child(fd, &stat, name, &child_path, next);
+            self.dir(&fd, &stat, &child_path, next);
         }
     }
 
@@ -322,11 +377,9 @@ impl Walk<'_, '_> {
 
     fn codex_store(&mut self, fd: &OwnedFd, base: &Stat, root: &Path, name: &str, layout: Layout) {
         let path = root.join(name);
-        match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) if stat.st_dev == base.st_dev => self.child(fd, &stat, name, &path, layout),
-            Ok(_) => self.note(UsageCode::UnsafePath, &path),
-            Err(Errno::NOENT) if matches!(layout, Layout::CodexArchived) => (),
-            Err(err) => self.note(directory_error(err), &path),
+        let optional = matches!(layout, Layout::CodexArchived);
+        if let Some((fd, stat)) = self.open_subdir(fd, base, name, &path, optional) {
+            self.dir(&fd, &stat, &path, layout);
         }
     }
 
@@ -338,33 +391,35 @@ impl Walk<'_, '_> {
         path: &Path,
         optional: bool,
     ) -> Option<(OwnedFd, Stat)> {
-        let expected = match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
+        let admitted = match self.inspect(parent, name, path) {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return None,
             Err(Errno::NOENT) if optional => return None,
             Err(err) => {
                 self.note(directory_error(err), path);
                 return None;
             }
         };
+        let expected = admitted.stat();
         if expected.st_dev != base.st_dev
             || FileType::from_raw_mode(expected.st_mode) != FileType::Directory
         {
             self.note(UsageCode::UnsafePath, path);
             return None;
         }
-        match fs::openat(parent, name, DIR_FLAGS, Mode::empty()).and_then(|fd| {
-            let stat = fs::fstat(&fd)?;
-            Ok((fd, stat))
-        }) {
-            Ok((fd, stat)) if same_inode(&expected, &stat) => Some((fd, stat)),
-            Ok(_) => {
-                self.note(UsageCode::UnsafePath, path);
-                None
-            }
-            Err(err) => {
-                self.note(directory_error(err), path);
-                None
-            }
+        self.open_dir(parent, name, &admitted, path)
+    }
+
+    fn unknown_log(&mut self, logs_fd: &OwnedFd, logs_path: &Path, name: &str) {
+        let known = matches!(name, "transcript_full.jsonl" | "transcript.jsonl");
+        if known || !(name.strip_suffix(".jsonl").is_some() || name.ends_with(".jsonl.zst")) {
+            return;
+        }
+        let path = logs_path.join(name);
+        match self.inspect(logs_fd, name, &path) {
+            Ok(Some(_)) => self.note(UsageCode::UnsupportedFormat, &path),
+            Ok(None) => (),
+            Err(err) => self.note(directory_error(err), &path),
         }
     }
 
@@ -436,36 +491,47 @@ impl Walk<'_, '_> {
                     }
                     log_names.sort_unstable();
                     for name in log_names {
-                        let known =
-                            matches!(name.as_str(), "transcript_full.jsonl" | "transcript.jsonl");
-                        if !known
-                            && (name.strip_suffix(".jsonl").is_some()
-                                || name.strip_suffix(".jsonl.zst").is_some())
-                        {
-                            self.note(UsageCode::UnsupportedFormat, &logs_path.join(&name));
-                        }
+                        self.unknown_log(&logs_fd, &logs_path, &name);
                     }
                 }
                 Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
             }
-            for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
-                let file_path = logs_path.join(filename);
-                match fs::statat(&logs_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => {
-                        if stat.st_dev != logs_stat.st_dev
-                            || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                        {
-                            self.note(UsageCode::UnsafePath, &file_path);
-                        } else {
-                            self.read_file(&logs_fd, filename, &stat, &file_path, false, Some(&id));
-                        }
-                        break;
+            self.transcript(&logs_fd, &logs_stat, &logs_path, &id);
+        }
+    }
+
+    fn transcript(&mut self, logs_fd: &OwnedFd, logs_stat: &Stat, logs_path: &Path, id: &str) {
+        for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let file_path = logs_path.join(filename);
+            match self.inspect(logs_fd, filename, &file_path) {
+                Ok(None) => break,
+                Ok(Some(admitted)) => {
+                    let stat = admitted.stat();
+                    if stat.st_dev != logs_stat.st_dev
+                        || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                    {
+                        self.note(UsageCode::UnsafePath, &file_path);
+                    } else {
+                        self.read_file(logs_fd, filename, &admitted, &file_path, false, Some(id));
                     }
-                    Err(Errno::NOENT) => {}
-                    Err(err) => {
-                        self.note(directory_error(err), &file_path);
-                        break;
-                    }
+                    break;
+                }
+                // A listed transcript that is gone still rules out the other one.
+                Err(Errno::NOENT)
+                    if filename == "transcript_full.jsonl"
+                        && self.excluded.covers_below(
+                            &file_path,
+                            self.root,
+                            self.real_root.as_deref(),
+                        ) =>
+                {
+                    self.note(UsageCode::Excluded, &file_path);
+                    break;
+                }
+                Err(Errno::NOENT) => {}
+                Err(err) => {
+                    self.note(directory_error(err), &file_path);
+                    break;
                 }
             }
         }
@@ -475,6 +541,7 @@ impl Walk<'_, '_> {
 pub(super) fn read(
     input: &UsageSource,
     admitted: AdmittedRoot,
+    excluded: &Exclusions,
     coverage: &mut UsageCoverage,
     facts: &mut Vec<UsageFact>,
     observe: &mut Observe<'_>,
@@ -484,6 +551,9 @@ pub(super) fn read(
         coverage,
         facts,
         observe,
+        excluded,
+        root: &input.root,
+        real_root: admitted.real_path,
     };
     let root = &input.root;
     let Directory { fd, stat } = admitted.root;

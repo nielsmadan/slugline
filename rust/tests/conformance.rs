@@ -38,40 +38,136 @@ struct UsageFixture {
     expect_refused: Value,
 }
 
-#[test]
-fn native_usage_fixture() {
-    let path = fixtures_dir().with_file_name("usage").join("native.json");
-    let fixture: UsageFixture = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data).unwrap(),
+fn usage_fixture<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    let path = fixtures_dir().with_file_name("usage").join(name);
+    match fs::read(&path) {
+        Ok(data) => Some(serde_json::from_slice(&data).unwrap()),
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
                 && std::env::var_os("SLUGLINE_REQUIRE_FIXTURES").is_none() =>
         {
-            return;
+            None
         }
         Err(err) => panic!("{}: {err}", path.display()),
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    for (relative, content) in fixture.files {
+    }
+}
+
+fn write_files(root: &Path, files: BTreeMap<String, Content>) {
+    for (relative, content) in files {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content.bytes()).unwrap();
     }
+}
+
+fn rooted(
+    root: &Path,
+    sources: Vec<slugline::usage::UsageSource>,
+) -> Vec<slugline::usage::UsageSource> {
+    sources
+        .into_iter()
+        .map(|source| slugline::usage::UsageSource {
+            root: root.join(&source.root),
+            ..source
+        })
+        .collect()
+}
+
+#[test]
+fn native_usage_fixture() {
+    let Some(fixture) = usage_fixture::<UsageFixture>("native.json") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write_files(&root, fixture.files);
     for (inputs, expect) in [
         (fixture.sources, fixture.expect),
         (fixture.refused_sources, fixture.expect_refused),
     ] {
-        let sources: Vec<_> = inputs
-            .into_iter()
-            .map(|source| slugline::usage::UsageSource {
-                root: root.join(&source.root),
-                ..source
-            })
-            .collect();
+        let sources = rooted(&root, inputs);
         let output = serde_json::to_value(slugline::usage::read_usage(&sources)).unwrap();
         matches(&expect, &output, root.to_str().unwrap(), "usage").unwrap();
         assert!(!output.to_string().contains("TRANSCRIPT_CANARY"));
+    }
+}
+
+#[derive(Deserialize)]
+struct ExclusionFixture {
+    files: BTreeMap<String, Content>,
+    links: BTreeMap<String, String>,
+    sources: Vec<slugline::usage::UsageSource>,
+    readable: BTreeSet<String>,
+    valid: Vec<ExclusionCase>,
+    invalid: Vec<InvalidList>,
+}
+
+#[derive(Deserialize)]
+struct ExclusionCase {
+    name: String,
+    list: Value,
+    excluded: Vec<String>,
+    #[serde(default)]
+    unread: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct InvalidList {
+    name: String,
+    text: String,
+}
+
+#[test]
+fn usage_exclusion_fixture() {
+    let Some(fixture) = usage_fixture::<ExclusionFixture>("exclusions.json") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    write_files(&home, fixture.files);
+    for (link, target) in fixture.links {
+        std::os::unix::fs::symlink(target, home.join(link)).unwrap();
+    }
+    let sources = rooted(&home, fixture.sources);
+    let list = home.join("exclude.json");
+    let relative = |path: &Path| path.strip_prefix(&home).unwrap().display().to_string();
+
+    for case in fixture.valid {
+        let text = case.list.to_string();
+        fs::write(&list, text.replace(HOME, home.to_str().unwrap())).unwrap();
+        let read = slugline::usage::read_usage_excluding(&sources, &list).unwrap();
+        let mut skipped = Vec::new();
+        for diagnostic in read.coverage.iter().flat_map(|c| &c.diagnostics) {
+            assert_eq!(
+                diagnostic.code,
+                slugline::usage::UsageCode::Excluded,
+                "{}",
+                case.name
+            );
+            skipped.push(relative(diagnostic.source.as_deref().unwrap()));
+        }
+        skipped.sort();
+        let mut excluded = case.excluded.clone();
+        excluded.sort();
+        assert_eq!(skipped, excluded, "{}", case.name);
+        assert_eq!(read.complete, case.excluded.is_empty(), "{}", case.name);
+        let facts: BTreeSet<_> = read.facts.iter().map(|f| relative(&f.source)).collect();
+        let expected: BTreeSet<_> = fixture
+            .readable
+            .iter()
+            .filter(|file| {
+                let mut unread = case.excluded.iter().chain(&case.unread);
+                !unread.any(|e| Path::new(file).starts_with(e))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(facts, expected, "{}", case.name);
+    }
+
+    for case in fixture.invalid {
+        fs::write(&list, &case.text).unwrap();
+        let error = slugline::usage::read_usage_excluding(&sources, &list).unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)), "{}", case.name);
     }
 }
 

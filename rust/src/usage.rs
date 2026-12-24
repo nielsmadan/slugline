@@ -1,9 +1,11 @@
 //! Read token observations from explicitly admitted native session stores.
 
+mod exclude;
 mod files;
 mod records;
 
-use crate::{Agent, SessionKey, Timestamp};
+use crate::{Agent, Result, SessionKey, Timestamp};
+use exclude::{Exclusions, List};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -170,24 +172,50 @@ fn refusal(input: &UsageSource, has_refusal: bool) -> Option<UsageCode> {
 /// Reads usage from externally attested exclusive roots. Any refusal blocks all filesystem access.
 /// This cannot detect refused homes omitted by the caller.
 pub fn read_usage(sources: &[UsageSource]) -> UsageRead {
-    read(sources, &mut |_, _| {})
+    read(sources, &Exclusions::default(), &mut |_, _| {})
+}
+
+/// [`read_usage`] that never opens what `exclude_file` lists, as [the contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list) sets out.
+/// A list it cannot read, validate or check is an error before any store is opened.
+pub fn read_usage_excluding(sources: &[UsageSource], exclude_file: &Path) -> Result<UsageRead> {
+    read_excluding(sources, exclude_file, &mut |_, _| {})
+}
+
+fn read_excluding(
+    sources: &[UsageSource],
+    exclude_file: &Path,
+    observe: &mut Observe<'_>,
+) -> Result<UsageRead> {
+    // A refused batch reads nothing, so it does not look at any listed path either.
+    let list = List::load(exclude_file)?;
+    let excluded = if has_refusal(sources) {
+        Exclusions::default()
+    } else {
+        list.resolve()?
+    };
+    Ok(read(sources, &excluded, observe))
+}
+
+// Distinct spellings can alias physically even without symlinks.
+fn has_refusal(sources: &[UsageSource]) -> bool {
+    sources
+        .iter()
+        .any(|source| source.admission != UsageAdmission::Exclusive)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Access {
     OpenRoot,
+    OpenDirectory,
     Discover,
     OpenContent,
 }
 
 type Observe<'a> = dyn FnMut(Access, &Path) + 'a;
 
-fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
+fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_>) -> UsageRead {
     let mut facts = Vec::new();
-    // Distinct spellings can alias physically even without symlinks.
-    let has_refusal = sources
-        .iter()
-        .any(|source| source.admission != UsageAdmission::Exclusive);
+    let has_refusal = has_refusal(sources);
     let (mut coverage, admitted): (Vec<_>, Vec<_>) = sources
         .iter()
         .map(|input| {
@@ -201,7 +229,7 @@ fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
                 coverage.note(code, None, None);
                 None
             } else {
-                match files::prepare(&input.root, observe) {
+                match files::prepare(&input.root, excluded, observe) {
                     Ok(root) => Some(root),
                     Err(code) => {
                         coverage.note(code, Some(&input.root), None);
@@ -235,7 +263,7 @@ fn read(sources: &[UsageSource], observe: &mut Observe<'_>) -> UsageRead {
         if conflict {
             coverage.note(UsageCode::ConflictingAdmission, None, None);
         } else if let Some(root) = admitted {
-            files::read(input, root, coverage, &mut facts, observe);
+            files::read(input, root, excluded, coverage, &mut facts, observe);
         }
     }
     let complete = coverage.iter().all(|source| source.complete);
