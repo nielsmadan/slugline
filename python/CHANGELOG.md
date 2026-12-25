@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 - 2026-12-25
+
+### Features
+
+- Add Antigravity CLI session and usage support
+- Let the usage read skip listed sessions and paths
+- Read Antigravity conversations from their native step databases
+
+### Fixes
+
+- Open usage root ancestors search-only on macOS so sandboxed reads under /Users work
+
 ## 0.1.0 - 2026-12-21
 
 ### Features
