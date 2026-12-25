@@ -4,6 +4,8 @@ import json
 import os
 import sqlite3
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,8 @@ from slugline import (
     SCHEMA_VERSION,
     Agent,
     DiscoveryContext,
+    InvalidArgumentError,
+    IoError,
     SessionKey,
     SluglineError,
     TailCursor,
@@ -25,27 +29,54 @@ from slugline import (
     read_session,
     resolve_roots,
 )
-from slugline.usage import UsageAdmission, UsageKind, UsageRead, UsageSource, read_usage
+from slugline.usage import (
+    UsageAdmission,
+    UsageCode,
+    UsageKind,
+    UsageRead,
+    UsageSource,
+    read_usage,
+)
 
 
-def test_native_usage_fixture(tmp_path: Path) -> None:
-    path = Path(__file__).resolve().parents[2] / "spec" / "usage" / "native.json"
+def _usage_fixture(name: str) -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / "spec" / "usage" / name
     if not path.is_file() and "SLUGLINE_REQUIRE_FIXTURES" not in os.environ:
-        pytest.skip("shared usage fixture is not installed")
-    fixture = json.loads(path.read_text(encoding="utf-8"))
-    root = tmp_path.resolve()
-    for relative, content in fixture["files"].items():
+        pytest.skip(f"shared usage fixture {name} is not installed")
+    fixture: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return fixture
+
+
+def _write_files(root: Path, files: dict[str, Any]) -> None:
+    for relative, content in files.items():
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(_content_bytes(content))
 
-    def check_batch(sources_key: str, expect_key: str) -> UsageRead:
-        result = read_usage(
-            UsageSource(
-                Agent(source["agent"]), root / source["root"], UsageAdmission(source["admission"])
-            )
-            for source in fixture[sources_key]
+
+def _rooted(root: Path, sources: list[dict[str, str]]) -> list[UsageSource]:
+    return [
+        UsageSource(
+            Agent(source["agent"]), root / source["root"], UsageAdmission(source["admission"])
         )
+        for source in sources
+    ]
+
+
+def _exclusion_home(home: Path, fixture: dict[str, Any]) -> list[UsageSource]:
+    _write_files(home, fixture["files"])
+    for link, target_name in fixture["links"].items():
+        (home / link).symlink_to(target_name)
+    return _rooted(home, fixture["sources"])
+
+
+def test_native_usage_fixture(tmp_path: Path) -> None:
+    fixture = _usage_fixture("native.json")
+    root = tmp_path.resolve()
+    _write_files(root, fixture["files"])
+
+    def check_batch(sources_key: str, expect_key: str) -> UsageRead:
+        result = read_usage(_rooted(root, fixture[sources_key]))
         encoded = json.dumps(asdict(result), default=str)
         assert _matches(fixture[expect_key], json.loads(encoded), str(root), "usage") is None
         assert "TRANSCRIPT_CANARY" not in encoded
@@ -59,6 +90,74 @@ def test_native_usage_fixture(tmp_path: Path) -> None:
     assert second.counter_series == decrease.counter_series == first.counter_series
     assert len({first.counter_series, archived.counter_series}) == 2
     assert [fact.counts.input_tokens for fact in cumulative] == [120, 150, 8, 120]
+
+
+@contextmanager
+def _unopenable(paths: list[Path]) -> Iterator[None]:
+    modes = {path: path.stat().st_mode for path in paths}
+    try:
+        for path in paths:
+            path.chmod(0)
+        yield
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
+
+
+def _diagnostics(result: UsageRead) -> list[tuple[str, str]]:
+    return sorted(
+        (item.code.value, str(item.source)) for row in result.coverage for item in row.diagnostics
+    )
+
+
+def _noted(code: UsageCode, paths: list[Path]) -> list[tuple[str, str]]:
+    return sorted((code.value, str(path)) for path in paths)
+
+
+def test_usage_exclusion_fixture(tmp_path: Path) -> None:
+    fixture = _usage_fixture("exclusions.json")
+    home = tmp_path.resolve()
+    sources = _exclusion_home(home, fixture)
+    exclude_file = home / "exclude.json"
+    for case in fixture["valid"]:
+        name = case["name"]
+        exclude_file.write_text(
+            json.dumps(case["list"]).replace("{home}", str(home)), encoding="utf-8"
+        )
+        excluded = [home / relative for relative in case["excluded"]]
+        unread = excluded + [home / relative for relative in case.get("unread", [])]
+        expected = {
+            home / relative
+            for relative in fixture["readable"]
+            if not any((home / relative).is_relative_to(entry) for entry in unread)
+        }
+        held = [path for path in unread if path.exists()]
+        # Any attempt to open a mode-0 entry would add a source_unavailable diagnostic.
+        with _unopenable(held):
+            result = read_usage(sources, exclude_file=exclude_file)
+            unlisted = read_usage(sources)
+        assert _diagnostics(result) == _noted(UsageCode.EXCLUDED, excluded), name
+        assert {fact.source for fact in result.facts} == expected, name
+        assert result.complete is not bool(excluded), name
+        assert _diagnostics(unlisted) == _noted(UsageCode.SOURCE_UNAVAILABLE, held), (
+            f"{name}: permission checks need a non-root user"
+        )
+
+
+def test_invalid_exclusion_lists_raise(tmp_path: Path) -> None:
+    fixture = _usage_fixture("exclusions.json")
+    home = tmp_path.resolve()
+    sources = _exclusion_home(home, fixture)
+    exclude_file = home / "exclude.json"
+    with pytest.raises(IoError) as missing:
+        read_usage(sources, exclude_file=exclude_file)
+    assert missing.value.kind == "not_found"
+    with pytest.raises(IoError):
+        read_usage(sources, exclude_file="")
+    for case in fixture["invalid"]:
+        exclude_file.write_text(case["text"], encoding="utf-8")
+        with pytest.raises(InvalidArgumentError):
+            read_usage(sources, exclude_file=str(exclude_file))
 
 
 REQUIRED = frozenset(

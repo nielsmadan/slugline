@@ -308,11 +308,20 @@ fn read_from_offset(
 }
 
 #[pyfunction]
-fn read_usage(py: Python<'_>, sources_json: String) -> PyResult<String> {
+#[pyo3(signature = (sources_json, exclude_file))]
+fn read_usage(
+    py: Python<'_>,
+    sources_json: String,
+    exclude_file: Option<PathBuf>,
+) -> PyResult<String> {
     run_detached(py, move || {
         let sources: Vec<slugline::usage::UsageSource> = serde_json::from_str(&sources_json)
             .map_err(|_| Error::InvalidArgument("invalid usage source specification".into()))?;
-        to_json(&slugline::usage::read_usage(&sources))
+        let read = match exclude_file {
+            Some(file) => slugline::usage::read_usage_excluding(&sources, &file)?,
+            None => slugline::usage::read_usage(&sources),
+        };
+        to_json(&read)
             .map_err(|_| Error::InvalidArgument("usage result could not be serialized".into()))
     })
 }

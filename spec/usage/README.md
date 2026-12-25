@@ -11,7 +11,7 @@ Each source specifies an agent, an absolute physical root, and one of three requ
 
 | Admission | Meaning |
 | --- | --- |
-| `EXCLUSIVE` | Trusted configuration established that the entire root is free of excluded lineage, including copies, forks and inherited content. |
+| `EXCLUSIVE` | Trusted configuration established that the entire root is free of excluded lineage, including copies, forks and inherited content, apart from what the call's [exclusion list](#exclusion-list) covers. |
 | `EXCLUDED` | The caller excluded the root. |
 | `MIXED_OR_UNKNOWN` | The caller could not establish safe lineage for the whole root before reading. |
 
@@ -40,7 +40,8 @@ are opened without following symlinks; candidate files must be single-link regul
 mount other shares into an admitted tree. Directory traversal rejects device changes below the
 admitted root.
 
-Exclusion and unsupported-harness decisions occur before filesystem access. Covered layouts are:
+Admission refusals and unsupported-harness decisions occur before filesystem access. Covered
+layouts are:
 
 | Harness | Explicit root | Plain JSONL read |
 | --- | --- | --- |
@@ -67,6 +68,79 @@ count reports `INVALID_USAGE`; valid counts in a partially malformed object are 
 codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
 from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,
 summaries, or prices.
+
+## Exclusion list
+
+Python: `read_usage(sources, exclude_file=PATH)`. Rust:
+`slugline::usage::read_usage_excluding(&sources, path) -> Result<UsageRead>`. The reader never opens
+what the list names, for files that must stay unread, such as a transcript holding a leaked
+credential.
+
+```json
+{"version": 1, "sessions": ["claude:<full id>", "codex:<full id>"], "paths": ["/abs/file-or-folder"]}
+```
+
+The file is strict JSON with exactly these three keys; either array may be empty.
+
+- `version` is the integer `1`.
+- Each `sessions` entry is `agent:id`, with a known agent (`antigravity`, `claude`, `codex`,
+  `cursor`, `devin`, `droid`, `opencode` or `pi`) and a non-empty id of ASCII letters, digits, `-`
+  and `_`. A `devin` id may also be `<id>/<agent>`, which matches no file, since no name holds a
+  `/`. An id is not a file name, so it has no ending.
+- Each `paths` entry is absolute.
+
+A missing or unreadable list, bad JSON, an unknown or repeated key, an unknown version or agent, or
+an entry that breaks these rules fails before any store is opened. Rust returns `Error::Io` or
+`Error::InvalidArgument`; Python raises `IoError` or `InvalidArgumentError`. The message for an
+invalid list does not quote it. A listed path that does not exist is not an error. One that cannot be
+checked, for example because a parent denies permission, is, and the error names that path.
+
+### Matching
+
+Nothing is opened to match.
+
+- A session id excludes every file or folder below a root whose name contains it, ignoring ASCII
+  case. It applies in every root, whatever its agent prefix. This covers archived copies and a Claude
+  session's subagent folder.
+- A path covers itself and everything under it, up to a whole root. It is compared as written, with
+  its symlinks resolved, and by file identity (device and inode), so a symlink, another letter case,
+  another mount point of the same folder, the macOS `/System/Volumes/Data` spelling or a hard link
+  does not get past it. A trailing slash changes nothing.
+
+Each skipped file or folder is reported as an `EXCLUDED` diagnostic with its path, and the read is
+not `complete`. A skipped folder is reported once and its contents are not listed. Nothing from a
+skipped entry appears in the result. An excluded Antigravity `transcript_full.jsonl` does not fall
+back to `transcript.jsonl`, and neither does a listed one that is already gone. A missing path with
+`..` is tried both as written and with symlinks resolved first.
+
+This differs from the `EXCLUDED` admission, which refuses the whole batch and names no path. A
+listed root skips only itself, is named in its diagnostic and takes no part in the overlap check. A
+batch refused for its admissions still reads and validates the list but looks at no listed path.
+
+### Limits
+
+- Ids are matched against names, never file contents. A session whose files are not named after its
+  id needs a `paths` entry; the `source` of its facts shows the file.
+- Lineage is yours to list. Forks, resumes, copies under other names and Pi subagent sessions, which
+  have their own ids, need their own entries.
+- Listing a Codex root session leaves its child threads readable: their files carry the child's id,
+  and a child can hold its parent's text. List the children too.
+- Listing `<uuid>.jsonl` by path leaves `<uuid>/subagents/` readable. List the id, or both paths.
+- Listing only an Antigravity `transcript.jsonl` leaves `transcript_full.jsonl` readable. List the id
+  or the conversation folder.
+- A path entry does not follow a file or folder that has moved since it was written, as Codex moves
+  a rollout when it archives a session. List the id.
+- A listed file that is already gone has no identity, so only its spelling can match. Another letter
+  case or a symlink to it does not.
+- A source root's own name is not matched against ids. List the root by path.
+- Symlinks inside a listed folder are not followed. List their targets too.
+- A short or partial id matches more names than intended. A misspelled id or path matches nothing
+  and is not reported.
+- A copy of an excluded file, or a separate mount of only part of an excluded folder, has neither its
+  path nor its identity.
+- File identity is recorded when the list is loaded. Do not move or rewrite listed files while a read
+  is running.
+- Only the usage read honours the list. Discovery, listing and transcript reads ignore it.
 
 ## Interpreting facts
 
@@ -125,3 +199,10 @@ and length; `{home}` stands for the temporary root. Both Rust and Python run the
 Rust's boundary tests record native filesystem access and cover both directions of parent/child
 and macOS Data volume alias overlap, sidecars, links, a path swap, and unsupported formats. All
 content used by these tests is synthetic.
+
+`exclusions.json` is the synthetic fixture for the exclusion list. `files` and `links` build the
+stores (`links` maps a symlink to its target), `sources` lists the batch and `readable` the files an
+empty list reads. Each `valid` case gives a `list`, with `{home}` standing for the temporary root,
+and the paths it must report as `excluded`. A case's optional `unread` names files that are skipped
+without a diagnostic of their own; every other readable file is still read. Each `invalid` case is
+the raw text of a list that must be refused. Rust and Python run all of them.
