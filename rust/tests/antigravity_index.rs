@@ -930,3 +930,339 @@ fn missing_summary_rows_and_databases_recover_on_metadata_change() {
     let recovered = source.discover(&ctx).unwrap();
     assert!(read_raw(&ctx, find(&recovered, "child")).unwrap().complete);
 }
+
+fn child_transcript(ctx: &DiscoveryContext) -> slugline::SessionTranscript {
+    let source = source_for(ctx, AGENT).unwrap();
+    let found = source.locate(ctx, &key("child")).unwrap();
+    read_raw(ctx, find(&found, "child")).unwrap()
+}
+
+#[test]
+fn legacy_index_merges_versions_by_step_and_suppresses_rewound_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    db.execute(
+        "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    let path = log(&ctx.roots.antigravity_data);
+    let compact = path.with_file_name("transcript.jsonl");
+    let later = STEP
+        .replace("index\":0", "index\":1")
+        .replace("visible prompt", "later")
+        .replace("00Z", "01Z");
+    let stale = later
+        .replace("index\":1", "index\":2")
+        .replace("later", "stale");
+    let older = STEP.replace("visible prompt", "older");
+    let clipped = STEP
+        .replace("visible prompt", "vis\\n<truncated 8 bytes>\\nmpt")
+        .replace('}', r#","truncated_fields":["content"]}"#);
+    for (full, other, complete, expected) in [
+        (
+            STEP.to_owned(),
+            later.clone(),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            clipped.clone(),
+            format!("{later}{STEP}"),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{later}{clipped}"),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            format!("{older}{STEP}"),
+            later.clone(),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{older}{later}"),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{later}{stale}"),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (STEP.into(), stale, false, vec!["visible prompt"]),
+        (
+            clipped,
+            later,
+            false,
+            vec!["vis\n<truncated 8 bytes>\nmpt", "later"],
+        ),
+    ] {
+        write(&path, &full);
+        write(&compact, &other);
+        let read = child_transcript(&ctx);
+        assert_eq!(read.complete, complete, "{:?}", read.diagnostics);
+        assert_eq!(
+            read.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if !complete {
+            assert_eq!(read.diagnostics[0].code, "unsupported_transcript");
+        }
+    }
+}
+
+#[test]
+fn damaged_optional_versions_leave_valid_steps_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    write(&path, STEP);
+    write(
+        &path.with_file_name("transcript.jsonl"),
+        "bad\n{}\n{\"type\":\"\",\"step_index\":0}\n",
+    );
+    for expected in ["visible prompt", "native prompt"] {
+        if expected == "native prompt" {
+            native(root, "child");
+        }
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(read.entries[0].text, expected);
+        assert_eq!(read.diagnostics[0].code, "malformed_records");
+        let source = source_for(&ctx, AGENT).unwrap();
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        assert_eq!(parse(source.as_ref(), find(&found, "child")).malformed, 3);
+    }
+}
+
+#[test]
+fn export_failures_keep_their_source_ids_and_tail_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    db.execute(
+        "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    let path = log(&index.roots.antigravity_data);
+    let user = STEP
+        .replace("DONE", "ERROR")
+        .replace('}', r#","error":"user failed"}"#);
+    let planner = concat!(
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"ERROR","#,
+        r#""created_at":"2026-08-10T10:00:01Z","error":"planner failed"}"#,
+        "\n"
+    );
+    write(&path, &user);
+    let first = read_from_offset_in(&index, AGENT, &path, &TailCursor::default(), None).unwrap();
+    assert_eq!(first.next_cursor.offset, user.len() as u64);
+    assert_eq!(first.next_cursor.index, 2);
+    write(&path, &format!("{user}{planner}"));
+    let tail = read_from_offset_in(
+        &index,
+        AGENT,
+        &path,
+        &first.next_cursor,
+        Some(&first.session),
+    )
+    .unwrap();
+    assert_eq!(tail.next_cursor.offset, (user.len() + planner.len()) as u64);
+    assert_eq!(tail.entries[0].text, "planner failed");
+    assert_eq!(tail.entries[0].source_id, "step:1:0");
+    for ctx in [DiscoveryContext::new(index.roots.clone(), 0), index] {
+        let read = child_transcript(&ctx);
+        assert!(read.complete, "{:?}", read.diagnostics);
+        assert_eq!(read.entries.len(), 3);
+        assert_eq!(read.entries[0].text, "visible prompt");
+        assert_eq!(read.entries[0].source_id, "step:0:0");
+        for (entry, id, text) in [
+            (&read.entries[1], "step:0:1", "user failed"),
+            (&read.entries[2], "step:1:0", "planner failed"),
+        ] {
+            assert_eq!(entry.source_id, id);
+            assert_eq!(entry.text, text);
+            assert_eq!(entry.origin, slugline::EntryOrigin::System);
+            assert_eq!(entry.subtype.as_deref(), Some("error"));
+            assert!(entry.automated);
+        }
+    }
+}
+
+#[test]
+fn malformed_native_tool_metadata_keeps_prompt_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, summaries) = fixture(dir.path());
+    let root = &index.roots.antigravity_data;
+    native(root, "child");
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch(
+        "UPDATE steps SET metadata=X'0a0608a0c2e6d3062201ff';
+         INSERT INTO steps VALUES
+         (1,15,3,NULL,NULL,X'080f20032a0b0a0608a1c2e6d3062201ffa2010f0a0d6e617469766520616e73776572',0);",
+    )
+    .unwrap();
+    for ctx in [DiscoveryContext::new(index.roots.clone(), 0), index] {
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(read.diagnostics[0].code, "malformed_metadata");
+        assert_eq!(read.entries.len(), 2);
+        assert_eq!(read.entries[0].text, "native prompt");
+        assert_eq!(read.entries[0].timestamp, Some(1_786_356_000_000));
+        assert_eq!(read.entries[1].text, "native answer");
+        assert_eq!(read.entries[1].timestamp, Some(1_786_356_001_000));
+    }
+}
+
+#[test]
+fn native_prompt_keeps_literal_tags_inside_verified_context() {
+    for prompt in [
+        "Explain <USER_REQUEST>example</USER_REQUEST> here",
+        "Explain </USER_REQUEST> here",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _db) = fixture(dir.path());
+        let root = &ctx.roots.antigravity_data;
+        native(root, "child");
+        let db = Connection::open(root.join("conversations/child.db")).unwrap();
+        let len = u8::try_from(prompt.len()).unwrap();
+        let payload = [
+            &[8, 14, 32, 7, 154, 1, len + 2, 18, len][..],
+            prompt.as_bytes(),
+        ]
+        .concat();
+        db.execute(
+            "UPDATE steps SET step_payload=?, status=7, metadata=X'0a0608a0c2e6d306', error_details=X'12046661696c'",
+            [payload],
+        )
+        .unwrap();
+        let read = child_transcript(&ctx);
+        assert_eq!(read.entries[0].text, prompt);
+        assert_eq!(read.entries[1].text, "fail");
+        assert_eq!(read.entries[1].origin, slugline::EntryOrigin::System);
+        let wrapped = STEP
+            .replace(
+                "visible prompt",
+                &format!("<USER_REQUEST>{prompt}</USER_REQUEST><ADDITIONAL_METADATA>context</ADDITIONAL_METADATA>"),
+            )
+            .replace("DONE", "ERROR");
+        write(&log(root), &wrapped);
+        write(&log(root).with_file_name("transcript.jsonl"), &wrapped);
+        let ordinary = DiscoveryContext::new(ctx.roots.clone(), 0);
+        for mode in [&ordinary, &ctx] {
+            let read = child_transcript(mode);
+            assert!(read.complete, "{:?}", read.diagnostics);
+            assert_eq!(
+                read.entries
+                    .iter()
+                    .map(|entry| entry.text.as_str())
+                    .collect::<Vec<_>>(),
+                [prompt, "context", "fail"]
+            );
+            assert_eq!(read.entries[0].source_id, "step:0:0");
+            assert_eq!(read.entries[1].source_id, "step:0:1");
+            assert_eq!(
+                read.entries[1].subtype.as_deref(),
+                Some("additional_metadata")
+            );
+            assert!(read.entries[1].automated);
+        }
+        write(
+            &log(root),
+            &format!("{wrapped}{}", wrapped.replace("context", "older")),
+        );
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(
+            read.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            [prompt, "fail"]
+        );
+    }
+}
+
+#[test]
+fn native_failures_command_search_and_tool_metadata_survive_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, summaries) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=8 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    db.execute_batch(
+        "
+        INSERT INTO steps VALUES
+         (1,15,7,NULL,X'12046661696c',X'080f2007a20100',0),
+         (2,101,7,NULL,X'12046f6f7073',X'086520079207060a046e6f7465',0),
+         (3,21,3,NULL,NULL,X'08152003e2010c12026c73aa01050a036f7574',0),
+         (4,132,3,X'22051203636174',NULL,X'08840120032a080a0608a0c2e6d306e2080712050a03616263',0),
+         (5,132,3,NULL,NULL,X'0884012003e20800',0),
+         (6,15,3,NULL,NULL,X'ff',0),
+         (8,23,3,NULL,NULL,X'08172003f201062204646f6e65',0);
+    ",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    let read = child_transcript(&ctx);
+    assert!(!read.complete);
+    assert_eq!(
+        read.diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "malformed_records",
+            "unsupported_transcript",
+            "unsupported_transcript"
+        ]
+    );
+    assert_eq!(
+        read.entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "native prompt",
+            "fail",
+            "note",
+            "oops",
+            "ls\nout",
+            "abc",
+            "done"
+        ]
+    );
+    for i in [1, 3] {
+        assert_eq!(read.entries[i].subtype.as_deref(), Some("error"));
+        assert!(read.entries[i].automated);
+    }
+    assert_eq!(read.entries[4].searchable, slugline::Searchable::Text);
+    assert_eq!(read.entries[4].tool_name.as_deref(), Some("run_command"));
+    assert_eq!(read.entries[5].searchable, slugline::Searchable::ToolResult);
+    assert_eq!(read.entries[5].tool_name.as_deref(), Some("cat"));
+    assert_eq!(read.entries[5].timestamp, Some(1_786_356_000_000));
+    assert_eq!(read.entries[6].subtype.as_deref(), Some("compaction"));
+    assert_eq!(read.entries[6].source_id, "step:8:0");
+}

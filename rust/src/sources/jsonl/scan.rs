@@ -83,8 +83,24 @@ pub(crate) fn scan(
     reader: &mut dyn BufRead,
     path: &Path,
     state: &mut Scan,
-    mut observer: Option<&mut dyn ParseObserver>,
+    observer: Option<&mut dyn ParseObserver>,
     visit: &mut dyn FnMut(u64, &Value, bool) -> Result<bool>,
+) -> Result<()> {
+    scan_positioned(
+        reader,
+        path,
+        state,
+        observer,
+        &mut |line, _, record, terminated| visit(line, record, terminated),
+    )
+}
+
+pub(crate) fn scan_positioned(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    state: &mut Scan,
+    mut observer: Option<&mut dyn ParseObserver>,
+    visit: &mut dyn FnMut(u64, u64, &Value, bool) -> Result<bool>,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     loop {
@@ -97,6 +113,7 @@ pub(crate) fn scan(
             break;
         }
         let line = state.lines + 1;
+        let offset = state.consumed;
         let terminated = bytes.last() == Some(&b'\n');
         if terminated {
             state.lines = line;
@@ -111,7 +128,7 @@ pub(crate) fn scan(
         state.torn |= !terminated;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) if value.is_object() && (terminated || state.policy.emit_torn) => {
-                if !visit(line, &value, terminated)? {
+                if !visit(line, offset, &value, terminated)? {
                     break;
                 }
             }

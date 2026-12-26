@@ -3,8 +3,8 @@ use super::{
     proto::{Malformed, Message},
     steps::{
         ASK_QUESTION, CANCELED, CHECKPOINT, CODE_ACTION, CONVERSATION_HISTORY, Call, DONE,
-        EPHEMERAL_MESSAGE, ERROR, ERROR_MESSAGE, GENERIC, GREP_SEARCH, LIST_DIRECTORY, Logs,
-        PLANNER_RESPONSE, RUN_COMMAND, RUNNING, SEARCH_WEB, SYSTEM_MESSAGE, Step, TOOL_ERROR,
+        EPHEMERAL_MESSAGE, ERROR, ERROR_MESSAGE, GENERIC, GREP_SEARCH, LIST_DIRECTORY, LogKind,
+        Logs, PLANNER_RESPONSE, RUN_COMMAND, RUNNING, SEARCH_WEB, SYSTEM_MESSAGE, Step, TOOL_ERROR,
         USER_INPUT, UserMatch, VIEW_FILE, spec,
     },
 };
@@ -121,20 +121,21 @@ impl<'a> NativeRow<'a> {
         })
     }
 
-    fn stub(&self) -> DecodeResult<Step> {
+    fn stub(&self) -> DecodeResult<(Step, bool)> {
         let kind = spec(self.kind);
-        let created_at = match self.metadata {
-            Some(metadata) => metadata_time(&Message::parse(metadata)?)?,
-            None => None,
-        };
-        Ok(Step {
+        let mut step = Step {
             index: self.index,
             kind: kind.map_or_else(String::new, |spec| spec.name.into()),
             source: kind.map_or_else(String::new, |spec| spec.source.into()),
             status: status(self.status).unwrap_or_default().into(),
-            created_at,
             ..Step::default()
-        })
+        };
+        let malformed_tool_metadata = if let Some(metadata) = self.metadata {
+            fill_metadata(&mut step, &Message::parse(metadata)?)?
+        } else {
+            false
+        };
+        Ok((step, malformed_tool_metadata))
     }
 }
 
@@ -142,10 +143,27 @@ struct Decoded {
     step: Step,
     witness: Vec<String>,
     complete: bool,
+    malformed_tool_metadata: bool,
 }
 
-fn metadata_time(metadata: &Message<'_>) -> DecodeResult<Option<String>> {
-    Ok(time(metadata)?.map(|stamp| stamp.to_string()))
+fn tool_name<'a>(metadata: &Message<'a>) -> std::result::Result<Option<&'a str>, Malformed> {
+    let Some(tool) = metadata.message(4)? else {
+        return Ok(None);
+    };
+    tool.text(2)
+}
+
+fn fill_metadata(step: &mut Step, metadata: &Message<'_>) -> DecodeResult<bool> {
+    if step.created_at.is_none() {
+        step.created_at = time(metadata)?.map(|stamp| stamp.to_string());
+    }
+    let Ok(name) = tool_name(metadata) else {
+        return Ok(true);
+    };
+    if step.tool_name.is_none() {
+        step.tool_name = name.map(str::to_owned);
+    }
+    Ok(false)
 }
 
 fn planner(body: &Message<'_>, mut step: Step) -> DecodeResult<Step> {
@@ -268,11 +286,9 @@ impl Decoded {
         if payload.integer(1)? != Some(row.kind) || payload.integer(4)? != Some(row.status) {
             return Err(DecodeError::Malformed);
         }
-        let mut step = row.stub()?;
-        if step.created_at.is_none()
-            && let Some(meta) = payload.message(5)?
-        {
-            step.created_at = metadata_time(&meta)?;
+        let (mut step, mut malformed_tool_metadata) = row.stub()?;
+        if let Some(meta) = payload.message(5)? {
+            malformed_tool_metadata |= fill_metadata(&mut step, &meta)?;
         }
         let body = payload
             .message(spec.field)?
@@ -282,6 +298,7 @@ impl Decoded {
             USER_INPUT => {
                 let prompt = body.text(2)?.ok_or(DecodeError::Malformed)?;
                 step.content = Some(prompt.to_owned());
+                step.native_request = Some(UserMatch::Bare);
                 Vec::new()
             }
             PLANNER_RESPONSE => {
@@ -293,6 +310,7 @@ impl Decoded {
                     text
                 } else {
                     let (text, recovered) = tool_content(name, &body)?;
+                    step.mixed_tool = name == RUN_COMMAND && body.text(2)?.is_some();
                     complete &=
                         recovered || matches!(step.status.as_str(), RUNNING | CANCELED | ERROR);
                     text
@@ -316,6 +334,7 @@ impl Decoded {
             step,
             witness,
             complete,
+            malformed_tool_metadata,
         })
     }
 
@@ -346,52 +365,35 @@ impl Decoded {
         }
     }
 
-    fn reconcile(mut self, logs: &Logs) -> Reconciled {
-        let unverified = |step| Reconciled {
-            step,
-            verified: false,
-        };
+    fn reconcile(mut self, logs: &mut Logs) -> Result<(Step, bool)> {
         if self.complete && self.step.kind != USER_INPUT {
-            return Reconciled {
-                step: self.step,
-                verified: true,
-            };
+            return Ok((self.step, true));
         }
-        let (export, corroborated) = match select_export(logs, &self.step, |candidate| {
+        let selection = select_export(logs, &self.step, |candidate| {
             self.matches_content(candidate)
-        }) {
-            Selection::Ambiguous => return unverified(self.step),
-            Selection::NoMatch => {
-                return Reconciled {
-                    step: self.step,
-                    verified: self.complete,
-                };
-            }
-            Selection::Found { step, corroborated } => (step, corroborated),
+        })?;
+        if selection.ambiguous {
+            return Ok((self.step, false));
+        }
+        let Some(export) = selection.step else {
+            return Ok((self.step, self.complete));
         };
         if self.step.kind == USER_INPUT {
-            if export.user_match(self.step.text()) != Some(UserMatch::Wrapped) {
-                return Reconciled {
-                    step: self.step,
-                    verified: self.complete,
-                };
+            let matched = export.user_match(self.step.text());
+            if !matches!(matched, Some(UserMatch::Wrapped(_))) {
+                return Ok((self.step, self.complete));
             }
-            if !corroborated {
-                return unverified(self.step);
+            if selection.corroborated {
+                self.step.native_request = matched;
+                self.step.content = export.content;
+                return Ok((self.step, self.complete));
             }
-            self.step.content = export.content;
-            return Reconciled {
-                step: self.step,
-                verified: self.complete,
-            };
+            return Ok((self.step, false));
         }
-        if corroborated && !self.step.status.is_empty() {
-            return Reconciled {
-                step: enrich(*export, &self.step),
-                verified: true,
-            };
+        if selection.corroborated && !self.step.status.is_empty() {
+            return Ok((enrich(export, &self.step), true));
         }
-        unverified(self.step)
+        Ok((self.step, false))
     }
 }
 
@@ -438,42 +440,56 @@ fn matching_time(native: &Step, export: &Step) -> bool {
     native.subsec_nanosecond() / precision == timestamp.subsec_nanosecond() / precision
 }
 
-struct Reconciled {
-    step: Step,
-    verified: bool,
+#[derive(Default)]
+struct ExportSelection {
+    step: Option<Step>,
+    ambiguous: bool,
+    corroborated: bool,
 }
 
-enum Selection {
-    NoMatch,
-    Ambiguous,
-    Found { step: Box<Step>, corroborated: bool },
-}
-
-fn select_export(logs: &Logs, native: &Step, matches: impl Fn(&Step) -> bool) -> Selection {
-    let mut found = logs.candidates(native.index).filter(|(candidate, _)| {
-        !candidate.truncated() && native_identity_matches(native, candidate) && matches(candidate)
-    });
-    let Some((selected, origin)) = found.next() else {
-        return Selection::NoMatch;
-    };
-    if found.any(|(other, _)| !selected.same_version(other)) {
-        return Selection::Ambiguous;
+fn select_export(
+    logs: &mut Logs,
+    native: &Step,
+    matches: impl Fn(&Step) -> bool,
+) -> Result<ExportSelection> {
+    let mut selection = ExportSelection::default();
+    let mut origin = LogKind::Full;
+    logs.visit_candidates(native.index, &mut |candidate, kind| {
+        if !candidate.truncated()
+            && native_identity_matches(native, &candidate)
+            && matches(&candidate)
+        {
+            if let Some(previous) = selection.step.as_ref() {
+                selection.ambiguous |= !previous.same_version(&candidate);
+            } else {
+                selection.step = Some(candidate);
+                origin = kind;
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(selected) = selection.step.as_ref().filter(|_| !selection.ambiguous) {
+        selection.corroborated = native.time() == selected.time();
+        if !selection.corroborated {
+            logs.visit_candidates(native.index, &mut |candidate, kind| {
+                if kind != origin
+                    && native_identity_matches(native, &candidate)
+                    && selected.same_version(&candidate)
+                {
+                    selection.corroborated = true;
+                }
+                Ok(())
+            })?;
+        }
     }
-    let corroborated = native.time() == selected.time()
-        || logs.candidates(native.index).any(|(candidate, kind)| {
-            kind != origin
-                && native_identity_matches(native, candidate)
-                && selected.same_version(candidate)
-        });
-    Selection::Found {
-        step: Box::new(selected.clone()),
-        corroborated,
-    }
+    Ok(selection)
 }
 
 fn enrich(export: Step, native: &Step) -> Step {
     Step {
         created_at: native.created_at.clone().or(export.created_at),
+        tool_name: native.tool_name.clone(),
+        mixed_tool: native.mixed_tool,
         error: native.error.clone().or(export.error),
         ..export
     }
@@ -483,6 +499,7 @@ fn enrich(export: Step, native: &Step) -> Step {
 pub(super) struct NativeRead {
     pub(super) unverified: u64,
     pub(super) malformed: u64,
+    pub(super) malformed_tool_metadata: u64,
     pub(super) count: u64,
     pub(super) gaps: bool,
 }
@@ -497,7 +514,7 @@ pub(super) fn check(connection: &Connection) -> Result<()> {
 
 pub(super) fn read(
     connection: &Connection,
-    logs: &Logs,
+    logs: &mut Logs,
     visit: &mut dyn FnMut(Step) -> Result<()>,
 ) -> Result<NativeRead> {
     let columns = sqlite::columns(connection, "steps")?;
@@ -520,18 +537,21 @@ pub(super) fn read(
         result.gaps |= row.index != expected;
         match Decoded::decode(&row) {
             Ok(decoded) => {
-                let reconciled = decoded.reconcile(logs);
-                result.unverified += u64::from(!reconciled.verified);
-                visit(reconciled.step)?;
+                result.malformed_tool_metadata += u64::from(decoded.malformed_tool_metadata);
+                let (step, complete) = decoded.reconcile(logs)?;
+                result.unverified += u64::from(!complete);
+                visit(step)?;
             }
             Err(DecodeError::Malformed) => result.malformed += 1,
             Err(DecodeError::Unsupported) => {
                 result.unverified += 1;
-                if let Ok(stub) = row.stub()
-                    && let Selection::Found { step, .. } =
-                        select_export(logs, &stub, |candidate| stub.time() == candidate.time())
-                {
-                    visit(enrich(*step, &stub))?;
+                if let Ok((stub, malformed_tool_metadata)) = row.stub() {
+                    result.malformed_tool_metadata += u64::from(malformed_tool_metadata);
+                    let selection =
+                        select_export(logs, &stub, |candidate| stub.time() == candidate.time())?;
+                    if let Some(step) = selection.step.filter(|_| !selection.ambiguous) {
+                        visit(enrich(step, &stub))?;
+                    }
                 }
             }
         }

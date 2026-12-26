@@ -548,14 +548,9 @@ fn supplement_fts(
     catalog: &mut Catalog,
 ) -> crate::Result<()> {
     let cols = sqlite::columns(conn, "conversations_fts")?;
-    if cols.is_empty() {
+    if !cols.contains("conversation_id") || !cols.contains("chunk_index") {
         return Ok(());
     }
-    sqlite::require(
-        &cols,
-        &["conversation_id", "chunk_index"],
-        "Antigravity archive index",
-    )?;
     let sql = format!(
         "SELECT conversation_id,{},{},{} FROM conversations_fts WHERE {FILTER} AND chunk_index=-1 ORDER BY rowid DESC",
         sqlite::optional(&cols, "archived"),

@@ -1,4 +1,7 @@
-use super::steps::{MODEL, PLANNER_RESPONSE, SYSTEM, USER_INPUT};
+use super::steps::{
+    CANCELED, CHECKPOINT, ERROR, ERROR_MESSAGE, MODEL, PLANNER_RESPONSE, SYSTEM, Step, USER_INPUT,
+    UserMatch,
+};
 use crate::{
     Agent, Entry, EntryOrigin, Kind, Result, Searchable, Session, SessionKey, origin,
     sources::{
@@ -57,27 +60,54 @@ const USER_TAGS: [(&str, &str, Option<&str>); 3] = [
     ),
 ];
 
+fn tag_end(body: &str, open: &str, close: &str, request: Option<&str>) -> Option<usize> {
+    if let Some(request) = request
+        && let Some(tail) = body.trim_start().strip_prefix(request.trim())
+    {
+        let tail = tail.trim_start();
+        if tail.starts_with(close) {
+            return Some(body.len() - tail.len());
+        }
+    }
+    let mut cursor = 0;
+    let mut pending = 1;
+    let mut end = None;
+    while let Some(boundary) = body[cursor..].find(close) {
+        let position = cursor + boundary;
+        pending += body[cursor..position].matches(open).count();
+        pending -= 1;
+        end.get_or_insert(position);
+        if pending == 0 {
+            return Some(position);
+        }
+        cursor = position + close.len();
+    }
+    end
+}
+
 pub(super) fn find_next_tag(
     text: &str,
+    request: Option<&str>,
 ) -> Option<(usize, usize, usize, usize, Option<&'static str>)> {
     USER_TAGS
         .iter()
         .filter_map(|(open, close, subtype)| {
             let start = text.find(open)?;
             let inner_start = start + open.len();
-            let rel_end = text[inner_start..].find(close)?;
+            let request = request.filter(|_| subtype.is_none());
+            let inner_end = inner_start + tag_end(&text[inner_start..], open, close, request)?;
             Some((
                 start,
                 inner_start,
-                inner_start + rel_end,
-                inner_start + rel_end + close.len(),
+                inner_end,
+                inner_end + close.len(),
                 *subtype,
             ))
         })
         .min_by_key(|(start, _, _, _, _)| *start)
 }
 
-fn user_input_entries(record: &Value) -> Vec<Entry> {
+fn user_input_entries(record: &Value, native: Option<&UserMatch>) -> Vec<Entry> {
     let Some(content) = string(record, "content") else {
         return Vec::new();
     };
@@ -92,9 +122,17 @@ fn user_input_entries(record: &Value) -> Vec<Entry> {
         return vec![item];
     }
     let mut entries = Vec::new();
+    let request = match native {
+        Some(UserMatch::Bare) => {
+            push_user_segments(&mut entries, &content, record);
+            return entries;
+        }
+        Some(UserMatch::Wrapped(request)) => Some(request.as_str()),
+        None => None,
+    };
     let mut rest = content.as_str();
     let mut matched_any = false;
-    while let Some((start, inner_start, inner_end, after, subtype)) = find_next_tag(rest) {
+    while let Some((start, inner_start, inner_end, after, subtype)) = find_next_tag(rest, request) {
         matched_any = true;
         let leading = rest[..start].trim();
         if !leading.is_empty() {
@@ -128,7 +166,7 @@ fn user_input_entries(record: &Value) -> Vec<Entry> {
     entries
 }
 
-fn planner_response_entries(record: &Value) -> Vec<Entry> {
+fn assistant_entries(record: &Value, indexing: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
     if let Some(thinking) = string(record, "thinking").filter(|s| !s.trim().is_empty()) {
         let mut item = entry(
@@ -141,7 +179,9 @@ fn planner_response_entries(record: &Value) -> Vec<Entry> {
         item.subtype = Some("reasoning".into());
         entries.push(item);
     }
-    if let Some(content) = string(record, "content").filter(|s| !s.trim().is_empty()) {
+    if record["type"] == PLANNER_RESPONSE
+        && let Some(content) = string(record, "content").filter(|s| !s.trim().is_empty())
+    {
         entries.push(entry(
             "assistant",
             Kind::Message,
@@ -178,39 +218,98 @@ fn planner_response_entries(record: &Value) -> Vec<Entry> {
                 record,
             );
             item.tool_name = first_tool_name;
+            item.subtype = indexing.then(|| "tool_call".into());
             entries.push(item);
         }
     }
     entries
 }
 
-fn normalize(record: &Value) -> Vec<Entry> {
-    let kind = record["type"].as_str().unwrap_or("");
-    let source = record["source"].as_str().unwrap_or("");
-    match kind {
-        USER_INPUT => user_input_entries(record),
-        PLANNER_RESPONSE => planner_response_entries(record),
-        _ => {
-            let text = string(record, "content")
-                .or_else(|| string(record, "error"))
-                .filter(|s| !s.trim().is_empty());
-            let Some(text) = text else {
-                return Vec::new();
-            };
-            let subtype = (!kind.is_empty()).then(|| kind.to_ascii_lowercase());
-            if source == MODEL {
-                let mut item = entry("tool", Kind::Tool, EntryOrigin::ToolResult, text, record);
-                item.subtype = subtype;
-                item.searchable = Searchable::ToolResult;
-                vec![item]
-            } else {
-                let mut item = entry("system", Kind::Meta, EntryOrigin::System, text, record);
-                item.subtype = subtype;
-                item.automated = true;
-                vec![item]
-            }
-        }
+fn failure_text(record: &Value) -> Option<&str> {
+    let content = record["content"].as_str().unwrap_or_default();
+    if let Some(error) = record["error"].as_str()
+        && !error.is_empty()
+        && !content.contains(error)
+    {
+        return Some(error);
     }
+    let status = record["status"].as_str()?;
+    (content.is_empty() && matches!(status, ERROR | CANCELED)).then_some(status)
+}
+
+fn normalize(record: &Value, step: Option<&Step>, indexing: bool) -> Vec<Entry> {
+    let kind = record["type"].as_str().unwrap_or("");
+    let indexed = step.filter(|_| indexing);
+    let separate = matches!(kind, USER_INPUT | PLANNER_RESPONSE)
+        || indexed.is_some_and(|step| !step.tool() && kind != ERROR_MESSAGE);
+    let failure = failure_text(record);
+    let mut items = match kind {
+        USER_INPUT => {
+            user_input_entries(record, step.and_then(|step| step.native_request.as_ref()))
+        }
+        PLANNER_RESPONSE => assistant_entries(record, indexing),
+        _ => {
+            let mut text = string(record, "content");
+            if step.is_none() {
+                text = text.or_else(|| string(record, "error"));
+            } else if !separate && let Some(failure) = failure {
+                let text = text.get_or_insert_default();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(failure);
+            }
+            let text = text.filter(|s| !s.trim().is_empty());
+            let mut items = Vec::new();
+            if indexed.map_or_else(|| record["source"] == MODEL, Step::tool) {
+                if let Some(text) = text {
+                    let mut item = entry("tool", Kind::Tool, EntryOrigin::ToolResult, text, record);
+                    item.searchable = Searchable::ToolResult;
+                    if let Some(step) = indexed {
+                        item.subtype = Some("tool_result".into());
+                        item.tool_name = step.result_name();
+                        if step.mixed_tool {
+                            item.searchable = Searchable::Text;
+                        }
+                    } else {
+                        item.subtype = (!kind.is_empty()).then(|| kind.to_ascii_lowercase());
+                    }
+                    items.push(item);
+                }
+            } else {
+                if let Some(text) = text {
+                    let mut item = entry("system", Kind::Meta, EntryOrigin::System, text, record);
+                    item.subtype = match (indexed.is_some(), kind) {
+                        (true, CHECKPOINT) => {
+                            item.role = "meta".into();
+                            Some("compaction".into())
+                        }
+                        (true, ERROR_MESSAGE) => Some("error".into()),
+                        _ => (!kind.is_empty()).then(|| kind.to_ascii_lowercase()),
+                    };
+                    item.automated = true;
+                    items.push(item);
+                }
+                if indexed.is_some() {
+                    items.extend(assistant_entries(record, true));
+                }
+            }
+            items
+        }
+    };
+    if separate && let Some(failure) = failure {
+        let mut item = entry(
+            "system",
+            Kind::Meta,
+            EntryOrigin::System,
+            failure.into(),
+            record,
+        );
+        item.automated = true;
+        item.subtype = Some("error".into());
+        items.push(item);
+    }
+    items
 }
 
 fn record_id(record: &Value, line: u64) -> String {
@@ -233,6 +332,18 @@ pub(super) struct Emitter {
 }
 
 impl Emitter {
+    pub(super) fn step(
+        &mut self,
+        session: &mut Session,
+        mut step: Step,
+        indexing: bool,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        let record = step.take_record();
+        let items = normalize(&record, Some(&step), indexing);
+        self.emit(session, 0, &record, items, emit)
+    }
+
     pub(super) fn record(
         &mut self,
         session: &mut Session,
@@ -240,8 +351,18 @@ impl Emitter {
         record: &Value,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
+        self.emit(session, line, record, normalize(record, None, false), emit)
+    }
+
+    fn emit(
+        &mut self,
+        session: &mut Session,
+        line: u64,
+        record: &Value,
+        mut items: Vec<Entry>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
         update_timestamps(session, record);
-        let mut items = normalize(record);
         assign_source_ids(&record_id(record, line), &mut items);
         for mut item in items {
             if self.derive_title {
@@ -271,7 +392,7 @@ mod tests {
             "created_at": "2026-08-10T10:00:00Z",
             "content": "<USER_SETTINGS_CHANGE>\nModel\n</USER_SETTINGS_CHANGE>\n<USER_REQUEST>\nHello\n</USER_REQUEST>\nExtra note"
         });
-        let entries = user_input_entries(&rec);
+        let entries = user_input_entries(&rec, None);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].subtype.as_deref(), Some("user_settings_change"));
         assert!(entries[0].automated);
@@ -286,7 +407,7 @@ mod tests {
             "type": "USER_INPUT",
             "content": "<USER_REQUEST>\nInjected\n</USER_REQUEST>"
         });
-        let sys_entries = user_input_entries(&sys_rec);
+        let sys_entries = user_input_entries(&sys_rec, None);
         assert_eq!(sys_entries.len(), 1);
         assert_eq!(sys_entries[0].origin, EntryOrigin::System);
         assert!(sys_entries[0].automated);

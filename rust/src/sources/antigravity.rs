@@ -455,11 +455,7 @@ impl Antigravity {
                 )
             })
         });
-        let logs = deps
-            .transcript
-            .as_deref()
-            .and_then(Path::parent)
-            .map_or_else(Logs::empty, |dir| Logs::read(dir, self.bound.now_ms));
+        let mut logs = Logs::read(deps, self.bound.now_ms);
         diagnostics.extend(logs.diagnostics());
         session.source_updated_at = session.source_updated_at.max(
             deps.transcript
@@ -476,31 +472,54 @@ impl Antigravity {
             derive_title: true,
             index: 0,
         };
-        let read = native::read(&transaction, &logs, &mut |step| {
-            emitter.record(&mut session, 0, &step.into_record(), emit)
+        let read = native::read(&transaction, &mut logs, &mut |step| {
+            emitter.step(&mut session, step, self.bound.indexing, emit)
         })?;
         if read.malformed != 0 {
-            diagnostics.push(malformed_records(
-                database,
-                &format!(
+            let message = if self.bound.indexing {
+                format!(
+                    "Could not decode {} malformed Antigravity native steps",
+                    read.malformed
+                )
+            } else {
+                format!(
                     "{} Antigravity native steps could not be decoded",
                     read.malformed
+                )
+            };
+            diagnostics.push(malformed_records(database, &message));
+        }
+        if read.malformed_tool_metadata != 0 {
+            diagnostics.push(malformed_metadata(
+                database,
+                &format!(
+                    "Antigravity native tool metadata could not be decoded for {} steps",
+                    read.malformed_tool_metadata
                 ),
             ));
         }
         if read.unverified != 0 {
-            diagnostics.push(unsupported_transcript(
-                database,
-                &format!(
+            let message = if self.bound.indexing {
+                format!(
+                    "Could not fully verify {} Antigravity native steps",
+                    read.unverified
+                )
+            } else {
+                format!(
                     "{} Antigravity native steps could not be fully verified",
                     read.unverified
-                ),
-            ));
+                )
+            };
+            diagnostics.push(unsupported_transcript(database, &message));
         }
         if read.gaps || step_count.is_some_and(|count| count != read.count) {
             diagnostics.push(unsupported_transcript(
                 database,
-                "Antigravity native steps differ from the recorded trajectory",
+                if self.bound.indexing {
+                    "Antigravity native step membership differs from the expected trajectory"
+                } else {
+                    "Antigravity native steps differ from the recorded trajectory"
+                },
             ));
         }
         Ok(whole_read(
@@ -509,7 +528,7 @@ impl Antigravity {
             logs.recheck() || recheck,
             Counts {
                 entries: emitter.index,
-                malformed: read.malformed,
+                malformed: read.malformed + logs.malformed(),
             },
         ))
     }
@@ -549,22 +568,6 @@ impl Antigravity {
                 }
             }
         };
-        if self.bound.indexing && deps.live && native_failure.is_none() && deps.transcript.is_none()
-        {
-            let mut prepared = self.prepare(raw, deps, &id, None, || Ok(None));
-            if prepared.step_count != Some(0) {
-                prepared.diagnostics.push(unsupported_transcript(
-                    &legacy(policy.root, &id),
-                    "Antigravity conversation has incomplete or unverified transcript coverage",
-                ));
-            }
-            return Ok(whole_read(
-                prepared.session,
-                prepared.diagnostics,
-                prepared.recheck,
-                Counts::default(),
-            ));
-        }
         let Some(failure) = native_failure else {
             return self.parse_export(raw, deps, &id, options, observer, emit);
         };
@@ -576,6 +579,46 @@ impl Antigravity {
         parsed.complete = false;
         parsed.recheck |= failure.transient;
         Ok(parsed)
+    }
+
+    fn parse_legacy(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies,
+        id: &str,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<ParsedSession> {
+        let Prepared {
+            mut session,
+            origin,
+            step_count,
+            mut diagnostics,
+            recheck,
+        } = self.prepare(raw, deps, id, None, || Ok(None));
+        let mut logs = Logs::read(deps, self.bound.now_ms);
+        diagnostics.extend(logs.diagnostics());
+        let mut emitter = Emitter {
+            origin,
+            derive_title: true,
+            index: 0,
+        };
+        if !logs.legacy(step_count, &mut |step| {
+            emitter.step(&mut session, step, true, emit)
+        })? {
+            diagnostics.push(unsupported_transcript(
+                &legacy(&self.bound.roots.antigravity_data, id),
+                "Antigravity conversation has incomplete or unverified transcript coverage",
+            ));
+        }
+        Ok(whole_read(
+            session,
+            diagnostics,
+            recheck || logs.recheck(),
+            Counts {
+                entries: emitter.index,
+                malformed: logs.malformed(),
+            },
+        ))
     }
 
     #[expect(
@@ -591,6 +634,9 @@ impl Antigravity {
         mut observer: Option<&mut dyn ParseObserver>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
+        if self.bound.indexing && deps.live {
+            return self.parse_legacy(raw, deps, id, emit);
+        }
         let path = deps.transcript.as_deref().ok_or_else(|| {
             Error::InvalidArgument("Antigravity transcript is unavailable".into())
         })?;
