@@ -104,7 +104,7 @@ impl Layout {
     }
 
     const fn subagent(self) -> bool {
-        matches!(self, Self::ClaudeSubagents)
+        matches!(self, Self::ClaudeSubagents | Self::PiSubagents)
     }
 }
 
@@ -296,7 +296,7 @@ impl Walk<'_, '_> {
         name: &str,
         expected: &Admitted,
         path: &Path,
-        claude_subagent: bool,
+        subagent_dir: bool,
         session_id: Option<&str>,
     ) {
         let (file, before) = match open_file(parent, name, expected, path, self.observe) {
@@ -307,7 +307,7 @@ impl Walk<'_, '_> {
             &file,
             self.agent,
             path,
-            claude_subagent,
+            subagent_dir,
             session_id,
             self.coverage,
         );

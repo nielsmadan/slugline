@@ -385,3 +385,53 @@ def test_error_translation_and_pickling() -> None:
         assert str(restored) == str(err)
         assert restored.code == err.code
         assert restored.__dict__ == err.__dict__
+
+
+def test_usage_fact_parent_and_root_session_defaults() -> None:
+    from slugline.usage import UsageCounts, UsageFact, UsageField, UsageKind
+
+    session = SessionKey(Agent.CODEX, "child")
+    parent = SessionKey(Agent.CODEX, "mid")
+    root = SessionKey(Agent.CODEX, "top")
+
+    legacy = UsageFact(
+        session,
+        Path("/synthetic/rollout.jsonl"),
+        2,
+        None,
+        None,
+        UsageKind.INCREMENTAL,
+        None,
+        UsageField.CODEX_LAST_TOKEN_USAGE,
+        None,
+        UsageCounts(input_tokens=1),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert legacy.parent is None
+    assert legacy.root_session is None
+
+    with_lineage = UsageFact(
+        session=session,
+        source=Path("/synthetic/rollout.jsonl"),
+        record_line=2,
+        timestamp_ms=None,
+        record_timestamp_ms=None,
+        kind=UsageKind.INCREMENTAL,
+        counter_scope=None,
+        native_field=UsageField.CODEX_LAST_TOKEN_USAGE,
+        native_event_id=None,
+        counts=UsageCounts(input_tokens=1),
+        cwd=None,
+        model=None,
+        provider=None,
+        effort=None,
+        provider_effort=None,
+        parent=parent,
+        root_session=root,
+    )
+    assert with_lineage.parent == parent
+    assert with_lineage.root_session == root

@@ -120,6 +120,8 @@ class UsageFact:
     provider: str | None
     effort: str | None
     provider_effort: str | None
+    parent: SessionKey | None = None
+    root_session: SessionKey | None = None
 
     @property
     def counter_series(self) -> UsageCounterSeries | None:
@@ -168,6 +170,10 @@ def _fact(data: dict[str, Any]) -> UsageFact:
         provider=data["provider"],
         effort=data["effort"],
         provider_effort=data["provider_effort"],
+        parent=SessionKey.from_dict(data["parent"]) if data["parent"] is not None else None,
+        root_session=(
+            SessionKey.from_dict(data["root_session"]) if data["root_session"] is not None else None
+        ),
     )
 
 
