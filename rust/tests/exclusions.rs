@@ -325,6 +325,27 @@ fn archive_companions_are_checked_through_directory_aliases() {
 }
 
 #[test]
+fn a_listed_antigravity_conversations_folder_hides_the_live_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let store = ctx.roots.antigravity_data.clone();
+    let export = store.join("brain/held/.system_generated/logs/transcript.jsonl");
+    write(&export, "{}\n");
+    let list = Exclusions::new(BTreeSet::new(), [store.join("conversations")]).unwrap();
+    let held = ctx.with_exclusions(list);
+    assert!(matches!(
+        read_from_offset_in(
+            &held,
+            Agent::Antigravity,
+            &export,
+            &TailCursor::default(),
+            None
+        ),
+        Err(Error::Excluded(_))
+    ));
+}
+
+#[test]
 fn stored_exclusions_keep_a_retargeted_spelling_and_the_original_target() {
     let dir = tempfile::tempdir().unwrap();
     let original = dir.path().join("original");
