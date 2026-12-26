@@ -34,9 +34,9 @@ Repository = "https://github.com/nielsmadan/slugline"
 [dependency-groups]
 dev = [
   "maturin==1.16.0",
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pytest==9.2.0",
-  "ruff==0.17.6",
+  "ruff==0.17.8",
 ]
 
 [tool.uv]
