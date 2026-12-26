@@ -111,6 +111,7 @@ pub struct UsageDiagnostic {
     pub code: UsageCode,
     pub source: Option<PathBuf>,
     pub record_line: Option<u64>,
+    pub record_timestamp_ms: Option<Timestamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,12 +130,19 @@ pub struct UsageRead {
 }
 
 impl UsageCoverage {
-    fn note(&mut self, code: UsageCode, source: Option<&Path>, record_line: Option<u64>) {
+    fn note(
+        &mut self,
+        code: UsageCode,
+        source: Option<&Path>,
+        record_line: Option<u64>,
+        record_timestamp_ms: Option<Timestamp>,
+    ) {
         self.complete = false;
         self.diagnostics.push(UsageDiagnostic {
             code,
             source: source.map(Path::to_path_buf),
             record_line,
+            record_timestamp_ms,
         });
     }
 }
@@ -226,13 +234,13 @@ fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_
                 diagnostics: Vec::new(),
             };
             let root = if let Some(code) = refusal(input, has_refusal) {
-                coverage.note(code, None, None);
+                coverage.note(code, None, None, None);
                 None
             } else {
                 match files::prepare(&input.root, excluded, observe) {
                     Ok(root) => Some(root),
                     Err(code) => {
-                        coverage.note(code, Some(&input.root), None);
+                        coverage.note(code, Some(&input.root), None, None);
                         None
                     }
                 }
@@ -261,7 +269,7 @@ fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_
         .zip(conflicts)
     {
         if conflict {
-            coverage.note(UsageCode::ConflictingAdmission, None, None);
+            coverage.note(UsageCode::ConflictingAdmission, None, None, None);
         } else if let Some(root) = admitted {
             files::read(input, root, excluded, coverage, &mut facts, observe);
         }

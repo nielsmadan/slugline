@@ -133,6 +133,7 @@ class UsageDiagnostic:
     code: UsageCode
     source: Path | None
     record_line: int | None
+    record_timestamp_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +181,7 @@ def _coverage(data: dict[str, Any]) -> UsageCoverage:
                 code=UsageCode(item["code"]),
                 source=Path(item["source"]) if item["source"] is not None else None,
                 record_line=item["record_line"],
+                record_timestamp_ms=item["record_timestamp_ms"],
             )
             for item in data["diagnostics"]
         ),

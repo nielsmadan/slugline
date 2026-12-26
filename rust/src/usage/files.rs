@@ -239,7 +239,7 @@ struct Walk<'a, 'observer> {
 
 impl Walk<'_, '_> {
     fn note(&mut self, code: UsageCode, path: &Path) {
-        self.coverage.note(code, Some(path), None);
+        self.coverage.note(code, Some(path), None, None);
     }
 
     /// `None` is an excluded entry, already noted. Opening one takes the `Admitted` this returns.
