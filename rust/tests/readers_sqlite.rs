@@ -11,7 +11,7 @@ use slugline::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -738,6 +738,157 @@ fn hex(value: &Value) -> String {
             write!(hex, "{byte:02x}").unwrap();
             hex
         })
+}
+
+fn cursor_hidden(ctx: &DiscoveryContext, raw: &RawSession, path: &Path) {
+    let list = slugline::Exclusions::new(BTreeSet::new(), [path.to_owned()]).unwrap();
+    let ctx = ctx.clone().with_exclusions(list.clone());
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let found = source.inventory(&ctx, None, Some(&raw.key)).unwrap();
+    assert_eq!(found.matches.entries, list);
+    assert!(found.discovery.sessions.is_empty());
+    assert!(found.discovery.complete_agents.contains(&Agent::Cursor));
+    assert!(
+        slugline::read_session(&ctx, &raw.key)
+            .unwrap()
+            .transcript
+            .is_none()
+    );
+    assert!(source.drifted(raw));
+    assert!(matches!(
+        slugline::read_raw(&ctx, raw),
+        Err(Error::Excluded(_))
+    ));
+    assert!(matches!(
+        source.parse(raw, &ParseOptions::default(), None, &mut |_| panic!(
+            "excluded entry"
+        )),
+        Err(Error::Excluded(_))
+    ));
+}
+
+#[test]
+fn cursor_listed_lookup_needs_no_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SessionKey {
+        agent: Agent::Cursor,
+        id: "listed".into(),
+    };
+    let list = slugline::Exclusions::new(BTreeSet::from([key.clone()]), []).unwrap();
+    let ctx = context(dir.path()).with_exclusions(list.clone());
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let found = source.inventory(&ctx, None, Some(&key)).unwrap();
+    assert_eq!(found.matches.entries, list);
+    assert!(found.discovery.sessions.is_empty());
+    assert!(found.discovery.complete_agents.contains(&Agent::Cursor));
+    assert_eq!(found.discovery.diagnostics, [] as [slugline::Diagnostic; 0]);
+}
+
+#[test]
+fn cursor_child_keeps_its_store_and_checks_missing_parent_before_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let (main, meta) = cursor(&ctx, "main");
+    let child = main.parent().unwrap().join("subagents/child.jsonl");
+    write(&child, &fixture("jsonl/cursor.jsonl"));
+    fs::remove_dir_all(meta.parent().unwrap()).unwrap();
+    let own = ctx.roots.cursor_chats.join("hash/child/meta.json");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    drop(cursor_store(&own, &json!({"name":"Store child"})));
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    let raw = find(&found, "child");
+    assert_eq!(raw.dependencies[1], own);
+    assert_eq!(raw.dependencies[2], own);
+    let absent = ctx.roots.cursor_chats.join("main/meta.json");
+    assert_eq!(
+        parse(source.as_ref(), raw).0.session.title.as_deref(),
+        Some("Store child")
+    );
+    for path in [
+        &child,
+        &own,
+        &absent,
+        &raw.dependencies[3],
+        &raw.dependencies[4],
+    ] {
+        cursor_hidden(&ctx, raw, path);
+    }
+    write(&own, r#"{"cwd":"/child"}"#);
+    let fallback = slugline::locate_session(&ctx, &raw.key).unwrap();
+    assert!(fallback.complete);
+    let parsed = slugline::read_raw(&ctx, &fallback.raw.unwrap()).unwrap();
+    assert_eq!(parsed.session.cwd, Some("/child".into()));
+    fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    let missing = slugline::locate_session(&ctx, &raw.key).unwrap();
+    assert_eq!(missing.raw.unwrap().dependencies[2], meta);
+    write(&meta, "{}");
+    cursor_hidden(&ctx, raw, &meta);
+    cursor_hidden(&ctx, raw, meta.parent().unwrap());
+    cursor_hidden(&ctx, raw, meta.parent().unwrap().parent().unwrap());
+    let alias = dir.path().join("title-alias");
+    symlink(&meta, &alias).unwrap();
+    cursor_hidden(&ctx, raw, &alias);
+}
+
+#[test]
+fn cursor_checks_archived_companions_before_using_a_known_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let (live, _) = cursor(&ctx, "live");
+    write(&live.with_file_name("damaged.txt"), "legacy");
+    let path = ctx.roots.archive.as_ref().unwrap().join("cursor/old.jsonl");
+    write(&path, &fixture("jsonl/cursor.jsonl"));
+    let meta = path.with_extension("").join("meta.json");
+    write(&meta, "{}");
+    drop(cursor_store(&meta, &json!({"name":"Stored"})));
+    let key = SessionKey {
+        agent: Agent::Cursor,
+        id: "old".into(),
+    };
+    let found = slugline::locate_session(&ctx, &key).unwrap();
+    assert!(found.complete);
+    let raw = found.raw.unwrap();
+    for companion in [
+        &meta,
+        &raw.dependencies[3],
+        &raw.dependencies[5],
+        &path.with_extension("settings.json"),
+    ] {
+        cursor_hidden(&ctx, &raw, companion);
+    }
+    let ctx = ctx.with_exclusions(
+        slugline::Exclusions::new(BTreeSet::new(), [raw.dependencies[3].clone()]).unwrap(),
+    );
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let found = source
+        .inventory(&ctx, Some(&Lookup::of(&[raw])), Some(&key))
+        .unwrap();
+    assert!(found.discovery.sessions.is_empty());
+    assert!(found.matches.left_out);
+}
+
+#[test]
+fn cursor_rejects_displaced_snapshot_and_case_changed_key_under_exclusions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for id in ["first", "second"] {
+        let (_, meta) = cursor(&ctx, id);
+        drop(cursor_store(&meta, &json!({"name":id})));
+    }
+    let ctx = ctx.with_exclusions(
+        slugline::Exclusions::new(BTreeSet::new(), [dir.path().join("unrelated")]).unwrap(),
+    );
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    let mut raw = find(&found, "first").clone();
+    assert!(slugline::read_raw(&ctx, &raw).unwrap().complete);
+    raw.snapshot = find(&found, "second").snapshot.clone();
+    assert!(slugline::read_raw(&ctx, &raw).is_err());
+    assert!(source.drifted(&raw));
+    raw.snapshot = None;
+    raw.key.id = "FIRST".into();
+    assert!(slugline::read_raw(&ctx, &raw).is_err());
 }
 
 #[test]

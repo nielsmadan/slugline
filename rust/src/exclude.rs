@@ -492,11 +492,10 @@ impl<'a> Guard<'a> {
             return false;
         }
         let chat = path.with_extension("");
-        let hidden = self.hides(path) | self.hides(&path.with_extension("settings.json"));
-        hidden
-            | (chat.is_dir()
-                && (self.hides(&chat.join("meta.json"))
-                    | self.hides_any(&sqlite::dependencies(&chat.join("store.db")))))
+        self.hides(path)
+            | self.hides(&path.with_extension("settings.json"))
+            | self.hides(&chat.join("meta.json"))
+            | self.hides_any(&sqlite::dependencies(&chat.join("store.db")))
     }
 
     pub(crate) fn lists(&self, key: &SessionKey) -> bool {

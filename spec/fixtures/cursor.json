@@ -193,8 +193,8 @@
               "agent": "cursor",
               "id": "cur-sub"
             },
-            "title": "Check the tests",
-            "title_origin": "derived",
+            "title": "Test checker",
+            "title_origin": "native",
             "source_updated_at": 1786356600000,
             "cwd": "/fixture/project",
             "branch": null,

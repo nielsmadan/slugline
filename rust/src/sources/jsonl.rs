@@ -1625,4 +1625,37 @@ mod guarded_tests {
         }
         assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
     }
+
+    #[test]
+    fn archive_probes_skip_missing_listed_companions_before_format_detection() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        fs::create_dir_all(archive).unwrap();
+        let hidden = archive.join("chat.jsonl");
+        let neighbor = archive.join("neighbor.jsonl");
+        fs::write(&hidden, r#"{"role":"user","message":{"content":"hidden"}}"#).unwrap();
+        fs::write(
+            &neighbor,
+            r#"{"type":"user","sessionId":"neighbor","message":"shown"}"#,
+        )
+        .unwrap();
+        let chat = hidden.with_extension("");
+        for path in [
+            chat.join("meta.json"),
+            chat.join("store.db-wal"),
+            chat.clone(),
+        ] {
+            let list = Exclusions::new(BTreeSet::new(), [path]).unwrap();
+            let held = ctx.clone().with_exclusions(list.clone());
+            let found = FileReader::new(Agent::Claude, &held)
+                .inventory(&held, None, None)
+                .unwrap();
+            assert_eq!(found.matches.entries, list);
+            assert_eq!(found.discovery.sessions[0].key.id, "neighbor");
+            let opened = scan::OPENED.take();
+            assert!(opened.contains(&neighbor));
+            assert!(!opened.contains(&hidden));
+        }
+    }
 }
