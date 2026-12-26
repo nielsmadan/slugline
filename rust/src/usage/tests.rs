@@ -1473,3 +1473,137 @@ fn pi_usage_parent_and_root_session() {
         ]
     );
 }
+
+#[test]
+fn a_root_that_is_not_the_session_store_is_not_complete() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let session = "11111111-1111-4111-8111-111111111111";
+    file(
+        &home,
+        format!("claude-home/projects/-fixture-project/{session}.jsonl"),
+        "",
+    );
+    file(&home, "claude-home/history.jsonl", "");
+    file(
+        &home,
+        format!("pi-agent/sessions/--fixture-project--/2026-12-20T23-58-00.000Z_{session}.jsonl"),
+        "",
+    );
+    file(&home, "pi-agent/settings.json", "{}");
+    for (agent, name) in [(Agent::Claude, "claude-home"), (Agent::Pi, "pi-agent")] {
+        let (result, access) = probe(&[source(agent, &home, name, UsageAdmission::Exclusive)]);
+        let diagnostics: Vec<_> = result.coverage[0]
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.source.clone()))
+            .collect();
+        assert_eq!(
+            diagnostics,
+            [(UsageCode::SourceUnavailable, Some(home.join(name)))]
+        );
+        assert!(!result.complete);
+        assert!(access.iter().all(|(kind, _)| *kind != Access::OpenContent));
+    }
+}
+
+#[test]
+fn an_empty_or_pruned_session_store_is_complete() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    file(&home, "new/.DS_Store", "");
+    file(&home, "claude/-fixture-project/memory/MEMORY.md", "");
+    fs::create_dir_all(home.join("pi/--fixture-project--")).unwrap();
+    for (agent, name) in [
+        (Agent::Claude, "new"),
+        (Agent::Pi, "new"),
+        (Agent::Claude, "claude"),
+        (Agent::Pi, "pi"),
+    ] {
+        let (result, _) = probe(&[source(agent, &home, name, UsageAdmission::Exclusive)]);
+        assert!(result.complete, "{name}");
+    }
+}
+
+#[test]
+fn a_session_store_with_only_excluded_sessions_reports_just_those() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let session = "11111111-1111-4111-8111-111111111111";
+    let held = [
+        file(&home, format!("by-id/custom/{session}.jsonl"), ""),
+        file(&home, format!("by-folder/custom/{session}.jsonl"), ""),
+    ];
+    let list = file(
+        &home,
+        "exclude.json",
+        &serde_json::json!({
+            "version": 1,
+            "sessions": [format!("claude:{session}")],
+            "paths": [held[1].parent().unwrap()],
+        })
+        .to_string(),
+    );
+    for (name, skipped) in [
+        ("by-id", held[0].as_path()),
+        ("by-folder", held[1].parent().unwrap()),
+    ] {
+        let inputs = [source(
+            Agent::Claude,
+            &home,
+            name,
+            UsageAdmission::Exclusive,
+        )];
+        let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap();
+        let diagnostics: Vec<_> = result.coverage[0]
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.source.as_deref()))
+            .collect();
+        assert_eq!(diagnostics, [(UsageCode::Excluded, Some(skipped))]);
+    }
+}
+
+#[test]
+fn other_gaps_do_not_hide_that_a_root_is_not_the_session_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let session = "11111111-1111-4111-8111-111111111111";
+    let held = file(
+        &home,
+        format!("claude-home/file-history/{session}/a@v1"),
+        "",
+    );
+    file(&home, "claude-home/transcripts/notes.jsonl", "");
+    file(&home, "claude-home/history.jsonl", "");
+    let list = file(
+        &home,
+        "exclude.json",
+        &serde_json::json!({"version": 1, "sessions": [format!("claude:{session}")], "paths": []})
+            .to_string(),
+    );
+    let root = home.join("claude-home");
+    let inputs = [source(
+        Agent::Claude,
+        &home,
+        "claude-home",
+        UsageAdmission::Exclusive,
+    )];
+    let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap();
+    let diagnostics: Vec<_> = result.coverage[0]
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code, diagnostic.source.as_deref()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            (UsageCode::Excluded, held.parent()),
+            (
+                UsageCode::UnsupportedFormat,
+                Some(root.join("transcripts/notes.jsonl").as_path())
+            ),
+            (UsageCode::SourceUnavailable, Some(root.as_path())),
+        ]
+    );
+}
