@@ -445,6 +445,65 @@ fn antigravity_usage_prefers_full_transcript_and_rejects_symlinks() {
     assert!(!access.iter().any(|(_, p)| p == &outside));
 }
 
+#[test]
+fn antigravity_planner_response_skips_non_model_records_and_keeps_missing_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let path = format!("ag/brain/{id}/.system_generated/logs/transcript.jsonl");
+
+    file(
+        &home,
+        &path,
+        concat!(
+            "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"SYNTHETIC\"}\n",
+            "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":null,\"created_at\":null,\"model\":null,\"content\":\"SYNTHETIC\"}\n",
+        ),
+    );
+    let skipped = super::read_usage(&[source(
+        Agent::Antigravity,
+        &home,
+        "ag",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(skipped.complete);
+    assert!(skipped.facts.is_empty());
+    assert!(skipped.coverage[0].diagnostics.is_empty());
+
+    let transcript = file(
+        &home,
+        &path,
+        concat!(
+            "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"SYNTHETIC\"}\n",
+            "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"SYNTHETIC\"}\n",
+            "{\"created_at\":\"2026-12-21T00:00:00Z\",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"SYNTHETIC\"}\n",
+            "{\"model\":\"gemini-test\",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"SYNTHETIC\"}\n",
+        ),
+    );
+    let result = super::read_usage(&[source(
+        Agent::Antigravity,
+        &home,
+        "ag",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(!result.complete);
+    assert!(result.facts.is_empty());
+    let diagnostics = &result.coverage[0].diagnostics;
+    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(diagnostics[0].code, UsageCode::MissingUsage);
+    assert_eq!(diagnostics[0].source.as_ref(), Some(&transcript));
+    assert_eq!(diagnostics[0].record_line, Some(2));
+    assert_eq!(diagnostics[0].record_timestamp_ms, None);
+    assert_eq!(diagnostics[1].code, UsageCode::MissingUsage);
+    assert_eq!(diagnostics[1].source.as_ref(), Some(&transcript));
+    assert_eq!(diagnostics[1].record_line, Some(3));
+    assert_eq!(diagnostics[1].record_timestamp_ms, Some(1_797_811_200_000));
+    assert_eq!(diagnostics[2].code, UsageCode::MissingUsage);
+    assert_eq!(diagnostics[2].source.as_ref(), Some(&transcript));
+    assert_eq!(diagnostics[2].record_line, Some(4));
+    assert_eq!(diagnostics[2].record_timestamp_ms, None);
+}
+
 struct ExclusionSetup {
     _temp: tempfile::TempDir,
     home: PathBuf,
