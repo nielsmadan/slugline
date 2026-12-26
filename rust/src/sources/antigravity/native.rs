@@ -249,7 +249,7 @@ fn tool_content(kind: &str, body: &Message<'_>) -> DecodeResult<(Vec<String>, bo
         TOOL_ERROR => Vec::new(),
         _ => return Err(DecodeError::Unsupported),
     };
-    // CODE_ACTION payloads hold only part of the edit, so they need a matching export.
+    // A completed `CODE_ACTION` needs a corroborated export because we decode only part of the edit.
     let complete = kind != CODE_ACTION
         && (!texts.is_empty() || matches!(kind, LIST_DIRECTORY | GREP_SEARCH | TOOL_ERROR));
     if kind == LIST_DIRECTORY {

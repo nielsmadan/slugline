@@ -231,8 +231,8 @@ impl Names {
     }
 }
 
-/// Whether a JSONL session's transcript (or, without a title mark, any dependency) changed since
-/// discovery.
+/// Reports drift if the signature changed since discovery or cannot be verified.
+/// A title mark limits the check to the transcript. Otherwise all dependencies count.
 pub fn drifted(raw: &RawSession) -> bool {
     let current = match raw.fingerprint.title_mark {
         Some(_) => Dependencies::of(raw)

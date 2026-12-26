@@ -754,10 +754,10 @@ impl FileReader {
         }
     }
 
-    /// Parses one session in a single pass over its open transcript.
+    /// A late header can change earlier entry origins, so check for it before emitting entries.
     #[expect(
         clippy::too_many_lines,
-        reason = "Keep the single pass over one open file together"
+        reason = "Keep header lookup, prefix verification and parsing on one file handle"
     )]
     pub fn parse(
         &self,
@@ -1138,7 +1138,7 @@ const fn tool_origin(origin: EntryOrigin) -> bool {
     matches!(origin, EntryOrigin::ToolCall | EntryOrigin::ToolResult)
 }
 
-// Tool calls and results in one block list merge as in slimetrail, so their ids stay stable.
+// Merging adjacent tool blocks preserves the source IDs of later entries.
 fn mergeable(last: &Entry, part: &Part) -> bool {
     last.kind == part.kind
         && last.subtype == part.subtype

@@ -106,7 +106,7 @@ fn copy_captured(source: &Path, target: &Path, length: u64) -> Result<()> {
     Ok(())
 }
 
-// A caller can reuse a pinned snapshot after the database's parent symlink changes.
+// Hash the resolved path so validation catches a parent symlink retargeted after capture.
 fn snapshot_prefix(database: &Path) -> Result<String> {
     let path = source_identity(&std::path::absolute(database).map_err(|e| io(database, e))?)?;
     let digest = hex(Sha256::digest(path.as_os_str().as_encoded_bytes()));
@@ -210,8 +210,8 @@ fn snapshot_with(
     }
 }
 
-/// Copies `database` and its sidecars into a private temporary directory, retrying once if the
-/// source changes during the copy. Returns the snapshot and the source's fingerprint.
+/// Copies `database` and any WAL into a private temporary directory, retrying once on failure.
+/// Returns the snapshot and the source fingerprint.
 pub fn snapshot(database: &Path) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
     snapshot_with(database, None, None, &mut || Ok(()))
 }
@@ -254,7 +254,7 @@ pub(crate) fn snapshot_at(
     )
 }
 
-/// Opens a private snapshot read-only, with untrusted schema features disabled.
+/// Opens the private snapshot read-write and sets `trusted_schema=OFF` and `query_only=ON`.
 pub fn open(snapshot: &PrivateSnapshot) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         &snapshot.database,

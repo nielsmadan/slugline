@@ -1,5 +1,5 @@
-//! Antigravity CLI conversations: native `conversations/<id>.db` steps when present, otherwise the
-//! exported transcripts, with `conversation_summaries.db` and `annotations/*.pbtxt` companions.
+//! Native `conversations/<id>.db` rows define Antigravity steps.
+//! Matching exports supply missing text or replace an unavailable database.
 
 mod discovery;
 mod metadata;
@@ -45,8 +45,8 @@ const STORE_ENUMERATION: &str = "Required session store could not be enumerated"
 const SESSION_METADATA: &str = "Session metadata could not be read";
 const NATIVE_ENUMERATION: &str = "Antigravity native conversations could not be enumerated";
 
-/// Reads Antigravity CLI conversations and their companion metadata. Export-only sessions support
-/// byte-offset tail reads; sessions with a native conversation database are read whole.
+/// Reads Antigravity CLI conversations and metadata. Outside indexing, `Source::parse` supports
+/// byte offsets for export-only sessions. Native databases require whole reads.
 pub struct Antigravity {
     staging: Option<PathBuf>,
     bound: DiscoveryContext,
@@ -651,8 +651,7 @@ impl Antigravity {
             dev: metadata.dev(),
             ino: metadata.ino(),
         };
-        // Only the per-session annotation belongs in ResumeGuard companions; the shared
-        // conversation_summaries.db changes on every unrelated session turn.
+        // Including `conversation_summaries.db` would reject resumes after unrelated updates.
         let companions = if let Some(annotation) = &deps.annotation
             && deps.local.contains(annotation)
         {

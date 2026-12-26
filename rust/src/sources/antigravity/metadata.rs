@@ -970,13 +970,11 @@ mod tests {
         assert_eq!(ann.title.as_deref(), Some("Real \"Title\""));
         assert_eq!(ann.archived, Some(true));
 
-        // Non-ASCII outside quotes never panics.
         let non_ascii = "café title:\"Ok\" archived:false,";
         let ann2 = parse_annotation(non_ascii).unwrap();
         assert_eq!(ann2.title.as_deref(), Some("Ok"));
         assert_eq!(ann2.archived, Some(false));
 
-        // Unclosed quote returns Err.
         assert!(parse_annotation("title:\"unclosed").is_err());
     }
 

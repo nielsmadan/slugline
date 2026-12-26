@@ -134,7 +134,7 @@ fn subagent_heads(
         .collect::<std::result::Result<_, _>>()?)
 }
 
-// Each restricted parent shares one set of reachable nodes across discovery, parsing and hashing.
+// Discovery, parsing and hashing must skip nodes reachable only from excluded subagents.
 struct NodeScope {
     parents: String,
     restricted: BTreeMap<String, BTreeSet<i64>>,

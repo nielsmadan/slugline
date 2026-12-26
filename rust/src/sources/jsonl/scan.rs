@@ -33,7 +33,7 @@ pub(crate) struct Scan {
     pub(crate) recheck: bool,
 }
 
-/// Counts from a stateless scan of a JSONL file.
+/// A recent invalid final line without a newline sets `recheck` in a plain file.
 pub struct Tally {
     pub malformed: u64,
     pub recheck: bool,
@@ -189,7 +189,7 @@ pub(super) fn scan_file(
     Ok(state.tally())
 }
 
-/// Visits every JSON object record of a JSONL file (plain or `.jsonl.zst`) with its line number.
+/// Visits JSON objects with one-based line numbers. Return `Ok(false)` for the tally so far.
 pub fn records(
     path: &Path,
     now_ms: Timestamp,

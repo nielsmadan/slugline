@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-/// Every discovered session's metadata, with what limited coverage.
+/// Session metadata sorted by key, with diagnostics and per-agent coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionList {
     pub schema_version: u32,
@@ -30,7 +30,8 @@ pub struct SessionList {
 
 /// The outcome of looking up one session.
 ///
-/// `raw` is `None` when the session was not found; that is authoritative only when `complete`.
+/// When `raw` is `None` and `complete` is true, the session is absent within the selected scope.
+/// `advisories` reports intentional omissions.
 #[derive(Debug, Clone)]
 pub struct SessionLookup {
     pub raw: Option<RawSession>,
@@ -39,7 +40,7 @@ pub struct SessionLookup {
     pub complete: bool,
 }
 
-/// A fully parsed session.
+/// Entries and coverage for a whole-session read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTranscript {
     pub schema_version: u32,
@@ -53,8 +54,8 @@ pub struct SessionTranscript {
 
 /// The outcome of looking up and reading one session.
 ///
-/// `diagnostics` holds the lookup's and the transcript's diagnostics; `complete` is false when
-/// either was incomplete.
+/// `diagnostics` combines lookup and transcript diagnostics. `complete` requires a complete
+/// lookup and, if present, a complete transcript with `recheck` clear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRead {
     pub transcript: Option<SessionTranscript>,
@@ -65,9 +66,10 @@ pub struct SessionRead {
 
 /// Where a byte-offset tail read resumes, with the counters of the reads before it.
 ///
-/// `file_identity` and `prefix_digest` (the lowercase hex SHA-256 of the up to
-/// [`TAIL_CHECK_BYTES`] bytes before `offset`) let the next read detect a replaced or rewritten
-/// transcript. A cursor without them is not checked.
+/// At a nonzero offset, `file_identity` checks the device and inode.
+/// `prefix_digest` is the lowercase hexadecimal SHA-256 of the last
+/// [`TAIL_CHECK_BYTES`] bytes before `offset`, or the whole prefix if shorter.
+/// Each check runs only when its field is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailCursor {
     pub offset: u64,
@@ -309,14 +311,13 @@ pub fn read_raw(ctx: &DiscoveryContext, raw: &RawSession) -> Result<SessionTrans
 /// Reads the complete lines appended to an uncompressed Antigravity, Claude, Codex, Droid or Pi
 /// transcript since `cursor`, without discovery.
 ///
-/// A nonzero `cursor.offset` must follow a newline and not exceed the file length. When the cursor
-/// carries a `file_identity` or `prefix_digest` (every `next_cursor` does), a transcript that was
-/// replaced or whose bytes before the offset changed is [`Error::ResumeRejected`]; read it again
-/// from [`TailCursor::default`]. An unterminated final line is left for the next read and sets
-/// `recheck`, however old the file. Pass the previous read's `session` as `seed` to keep its title
-/// and timestamps; without a seed, a read from a nonzero offset derives no title. A seed is ignored
-/// at offset zero, where the whole session is read again. The session carries no `session_index`
-/// title or archive flag, which only `read_session` resolves through discovery.
+/// A nonzero `cursor.offset` must follow a newline and fit within the file. Every `next_cursor`
+/// carries both checks described by [`TailCursor`]. A failed check returns [`Error::ResumeRejected`].
+/// Restart with [`TailCursor::default`]. A nonblank unterminated final line stays pending and sets
+/// `recheck` regardless of file age. Pass the previous tail read's `session` as `seed` to keep its
+/// title and timestamps. A nonzero offset without a seed skips title derivation. Offset zero ignores
+/// the seed and reads the whole session. Use [`read_session`] or [`read_raw`] with a discovered
+/// session to resolve Codex `session_index` titles and archive status.
 pub fn read_from_offset(
     agent: Agent,
     path: &Path,
@@ -410,7 +411,7 @@ fn tail(
     })
 }
 
-// Keeps the bytes before the read position on the same open file the parse reads.
+// Reopening the path could check a different transcript from the one being parsed.
 struct TailCheck<'a> {
     path: &'a Path,
     cursor: &'a TailCursor,
