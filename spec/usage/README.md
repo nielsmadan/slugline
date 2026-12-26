@@ -50,9 +50,16 @@ layouts are:
 | Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl` and `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`. |
 | Pi | Pi sessions directory | `<time>_<uuid>.jsonl` at the root, in project directories, and in a project's `subagents/` directory. Pi session versions 1–3 and legacy headers without a version. |
 
-Roots that use custom layouts outside this table are not covered. The reader does not open a shared
-archive, Codex's title index, companion metadata, database files, or SQLite sidecars; it stages no
-copies. `UNSUPPORTED_FORMAT` covers known unsupported candidates such as compressed JSONL. Cursor's
+Roots that use custom layouts outside this table are not covered. A Claude or Pi root that has
+entries but no session file and no project directory (a name starting with `-` for Claude, wrapped
+in `--` for Pi) reports `SOURCE_UNAVAILABLE` on the root, as a Claude home or a Pi agent directory
+passed in place of its session store does. An empty root is complete, hidden entries aside. Session
+files count by name even when excluded. The root is not reported when a direct child of it is
+excluded, or when part of it already reports `SOURCE_UNAVAILABLE`.
+
+The reader does not open a shared archive, Codex's title index, companion metadata, database files,
+or SQLite sidecars; it stages no copies. `UNSUPPORTED_FORMAT` covers known unsupported candidates
+such as compressed JSONL. Cursor's
 transcript and companion metadata/database combination, Devin's `sessions.db` nodes, and OpenCode's
 `opencode.db` or legacy stores are not handled by this usage reader. Droid's `usage` record in the
 transcript fixture does not establish a native bucket definition or counter scope, so Droid is also

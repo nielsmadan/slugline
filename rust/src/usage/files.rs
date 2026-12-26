@@ -90,6 +90,15 @@ impl Layout {
         }
     }
 
+    // A project folder is named after its working directory and outlives its pruned sessions.
+    fn project(self, name: &str) -> bool {
+        match self {
+            Self::ClaudeRoot => name.starts_with('-'),
+            Self::PiRoot => name.starts_with("--") && name.ends_with("--"),
+            _ => false,
+        }
+    }
+
     const fn leaf(self) -> bool {
         matches!(
             self,
@@ -235,6 +244,8 @@ struct Walk<'a, 'observer> {
     excluded: &'a Exclusions,
     root: &'a Path,
     real_root: Option<PathBuf>,
+    listed: bool,
+    recognized: bool,
 }
 
 impl Walk<'_, '_> {
@@ -342,12 +353,18 @@ impl Walk<'_, '_> {
         let branch = layout.branch(name);
         let supported = plain.is_some_and(|stem| layout.accepts(stem));
         let unsupported = layout.leaf() && (compressed.is_some() || plain.is_some() && !supported);
+        self.listed = true;
+        self.recognized |= supported || layout.project(name);
         if !supported && !unsupported && branch.is_none() {
             return;
         }
         let admitted = match self.inspect(fd, name, &child_path) {
             Ok(Some(admitted)) => admitted,
-            Ok(None) => return,
+            // An excluded child of the root may be a whole project, so the root is not judged.
+            Ok(None) => {
+                self.recognized |= path == self.root;
+                return;
+            }
             Err(err) => return self.note(directory_error(err), &child_path),
         };
         let stat = admitted.stat();
@@ -387,6 +404,18 @@ impl Walk<'_, '_> {
         names.sort_unstable();
         for name in names {
             self.entry(fd, base, path, layout, &name);
+        }
+    }
+
+    fn project_store(&mut self, fd: &OwnedFd, base: &Stat, root: &Path, layout: Layout) {
+        self.dir(fd, base, root, layout);
+        let unseen = self
+            .coverage
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == UsageCode::SourceUnavailable);
+        if self.listed && !self.recognized && !unseen {
+            self.note(UsageCode::SourceUnavailable, root);
         }
     }
 
@@ -569,13 +598,15 @@ pub(super) fn read(
         excluded,
         root: &input.root,
         real_root: admitted.real_path,
+        listed: false,
+        recognized: false,
     };
     let root = &input.root;
     let Directory { fd, stat } = admitted.root;
     match input.agent {
         Agent::Antigravity => walk.antigravity_store(&fd, &stat, root),
-        Agent::Claude => walk.dir(&fd, &stat, root, Layout::ClaudeRoot),
-        Agent::Pi => walk.dir(&fd, &stat, root, Layout::PiRoot),
+        Agent::Claude => walk.project_store(&fd, &stat, root, Layout::ClaudeRoot),
+        Agent::Pi => walk.project_store(&fd, &stat, root, Layout::PiRoot),
         Agent::Codex => {
             walk.codex_store(&fd, &stat, root, "sessions", Layout::CodexLive(0));
             walk.codex_store(&fd, &stat, root, "archived_sessions", Layout::CodexArchived);
