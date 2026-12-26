@@ -207,7 +207,7 @@ impl Exclusions {
     }
 }
 
-fn source_identity(path: &Path) -> Result<PathBuf> {
+pub(crate) fn source_identity(path: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
@@ -318,7 +318,7 @@ impl<'a> ExclusionMatcher<'a> {
         }
         let absolute = self.cwd.join(path);
         let parent_resolved = self.with_resolved_parent(&absolute);
-        let canonical = fs::canonicalize(&parent_resolved).ok();
+        let canonical = fs::canonicalize(&absolute).ok();
         for candidate in [&absolute, &parent_resolved]
             .into_iter()
             .chain(canonical.as_ref())
@@ -453,6 +453,14 @@ impl<'a> Guard<'a> {
         self.met.take()
     }
 
+    pub(crate) fn refresh_paths(&self) {
+        self.matcher.folders.borrow_mut().clear();
+    }
+
+    pub(crate) fn excluded(&self) -> Error {
+        Error::Excluded(self.met.borrow().entries.clone())
+    }
+
     fn record(&self, entries: Exclusions) -> bool {
         if entries.is_empty() {
             return false;
@@ -503,7 +511,6 @@ impl<'a> Guard<'a> {
             })
     }
 
-    #[expect(dead_code, reason = "SQLite reader integration follows")]
     pub(crate) fn lists_subagent_of(&self, devin: &str) -> bool {
         self.exclusions()
             .sessions
@@ -516,7 +523,6 @@ impl<'a> Guard<'a> {
         self.record(self.matcher.matching(key, dependencies))
     }
 
-    #[expect(dead_code, reason = "SQLite reader integration follows")]
     pub(crate) fn ids(&self, agent: Agent) -> String {
         let ids: Vec<_> = self
             .exclusions()

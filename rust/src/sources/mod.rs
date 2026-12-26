@@ -148,10 +148,13 @@ fn registry_at(ctx: &DiscoveryContext, staging: Option<&Path>) -> Vec<Box<dyn So
         || cursor::Cursor::new(ctx),
         |path| cursor::Cursor::with_staging(ctx, path),
     );
-    let devin = staging.map_or_else(|| devin::Devin::new(ctx), devin::Devin::with_staging);
+    let devin = staging.map_or_else(
+        || devin::Devin::new(ctx),
+        |path| devin::Devin::with_staging(ctx, path),
+    );
     let opencode = staging.map_or_else(
         || opencode::Opencode::new(ctx),
-        opencode::Opencode::with_staging,
+        |path| opencode::Opencode::with_staging(ctx, path),
     );
     vec![
         Box::new(antigravity),

@@ -2889,3 +2889,345 @@ fn devin_changes_move_only_their_sessions_fingerprint() {
     after = fingerprints(source.as_ref(), &ctx);
     assert_only_changed(&before, &after, "a/agent1");
 }
+
+fn excluding(ctx: &DiscoveryContext, ids: &[&str], paths: &[PathBuf]) -> DiscoveryContext {
+    let list = slugline::Exclusions::new(
+        ids.iter().map(|id| id.parse().unwrap()).collect(),
+        paths.iter().cloned(),
+    )
+    .unwrap();
+    ctx.clone().with_exclusions(list)
+}
+
+#[test]
+fn guarded_database_sources_validate_all_dependencies_and_pinned_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    devin_session(&devin_store(&ctx), "main", "text");
+    opencode_session(&opencode_store(&ctx), "main", "text");
+    let staging = dir.path().join("stage");
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    for agent in [Agent::Devin, Agent::Opencode] {
+        let raw = source_for(&ctx, agent)
+            .unwrap()
+            .discover(&ctx)
+            .unwrap()
+            .sessions
+            .remove(0);
+        let private = &raw.snapshot.as_ref().unwrap().database;
+        for path in raw
+            .dependencies
+            .iter()
+            .cloned()
+            .chain(sqlite::dependencies(private))
+        {
+            let held = excluding(&ctx, &[], std::slice::from_ref(&path));
+            let source = source_for(&held, agent).unwrap();
+            assert!(matches!(
+                slugline::read_raw(&held, &raw),
+                Err(Error::Excluded(_))
+            ));
+            assert!(matches!(
+                source.content_hashes(&[&raw]),
+                Err(Error::Excluded(_))
+            ));
+            if raw.dependencies.contains(&path) {
+                let found = source.inventory(&held, None, None).unwrap();
+                assert_eq!(&found.matches.entries, held.exclusions());
+                assert!(found.discovery.complete_agents.contains(&agent));
+                assert!(found.discovery.sessions.is_empty());
+                let mut stale = raw.clone();
+                stale.snapshot = None;
+                stale.dependencies.truncate(1);
+                assert!(matches!(
+                    source.content_hashes(&[&stale]),
+                    Err(Error::Excluded(_))
+                ));
+            }
+        }
+        let held = excluding(&ctx, &[], std::slice::from_ref(&staging));
+        let source = source_for_in(&held, agent, &staging).unwrap();
+        let found = source.discover(&held).unwrap();
+        assert_eq!(found.advisories[0].code, "sessions_excluded");
+        let mut fresh = raw.clone();
+        fresh.snapshot = None;
+        assert!(matches!(
+            source.content_hashes(&[&fresh]),
+            Err(Error::Excluded(_))
+        ));
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        let other = context(&dir.path().join("other"));
+        let foreign = if agent == Agent::Devin {
+            devin_session(&devin_store(&other), "main", "foreign");
+            &other.roots.devin_sessions_db
+        } else {
+            opencode_session(&opencode_store(&other), "main", "foreign");
+            &other.roots.opencode_db
+        };
+        fresh.snapshot = Some(sqlite::snapshot(foreign).unwrap().0);
+        assert!(matches!(
+            slugline::read_raw(&held, &fresh),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            source.content_hashes(&[&fresh]),
+            Err(Error::InvalidArgument(_))
+        ));
+        fresh.snapshot = raw.snapshot.clone();
+        fresh.source = "foreign".into();
+        assert!(matches!(
+            source.content_hashes(&[&fresh]),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn devin_keeps_visible_chains_and_refreshes_when_visibility_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let db = devin_store(&ctx);
+    main_session(&db, "main");
+    with_child(&db, "main");
+    node(
+        &db,
+        "main",
+        23,
+        None,
+        &message("user", "subagent_task", "kept"),
+        &json!({}),
+    );
+    db.execute_batch("INSERT INTO subagent_heads VALUES('main','second',23,1786356250);
+        UPDATE message_nodes SET chat_message=x'ff',metadata=x'ff',parent_node_id=x'ff' WHERE node_id=22;").unwrap();
+    let original = slugline::discover_agent(&ctx, Agent::Devin).unwrap();
+    let held = excluding(&ctx, &["devin:main/agent1"], &[]);
+    let source = source_for(&held, Agent::Devin).unwrap();
+    let found = source
+        .inventory(&held, Some(&Lookup::of(&original.sessions)), None)
+        .unwrap();
+    assert_eq!(&found.matches.entries, held.exclusions());
+    let found = found.discovery;
+    assert_eq!(found.sessions.len(), 2);
+    assert!(found.sessions.iter().all(|raw| raw.snapshot.is_some()));
+    let hashes = all_hashes(source.as_ref(), &found);
+    for raw in &found.sessions {
+        let (parsed, entries) = parse(source.as_ref(), raw);
+        assert_eq!(hashes[&raw.source], parsed.content_hash.unwrap());
+        assert!(parsed.complete);
+        if raw.key.id == "main" {
+            assert_eq!(entries.len(), 10);
+            assert_eq!(entries[0].text, "needle devin café 🦀");
+        } else {
+            assert_eq!(texts(&entries), ["kept"]);
+        }
+        let target = source.locate(&held, &raw.key).unwrap();
+        assert_eq!(target.sessions.len(), 1);
+        assert_eq!(target.sessions[0].fingerprint, raw.fingerprint);
+    }
+    let hidden = find(&original, "main/agent1");
+    assert!(matches!(
+        slugline::read_raw(&held, hidden),
+        Err(Error::Excluded(_))
+    ));
+    assert!(matches!(
+        source.content_hashes(&[hidden]),
+        Err(Error::Excluded(_))
+    ));
+    db.execute_batch("UPDATE message_nodes SET chat_message='changed' WHERE node_id=22;")
+        .unwrap();
+    let lookup = Lookup::of(&found.sessions).verifying(hashes.clone());
+    let reused = source.discover_with(&held, Some(&lookup)).unwrap();
+    assert_eq!(lookup.verified.borrow().len(), 2);
+    assert!(reused.sessions.iter().all(|raw| raw.snapshot.is_none()));
+    assert_eq!(all_hashes(source.as_ref(), &reused), hashes);
+}
+
+#[test]
+fn opencode_filters_before_projection_and_legacy_migration_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let db = opencode_store(&ctx);
+    opencode_session(&db, "visible", "kept");
+    opencode_session(&db, "hidden", "other");
+    db.execute_batch("INSERT INTO session(id) VALUES('hidden');
+        ALTER TABLE session_message RENAME TO messages;
+        CREATE VIEW session_message AS SELECT rowid AS rowid, id, session_id, type, seq, data,
+            CASE WHEN session_id='hidden' THEN abs(-9223372036854775808) ELSE time_updated END AS time_updated FROM messages;").unwrap();
+    let original = slugline::discover_agent(&ctx, Agent::Opencode).unwrap();
+    assert_eq!(original.diagnostics[0].code, "source_unavailable");
+    let held = excluding(&ctx, &["opencode:hidden"], &[]);
+    let source = source_for(&held, Agent::Opencode).unwrap();
+    let found = source.inventory(&held, None, None).unwrap();
+    assert_eq!(&found.matches.entries, held.exclusions());
+    assert!(found.discovery.complete_agents.contains(&Agent::Opencode));
+    let raw = find(&found.discovery, "visible");
+    let (parsed, entries) = parse(source.as_ref(), raw);
+    assert_eq!(texts(&entries), ["kept"]);
+    assert_eq!(
+        source.content_hashes(&[raw]).unwrap()[&raw.source],
+        parsed.content_hash.unwrap()
+    );
+    let located = slugline::locate_session(&ctx, &raw.key).unwrap();
+    assert_eq!(located.raw.unwrap().fingerprint, raw.fingerprint);
+}
+
+#[test]
+fn opencode_excluded_legacy_folder_is_an_intentional_omission() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    fs::create_dir_all(&ctx.roots.opencode_legacy_storage).unwrap();
+    let held = excluding(
+        &ctx,
+        &[],
+        std::slice::from_ref(&ctx.roots.opencode_legacy_storage),
+    );
+    let found = slugline::discover_agent(&held, Agent::Opencode).unwrap();
+    assert!(found.complete_agents.contains(&Agent::Opencode));
+    assert_eq!(found.advisories[0].code, "sessions_excluded");
+}
+
+#[test]
+fn devin_filters_hidden_parent_and_child_heads_before_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let db = devin_store(&ctx);
+    for id in ["main", "other"] {
+        devin_session(&db, id, "text");
+        with_child(&db, id);
+    }
+    db.execute_batch(
+        "ALTER TABLE subagent_heads RENAME TO heads;
+        CREATE VIEW subagent_heads AS SELECT session_id,agent_id,
+            abs(-9223372036854775808) AS chain_node_id,updated_at FROM heads;",
+    )
+    .unwrap();
+    let original = slugline::discover_agent(&ctx, Agent::Devin).unwrap();
+    assert_eq!(original.diagnostics[0].code, "source_unavailable");
+    let held = excluding(
+        &ctx,
+        &["devin:main/agent1", "devin:other", "devin:other/agent1"],
+        &[],
+    );
+    let source = source_for(&held, Agent::Devin).unwrap();
+    let found = source.inventory(&held, None, None).unwrap();
+    assert_eq!(&found.matches.entries, held.exclusions());
+    assert_eq!(found.discovery.sessions.len(), 1);
+    let raw = find(&found.discovery, "main");
+    assert_eq!(texts(&parse(source.as_ref(), raw).1), ["text"]);
+    assert_eq!(
+        slugline::locate_session(&ctx, &raw.key)
+            .unwrap()
+            .raw
+            .unwrap()
+            .key,
+        raw.key
+    );
+}
+
+#[test]
+fn guarded_snapshots_reject_a_retargeted_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let current = dir.path().join("current");
+    let second = dir.path().join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    symlink(&first, &current).unwrap();
+    let ctx = context(&current);
+    devin_session(&devin_store(&ctx), "main", "first");
+    let found = slugline::discover_agent(&ctx, Agent::Devin).unwrap();
+    let raw = find(&found, "main");
+    fs::remove_file(&current).unwrap();
+    symlink(&second, &current).unwrap();
+    devin_session(&devin_store(&ctx), "main", "second");
+    let held = excluding(&ctx, &[], &[first]);
+    let source = source_for(&held, Agent::Devin).unwrap();
+    assert!(matches!(
+        slugline::read_raw(&held, raw),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        source.content_hashes(&[raw]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(texts(&parsed(&held, Agent::Devin, "main").1), ["second"]);
+}
+
+#[test]
+fn unrelated_exclusions_preserve_diagnostics_for_missing_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let devin = devin_store(&ctx);
+    let opencode = opencode_store(&ctx);
+    let held = excluding(&ctx, &["devin:missing", "opencode:missing"], &[]);
+    let diagnostic = |agent| {
+        slugline::discover_agent(&held, agent).unwrap().diagnostics[0]
+            .code
+            .clone()
+    };
+    opencode
+        .execute_batch("INSERT INTO session(id) VALUES(NULL)")
+        .unwrap();
+    assert_eq!(diagnostic(Agent::Opencode), "migration_pending");
+    opencode
+        .execute_batch("INSERT INTO session_v2(id) VALUES(NULL)")
+        .unwrap();
+    assert_eq!(diagnostic(Agent::Opencode), "source_unavailable");
+    devin
+        .execute_batch("INSERT INTO sessions(id) VALUES(NULL)")
+        .unwrap();
+    assert_eq!(diagnostic(Agent::Devin), "source_unavailable");
+    devin
+        .execute_batch(
+            "DELETE FROM sessions; DROP TABLE subagent_heads;
+        CREATE TABLE subagent_heads(session_id, agent_id, chain_node_id);
+        INSERT INTO subagent_heads VALUES('main',NULL,1)",
+        )
+        .unwrap();
+    devin_session(&devin, "main", "visible");
+    assert_eq!(diagnostic(Agent::Devin), "source_unavailable");
+}
+
+#[test]
+fn case_distinct_ids_keep_separate_fingerprints_and_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let devin = devin_store(&ctx);
+    let opencode = opencode_store(&ctx);
+    for id in ["A", "a"] {
+        devin_session(&devin, id, id);
+        node(
+            &devin,
+            id,
+            2,
+            Some(1),
+            &message("assistant", "assistant", id),
+            &json!({}),
+        );
+        opencode_session(&opencode, id, id);
+    }
+    for (db, table) in [(&devin, "message_nodes"), (&opencode, "session_message")] {
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} RENAME TO original;
+             CREATE VIEW {table} AS SELECT rowid AS rowid, session_id COLLATE NOCASE AS session_id, * FROM original"
+        )).unwrap();
+    }
+    for agent in [Agent::Devin, Agent::Opencode] {
+        let source = source_for(&ctx, agent).unwrap();
+        let found = discover(source.as_ref(), &ctx);
+        let hashes = all_hashes(source.as_ref(), &found);
+        assert_eq!(hashes.len(), 2);
+        for raw in found.sessions {
+            let located = slugline::locate_session(&ctx, &raw.key)
+                .unwrap()
+                .raw
+                .unwrap();
+            assert_eq!(raw.fingerprint, located.fingerprint);
+            assert_eq!(
+                hashes[&raw.source],
+                parse(source.as_ref(), &raw).0.content_hash.unwrap()
+            );
+        }
+    }
+}
