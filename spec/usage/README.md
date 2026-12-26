@@ -177,6 +177,22 @@ batch refused for its admissions still reads and validates the list but looks at
   observations from one file, not a continuity guarantee or a reset epoch. No initial baseline is
   assumed. `WHOLE_SESSION` is reserved for native untimed whole-session totals; none of the covered
   fields is such a total. A missing time does not convert an incremental record into a lifetime total.
+- Paginated Codex subagent rollouts declare `subagent_history_start_ordinal` in their first
+  `session_meta` payload, and carry a top-level `ordinal` on each rollout line. Lines with an
+  `ordinal` below that start ordinal are inherited parent context: the reader emits no usage facts
+  from them, does not check their session IDs against the child's, and does not apply their
+  `session_meta` or `turn_context` settings (`cwd`, `provider`, `model`, `effort`) to the child's
+  records. Lines with an `ordinal` at or above the start ordinal are read as the child's own
+  records, so a second session ID there still discards the file with `UNSUPPORTED_FORMAT`. If
+  `subagent_history_start_ordinal` is present, non-null, and not a non-negative integer, or if a
+  subsequent `session_meta`, `turn_context`, or `token_count` line with non-null `info` lacks a usable
+  non-negative integer `ordinal`, the reader does not guess: it discards the file with
+  `UNSUPPORTED_FORMAT` (`record_timestamp_ms: None`), reports no facts from it, and marks coverage
+  incomplete. Files whose first `session_meta` declares no start ordinal behave unchanged. In Codex,
+  paginated subagent creation strips inherited `token_count` events from a paginated parent so the
+  child's `total_token_usage` normally starts from zero, while `InitialHistory::Forked` still seeds
+  `total_token_usage` from the last retained `token_count` event if any is present; consistent with
+  the cumulative rule above, Slugline assumes no initial baseline for a child's `total_token_usage`.
 - `cwd`, `model`, `provider`, `effort` and `provider_effort` are optional native context. Codex turn
   settings describe the context at the observation, not the attribution of the cumulative total.
   Pi keeps configured thinking level (including when linked through a native parent entry) separate

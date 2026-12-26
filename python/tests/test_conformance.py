@@ -85,11 +85,13 @@ def test_native_usage_fixture(tmp_path: Path) -> None:
     check_batch("refused_sources", "expect_refused")
     result = check_batch("sources", "expect")
     cumulative = [fact for fact in result.facts if fact.kind is UsageKind.CUMULATIVE]
-    first, second, decrease, archived = cumulative
+    first, second, decrease, child_first, child_second, archived = cumulative
     assert first.counter_series is not None
+    assert child_first.counter_series is not None
     assert second.counter_series == decrease.counter_series == first.counter_series
-    assert len({first.counter_series, archived.counter_series}) == 2
-    assert [fact.counts.input_tokens for fact in cumulative] == [120, 150, 8, 120]
+    assert child_first.counter_series == child_second.counter_series
+    assert len({first.counter_series, child_first.counter_series, archived.counter_series}) == 3
+    assert [fact.counts.input_tokens for fact in cumulative] == [120, 150, 8, 10, 25, 120]
 
 
 @contextmanager
