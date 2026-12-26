@@ -7,13 +7,18 @@ use super::{
     DiscoveryLookup, Fingerprint, KnownSource, ParseOptions, PrivateSnapshot, RawSession,
     value::{fingerprint, io},
 };
-use crate::{Agent, Error, Result, SessionKey, hex::hex};
+use crate::{
+    Agent, DiscoveryContext, Error, Result, SessionKey,
+    exclude::{Guard, source_identity},
+    hex::hex,
+};
 use rusqlite::{Connection, OpenFlags, Row, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -42,7 +47,7 @@ fn stamp(meta: &fs::Metadata) -> [i128; 7] {
     ]
 }
 
-fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(Some(m)),
         Ok(_) => Err(Error::InvalidArgument(
@@ -91,8 +96,22 @@ fn unchanged(captured: &Captured) -> Result<bool> {
     Ok(path == captured.stamp && handle == captured.stamp)
 }
 
-fn copy_captured(source: &Path, target: &Path, length: u64) -> Result<()> {
-    let count = fs::copy(source, target).map_err(|e| io(target, e))?;
+#[cfg(test)]
+type Hook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_COPY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn copy_captured(source: &Path, handle: Option<&File>, target: &Path, length: u64) -> Result<()> {
+    let count = if let Some(file) = handle {
+        let mut output = File::create_new(target).map_err(|e| io(target, e))?;
+        std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
+    } else {
+        fs::copy(source, target)
+    }
+    .map_err(|e| io(target, e))?;
     fs::set_permissions(target, fs::Permissions::from_mode(0o600)).map_err(|e| io(target, e))?;
     if count != length {
         return Err(Error::InvalidArgument(
@@ -102,12 +121,39 @@ fn copy_captured(source: &Path, target: &Path, length: u64) -> Result<()> {
     Ok(())
 }
 
+// Hash the resolved path so validation catches a parent symlink retargeted after capture.
+fn snapshot_prefix(database: &Path) -> Result<String> {
+    let path = source_identity(&std::path::absolute(database).map_err(|e| io(database, e))?)?;
+    let digest = hex(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    Ok(format!("slugline-snapshot-{digest}-"))
+}
+
+pub(crate) fn snapshot_matches(snapshot: &PrivateSnapshot, database: &Path) -> bool {
+    snapshot
+        .directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| snapshot_prefix(database).is_ok_and(|prefix| name.starts_with(&prefix)))
+}
+
 fn attempt(
     database: &Path,
     staging: Option<&Path>,
+    guard: Option<&Guard<'_>>,
     copied: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
+    if let Some(guard) = guard {
+        guard.refresh_paths();
+        if hidden_store(guard, database, staging) {
+            return Err(guard.excluded());
+        }
+        if let Some(staging) = staging {
+            check_staging(staging)?;
+        }
+    }
     let paths = dependencies(database);
+    let prefix = snapshot_prefix(database)?;
     let before = fingerprint(&paths)?;
     let captured = paths
         .iter()
@@ -127,7 +173,7 @@ fn attempt(
         ));
     }
     let mut builder = tempfile::Builder::new();
-    builder.prefix("slugline-snapshot-");
+    builder.prefix(&prefix);
     let directory = staging
         .map_or_else(|| builder.tempdir(), |staging| builder.tempdir_in(staging))
         .map_err(|e| io(database, e))?;
@@ -135,16 +181,28 @@ fn attempt(
         .map_err(|e| io(directory.path(), e))?;
     let private_db = directory.path().join("snapshot.db");
     let destinations = dependencies(&private_db);
+    if let Some(guard) = guard
+        && guard.hides_any(&destinations)
+    {
+        return Err(guard.excluded());
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_COPY.take() {
+        hook();
+    }
     for (source, target) in captured.iter().zip(&destinations).take(2) {
-        if let (Some(_), Some(meta)) = (&source.file, source.stamp) {
+        if let (Some(file), Some(meta)) = (&source.file, source.stamp) {
             let length = u64::try_from(meta[2])
                 .map_err(|_| Error::InvalidArgument("SQLite file is too large".into()))?;
-            copy_captured(&source.path, target, length)?;
+            copy_captured(&source.path, guard.map(|_| file), target, length)?;
         }
     }
     copied()?;
     let after = captured.iter().map(unchanged).collect::<Result<Vec<_>>>()?;
-    if after.iter().any(|same| !same) || fingerprint(&paths)? != before {
+    if after.iter().any(|same| !same)
+        || fingerprint(&paths)? != before
+        || snapshot_prefix(database)? != prefix
+    {
         return Err(Error::InvalidArgument(
             "SQLite source changed during copy".into(),
         ));
@@ -161,27 +219,48 @@ fn attempt(
 fn snapshot_with(
     database: &Path,
     staging: Option<&Path>,
+    guard: Option<&Guard<'_>>,
     copied: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
-    attempt(database, staging, copied).or_else(|_| attempt(database, staging, copied))
+    match attempt(database, staging, guard, copied) {
+        Err(err @ Error::Excluded(_)) => Err(err),
+        Err(_) => attempt(database, staging, guard, copied),
+        ok => ok,
+    }
 }
 
-/// Copies `database` and its sidecars into a private temporary directory, retrying once if the
-/// source changes during the copy. Returns the snapshot and the source's fingerprint.
+/// Copies `database` and any WAL into a private temporary directory, retrying once on failure.
+/// Returns the snapshot and the source fingerprint.
 pub fn snapshot(database: &Path) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
-    snapshot_with(database, None, &mut || Ok(()))
+    snapshot_with(database, None, None, &mut || Ok(()))
 }
 
 /// Like [`snapshot`], but creates the private directory inside `staging`, which must be a `0700`
 /// directory.
 pub fn snapshot_in(database: &Path, staging: &Path) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
+    check_staging(staging)?;
+    snapshot_with(database, Some(staging), None, &mut || Ok(()))
+}
+
+fn check_staging(staging: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(staging).map_err(|e| io(staging, e))?;
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
         return Err(Error::InvalidArgument(
             "snapshot staging must be a private directory".into(),
         ));
     }
-    snapshot_with(database, Some(staging), &mut || Ok(()))
+    Ok(())
+}
+
+pub(crate) fn guarded_snapshot(
+    database: &Path,
+    staging: Option<&Path>,
+    guard: &Guard<'_>,
+) -> Result<(Arc<PrivateSnapshot>, Fingerprint)> {
+    if guard.exclusions().is_empty() {
+        return snapshot_at(database, staging);
+    }
+    snapshot_with(database, staging, Some(guard), &mut || Ok(()))
 }
 
 pub(crate) fn snapshot_at(
@@ -194,7 +273,7 @@ pub(crate) fn snapshot_at(
     )
 }
 
-/// Opens a private snapshot read-only, with untrusted schema features disabled.
+/// Opens the private snapshot read-write and sets `trusted_schema=OFF` and `query_only=ON`.
 pub fn open(snapshot: &PrivateSnapshot) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         &snapshot.database,
@@ -317,52 +396,148 @@ pub(crate) fn change_fingerprint(key: &Value) -> Result<Fingerprint> {
     })
 }
 
-pub(crate) fn snapshot_for(
-    raw: &RawSession,
-    staging: Option<&Path>,
-    label: &str,
-) -> Result<Arc<PrivateSnapshot>> {
-    Ok(match &raw.snapshot {
-        Some(snapshot) => Arc::clone(snapshot),
-        None => snapshot_at(database_of(raw, label)?, staging)?.0,
+pub(crate) fn hidden_store(guard: &Guard<'_>, database: &Path, staging: Option<&Path>) -> bool {
+    if guard.exclusions().is_empty() {
+        return false;
+    }
+    guard.hides_any(&dependencies(database)) | guard.hides(staging.unwrap_or(&std::env::temp_dir()))
+}
+
+pub(crate) struct Reader {
+    pub(crate) bound: DiscoveryContext,
+    pub(crate) staging: Option<PathBuf>,
+    pub(crate) agent: Agent,
+}
+
+impl Reader {
+    fn path(&self) -> &Path {
+        match self.agent {
+            Agent::Devin => &self.bound.roots.devin_sessions_db,
+            Agent::Opencode => &self.bound.roots.opencode_db,
+            _ => unreachable!(),
+        }
+    }
+
+    fn validate(&self, raw: &RawSession, guard: &Guard<'_>) -> Result<()> {
+        if guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        let path = self.path();
+        let hidden = guard.hides_any(&dependencies(path));
+        guard.check_raw(raw)?;
+        if hidden {
+            return Err(Error::Excluded(guard.met().entries));
+        }
+        if raw.key.agent != self.agent
+            || raw.dependencies != dependencies(path)
+            || raw.source != source_name(path, &raw.key.id)
+            || raw
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot_matches(snapshot, path))
+        {
+            return Err(Error::InvalidArgument("invalid database session".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drifted(&self, raw: &RawSession) -> bool {
+        !self.bound.exclusions().is_empty()
+            && Guard::new(&self.bound)
+                .and_then(|guard| self.validate(raw, &guard))
+                .is_err()
+    }
+
+    pub(crate) fn snapshot_for(
+        &self,
+        raw: &RawSession,
+        guard: &Guard<'_>,
+    ) -> Result<Arc<PrivateSnapshot>> {
+        self.validate(raw, guard)?;
+        match &raw.snapshot {
+            Some(snapshot) => Ok(Arc::clone(snapshot)),
+            None => Ok(guarded_snapshot(database_of(raw)?, self.staging.as_deref(), guard)?.0),
+        }
+    }
+
+    pub(crate) fn grouped<'a>(
+        &self,
+        sessions: &[&'a RawSession],
+        guard: &Guard<'_>,
+    ) -> Result<Vec<(Arc<PrivateSnapshot>, Vec<&'a RawSession>)>> {
+        for raw in sessions {
+            self.validate(raw, guard)?;
+        }
+        let mut fresh = BTreeMap::<PathBuf, Arc<PrivateSnapshot>>::new();
+        let mut groups = BTreeMap::<PathBuf, (Arc<PrivateSnapshot>, Vec<&'a RawSession>)>::new();
+        for raw in sessions {
+            let snapshot = if let Some(snapshot) = &raw.snapshot {
+                Arc::clone(snapshot)
+            } else {
+                let database = database_of(raw)?;
+                if let Some(snapshot) = fresh.get(database) {
+                    Arc::clone(snapshot)
+                } else {
+                    let snapshot = guarded_snapshot(database, self.staging.as_deref(), guard)?.0;
+                    fresh.insert(database.clone(), Arc::clone(&snapshot));
+                    snapshot
+                }
+            };
+            groups
+                .entry(snapshot.database.clone())
+                .or_insert_with(|| (Arc::clone(&snapshot), Vec::new()))
+                .1
+                .push(raw);
+        }
+        Ok(groups.into_values().collect())
+    }
+}
+
+fn database_of(raw: &RawSession) -> Result<&PathBuf> {
+    raw.dependencies.first().ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "{} source has no database dependency",
+            raw.key.agent
+        ))
     })
 }
 
-fn database_of<'a>(raw: &'a RawSession, label: &str) -> Result<&'a PathBuf> {
-    raw.dependencies
-        .first()
-        .ok_or_else(|| Error::InvalidArgument(format!("{label} source has no database dependency")))
+pub(crate) fn unlisted(column: &str) -> String {
+    format!(
+        "({column} IS NULL OR {column} COLLATE BINARY NOT IN (SELECT value FROM json_each(?1)))"
+    )
 }
 
-/// Groups sessions by the snapshot they read, taking one fresh snapshot per database for the
-/// sessions discovery left without one.
-pub(crate) fn grouped<'a>(
-    sessions: &[&'a RawSession],
-    staging: Option<&Path>,
-    label: &str,
-) -> Result<Vec<(Arc<PrivateSnapshot>, Vec<&'a RawSession>)>> {
-    let mut fresh = BTreeMap::<PathBuf, Arc<PrivateSnapshot>>::new();
-    let mut groups = BTreeMap::<PathBuf, (Arc<PrivateSnapshot>, Vec<&'a RawSession>)>::new();
-    for raw in sessions {
-        let snapshot = if let Some(snapshot) = &raw.snapshot {
-            Arc::clone(snapshot)
-        } else {
-            let database = database_of(raw, label)?;
-            if let Some(snapshot) = fresh.get(database) {
-                Arc::clone(snapshot)
-            } else {
-                let snapshot = snapshot_at(database, staging)?.0;
-                fresh.insert(database.clone(), Arc::clone(&snapshot));
-                snapshot
-            }
-        };
-        groups
-            .entry(snapshot.database.clone())
-            .or_insert_with(|| (Arc::clone(&snapshot), Vec::new()))
-            .1
-            .push(raw);
+pub(crate) fn visible(column: &str) -> String {
+    format!(
+        "{} AND (?2 IS NULL OR {column} COLLATE BINARY=?2)",
+        unlisted(column)
+    )
+}
+
+pub(crate) fn record_ids(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    agent: Agent,
+    guard: &Guard<'_>,
+    target: Option<&str>,
+) -> Result<()> {
+    let hidden = guard.ids(agent);
+    if hidden == "[]" {
+        return Ok(());
     }
-    Ok(groups.into_values().collect())
+    let sql = format!(
+        "SELECT {column} FROM {table}
+                     WHERE {column} COLLATE BINARY IN (SELECT value FROM json_each(?1))
+                     AND (?2 IS NULL OR {column} COLLATE BINARY=?2)"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query((hidden, target))?;
+    while let Some(row) = rows.next()? {
+        guard.lists_id(agent, &row.get::<_, String>(0)?);
+    }
+    Ok(())
 }
 
 pub(crate) fn row_values(row: &Row<'_>) -> std::result::Result<Vec<Value>, rusqlite::Error> {
@@ -371,9 +546,13 @@ pub(crate) fn row_values(row: &Row<'_>) -> std::result::Result<Vec<Value>, rusql
         .collect::<std::result::Result<Vec<_>, _>>()
 }
 
-pub(crate) fn aggregates(connection: &Connection, sql: &str) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn aggregates(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<BTreeMap<String, Value>> {
     let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params)?;
     let mut found = BTreeMap::new();
     while let Some(row) = rows.next()? {
         if let ValueRef::Text(session) = row.get_ref(0)? {
@@ -451,6 +630,7 @@ pub(crate) fn raw_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn copy_rejects_appends_and_truncations_after_capture() {
@@ -470,7 +650,7 @@ mod tests {
                 writer.set_len(2).unwrap();
             }
             let target = dir.path().join("private.db");
-            let result = copy_captured(&path, &target, 8);
+            let result = copy_captured(&path, captured.file.as_ref(), &target, 8);
             assert!(
                 matches!(result, Err(Error::InvalidArgument(message)) if message == "SQLite source changed during copy")
             );
@@ -483,6 +663,53 @@ mod tests {
     }
 
     #[test]
+    fn guarded_copy_uses_the_captured_file_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let hidden = dir.path().join("hidden.db");
+        let target = dir.path().join("private.db");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&hidden, b"replaced").unwrap();
+        let captured = capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(hidden, &path).unwrap();
+        copy_captured(&path, captured.file.as_ref(), &target, 8).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        assert!(unchanged(&captured).is_err());
+    }
+
+    #[test]
+    fn a_guarded_snapshot_copies_the_captured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let hidden = dir.path().join("hidden.db");
+        let staging = dir.path().join("staging");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&hidden, b"replaced").unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [hidden.clone()]).unwrap());
+        let guard = Guard::new(&ctx).unwrap();
+        let replaced = path.clone();
+        BEFORE_COPY.set(Some(Box::new(move || {
+            fs::remove_file(&replaced).unwrap();
+            symlink(hidden, replaced).unwrap();
+        })));
+        let mut copies = Vec::new();
+        let result = snapshot_with(&path, Some(&staging), Some(&guard), &mut || {
+            let folder = fs::read_dir(&staging).unwrap().next().unwrap().unwrap();
+            copies.push(fs::read(folder.path().join("snapshot.db")).unwrap());
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Excluded(_))));
+        assert_eq!(copies, [b"original"]);
+    }
+
+    #[test]
     fn a_change_after_the_copy_rejects_the_attempt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.db");
@@ -491,7 +718,7 @@ mod tests {
             "PRAGMA journal_mode=WAL; CREATE TABLE events(value); INSERT INTO events VALUES(1);",
         )
         .unwrap();
-        let result = attempt(&path, None, &mut || {
+        let result = attempt(&path, None, None, &mut || {
             db.execute("INSERT INTO events VALUES(2)", [])?;
             Ok(())
         });
@@ -510,13 +737,42 @@ mod tests {
         )
         .unwrap();
         let mut calls = 0;
-        let result = snapshot_with(&path, None, &mut || {
+        let result = snapshot_with(&path, None, None, &mut || {
             calls += 1;
             db.execute("INSERT INTO events VALUES(?)", [calls])?;
             Ok(())
         });
         assert!(result.is_err());
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_retry_checks_the_new_target_before_copying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let hidden = dir.path().join("hidden");
+        let alias = dir.path().join("current");
+        for folder in [&allowed, &hidden] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("db"), b"data").unwrap();
+        }
+        symlink(&allowed, &alias).unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [hidden.clone()]).unwrap());
+        let guard = Guard::new(&ctx).unwrap();
+        let mut calls = 0;
+        let result = snapshot_with(&alias.join("db"), None, Some(&guard), &mut || {
+            calls += 1;
+            fs::remove_file(&alias).unwrap();
+            symlink(&hidden, &alias).unwrap();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Excluded(_))));
+        assert_eq!(calls, 1);
+        assert_eq!(&guard.met().entries, ctx.exclusions());
     }
 
     #[test]
@@ -529,7 +785,7 @@ mod tests {
         )
         .unwrap();
         let mut calls = 0;
-        let (copy, _) = snapshot_with(&path, None, &mut || {
+        let (copy, _) = snapshot_with(&path, None, None, &mut || {
             calls += 1;
             if calls == 1 {
                 db.execute("INSERT INTO events VALUES(2)", [])?;
@@ -556,7 +812,7 @@ mod tests {
                 .unwrap()
                 .execute_batch("CREATE TABLE events(value);")
                 .unwrap();
-            let result = attempt(&path, None, &mut || {
+            let result = attempt(&path, None, None, &mut || {
                 match change {
                     "journal" => fs::write(dependencies(&path)[3].clone(), b"journal").unwrap(),
                     "shm" => fs::write(dependencies(&path)[2].clone(), b"shared").unwrap(),

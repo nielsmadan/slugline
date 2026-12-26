@@ -1,10 +1,17 @@
 use super::{malformed_records, records::find_next_tag, unavailable};
-use crate::{Diagnostic, Timestamp, sources::jsonl::scan::records};
+use crate::{
+    Diagnostic, Error, Result, Timestamp,
+    sources::{
+        jsonl::scan::{Scan, open_regular, recent, scan_positioned},
+        value::io,
+    },
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -107,12 +114,18 @@ pub(super) struct Step {
     pub(super) tool_calls: Option<Vec<Call>>,
     pub(super) error: Option<String>,
     pub(super) truncated_fields: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(super) tool_name: Option<String>,
+    #[serde(skip)]
+    pub(super) mixed_tool: bool,
+    #[serde(skip)]
+    pub(super) native_request: Option<UserMatch>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum UserMatch {
     Bare,
-    Wrapped,
+    Wrapped(String),
 }
 
 impl Step {
@@ -142,9 +155,9 @@ impl Step {
         if self.text().trim() == native.trim() {
             return Some(UserMatch::Bare);
         }
-        let (request, wrapped) = user_parts(self.text())?;
+        let (request, wrapped) = user_parts(self.text(), native)?;
         (request == native.trim()).then_some(if wrapped {
-            UserMatch::Wrapped
+            UserMatch::Wrapped(request)
         } else {
             UserMatch::Bare
         })
@@ -193,48 +206,44 @@ impl Step {
                 .all(|(a, b)| a.name == b.name && compatible_value(&a.args, &b.args))
     }
 
-    fn failure_text(&self) -> String {
-        self.error
-            .as_deref()
-            .filter(|error| !error.is_empty() && !self.text().contains(error))
-            .map_or_else(
-                || {
-                    if self.text().is_empty() && matches!(self.status.as_str(), ERROR | CANCELED) {
-                        self.status.clone()
-                    } else {
-                        String::new()
-                    }
-                },
-                str::to_owned,
-            )
+    pub(super) fn tool(&self) -> bool {
+        self.source == MODEL
+            && self.kind != PLANNER_RESPONSE
+            && (self.tool_name.is_some()
+                || SPECS
+                    .iter()
+                    .any(|spec| spec.name == self.kind && spec.source == MODEL))
     }
 
-    pub(super) fn into_record(self) -> Value {
-        let content = match self.kind.as_str() {
-            USER_INPUT | PLANNER_RESPONSE => self.content,
-            _ => Some(
-                [self.text(), self.failure_text().as_str()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-        };
+    pub(super) fn result_name(&self) -> Option<String> {
+        self.tool_name.clone().or_else(|| match self.kind.as_str() {
+            LIST_DIRECTORY => Some("list_dir".into()),
+            GREP_SEARCH | VIEW_FILE | RUN_COMMAND | SEARCH_WEB | ASK_QUESTION => {
+                Some(self.kind.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn take_record(&mut self) -> Value {
         let mut record = Map::new();
         record.insert("step_index".into(), self.index.into());
-        record.insert("type".into(), self.kind.into());
-        record.insert("source".into(), self.source.into());
-        record.insert("status".into(), self.status.into());
-        if let Some(created_at) = self.created_at {
+        record.insert("type".into(), self.kind.clone().into());
+        record.insert("source".into(), self.source.clone().into());
+        record.insert("status".into(), self.status.clone().into());
+        if let Some(created_at) = self.created_at.take() {
             record.insert("created_at".into(), created_at.into());
         }
-        if let Some(content) = content {
+        if let Some(content) = self.content.take() {
             record.insert("content".into(), content.into());
         }
-        if let Some(thinking) = self.thinking {
+        if let Some(error) = self.error.take() {
+            record.insert("error".into(), error.into());
+        }
+        if let Some(thinking) = self.thinking.take() {
             record.insert("thinking".into(), thinking.into());
         }
-        if let Some(calls) = self.tool_calls.filter(|calls| !calls.is_empty()) {
+        if let Some(calls) = self.tool_calls.take().filter(|calls| !calls.is_empty()) {
             record.insert(
                 "tool_calls".into(),
                 calls
@@ -305,11 +314,13 @@ fn compatible_value(full: &Value, clipped: &Value) -> bool {
     true
 }
 
-fn user_parts(content: &str) -> Option<(String, bool)> {
+fn user_parts(content: &str, native: &str) -> Option<(String, bool)> {
     let mut rest = content;
     let mut requests = Vec::new();
     let mut wrapped = false;
-    while let Some((start, inner_start, inner_end, after, subtype)) = find_next_tag(rest) {
+    while let Some((start, inner_start, inner_end, after, subtype)) =
+        find_next_tag(rest, Some(native))
+    {
         wrapped |= subtype.is_some() || !rest[..start].trim().is_empty();
         if subtype.is_none() {
             requests.push(rest[inner_start..inner_end].trim());
@@ -324,6 +335,7 @@ fn normalize(mut step: Step) -> Option<Step> {
     if step.kind.is_empty() || step.calls().iter().any(|call| call.name.is_empty()) {
         return None;
     }
+    step.mixed_tool = step.kind == RUN_COMMAND;
     step.tool_calls = step.tool_calls.map(|calls| {
         calls
             .into_iter()
@@ -335,50 +347,99 @@ fn normalize(mut step: Step) -> Option<Step> {
 
 struct Transcript {
     path: PathBuf,
-    versions: BTreeMap<u64, Vec<Step>>,
+    reader: Option<BufReader<File>>,
+    offsets: BTreeMap<u64, Vec<u64>>,
     malformed: u64,
     recheck: bool,
     unavailable: bool,
 }
 
 impl Transcript {
-    fn read(path: &Path, now_ms: Timestamp) -> Self {
-        let empty = |unavailable| Self {
-            path: path.into(),
-            versions: BTreeMap::new(),
-            malformed: 0,
-            recheck: false,
-            unavailable,
-        };
-        if fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return empty(false);
-        }
-        let mut malformed = 0;
-        let mut versions: BTreeMap<u64, Vec<Step>> = BTreeMap::new();
-        let Ok(tally) = records(path, now_ms, &mut |_, value| {
-            if let Some(step) = Step::deserialize(value).ok().and_then(normalize) {
-                malformed += u64::from(step.created_at.is_some() && step.time().is_none());
-                versions.entry(step.index).or_default().push(step);
-            } else {
-                malformed += 1;
-            }
-            Ok(true)
-        }) else {
-            return empty(true);
-        };
+    fn empty(path: &Path) -> Self {
         Self {
             path: path.into(),
-            versions,
-            malformed: malformed + tally.malformed,
-            recheck: tally.recheck,
+            reader: None,
+            offsets: BTreeMap::new(),
+            malformed: 0,
+            recheck: false,
             unavailable: false,
         }
     }
 
-    fn candidates(&self, index: u64) -> impl Iterator<Item = &Step> {
-        self.versions.get(&index).into_iter().flatten().rev()
+    fn read(path: &Path, local: &[PathBuf], now_ms: Timestamp) -> Self {
+        let mut transcript = Self::empty(path);
+        if !local.iter().any(|entry| entry == path) {
+            transcript.unavailable = true;
+            return transcript;
+        }
+        if fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return transcript;
+        }
+        let Ok(file) = open_regular(path) else {
+            transcript.unavailable = true;
+            return transcript;
+        };
+        let Ok(metadata) = file.metadata() else {
+            transcript.unavailable = true;
+            return transcript;
+        };
+        let mut state = Scan::new(recent(&metadata, now_ms), true);
+        let mut reader = BufReader::new(file);
+        let tally = scan_positioned(
+            &mut reader,
+            path,
+            &mut state,
+            None,
+            &mut |_, offset, value, _| {
+                if let Some(step) = Step::deserialize(value).ok().and_then(normalize) {
+                    if step.created_at.is_some() && step.time().is_none() {
+                        transcript.malformed += 1;
+                    }
+                    transcript
+                        .offsets
+                        .entry(step.index)
+                        .or_default()
+                        .push(offset);
+                } else {
+                    transcript.malformed += 1;
+                }
+                Ok(true)
+            },
+        );
+        match tally {
+            Ok(()) => {
+                transcript.malformed += state.reported_malformed();
+                transcript.recheck = state.recheck;
+            }
+            Err(_) => transcript.unavailable = true,
+        }
+        transcript.reader = Some(reader);
+        transcript
+    }
+
+    fn latest(&mut self, index: u64) -> Result<Option<Step>> {
+        let Some(offset) = self
+            .offsets
+            .get(&index)
+            .and_then(|offsets| offsets.last())
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let reader = self.reader.as_mut().ok_or_else(changed)?;
+        read_step(reader, &self.path, index, offset).map(Some)
+    }
+
+    fn visit(&mut self, index: u64, visit: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        if let Some(offsets) = self.offsets.get(&index) {
+            let reader = self.reader.as_mut().ok_or_else(changed)?;
+            for offset in offsets.iter().rev() {
+                visit(read_step(reader, &self.path, index, *offset)?)?;
+            }
+        }
+        Ok(())
     }
 
     fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> {
@@ -395,6 +456,25 @@ impl Transcript {
     }
 }
 
+fn changed() -> Error {
+    Error::InvalidArgument("Antigravity transcript changed during parsing".into())
+}
+
+fn read_step(reader: &mut BufReader<File>, path: &Path, index: u64, offset: u64) -> Result<Step> {
+    let mut bytes = Vec::new();
+    reader
+        .seek(SeekFrom::Start(offset))
+        .and_then(|_| reader.read_until(b'\n', &mut bytes))
+        .map_err(|source| io(path, source))?;
+    let step = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| Step::deserialize(value).ok())
+        .and_then(normalize)
+        .filter(|step| step.index == index)
+        .ok_or_else(changed)?;
+    Ok(step)
+}
+
 pub(super) struct Logs {
     full: Transcript,
     compact: Transcript,
@@ -407,22 +487,35 @@ pub(super) enum LogKind {
 }
 
 impl Logs {
-    pub(super) fn read(logs: &Path, now_ms: Timestamp) -> Self {
+    pub(super) fn read(deps: &super::Dependencies, now_ms: Timestamp) -> Self {
+        let read = |name| {
+            deps.transcript
+                .as_deref()
+                .and_then(Path::parent)
+                .map_or_else(
+                    || Transcript::empty(Path::new("")),
+                    |dir| Transcript::read(&dir.join(name), &deps.local, now_ms),
+                )
+        };
         Self {
-            full: Transcript::read(&logs.join("transcript_full.jsonl"), now_ms),
-            compact: Transcript::read(&logs.join("transcript.jsonl"), now_ms),
+            full: read("transcript_full.jsonl"),
+            compact: read("transcript.jsonl"),
         }
     }
 
-    pub(super) fn candidates(&self, index: u64) -> impl Iterator<Item = (&Step, LogKind)> {
+    pub(super) const fn malformed(&self) -> u64 {
+        self.full.malformed + self.compact.malformed
+    }
+
+    pub(super) fn visit_candidates(
+        &mut self,
+        index: u64,
+        visit: &mut dyn FnMut(Step, LogKind) -> Result<()>,
+    ) -> Result<()> {
         self.full
-            .candidates(index)
-            .map(|step| (step, LogKind::Full))
-            .chain(
-                self.compact
-                    .candidates(index)
-                    .map(|step| (step, LogKind::Compact)),
-            )
+            .visit(index, &mut |step| visit(step, LogKind::Full))?;
+        self.compact
+            .visit(index, &mut |step| visit(step, LogKind::Compact))
     }
 
     pub(super) fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> + '_ {
@@ -434,6 +527,55 @@ impl Logs {
             || self.compact.recheck
             || self.full.unavailable
             || self.compact.unavailable
+    }
+
+    pub(super) fn legacy(
+        &mut self,
+        expected: Option<u64>,
+        visit: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<bool> {
+        let indices: BTreeSet<_> = self
+            .full
+            .offsets
+            .keys()
+            .chain(self.compact.offsets.keys())
+            .copied()
+            .collect();
+        let mut complete = expected.is_some_and(|count| count == indices.len() as u64)
+            && self
+                .full
+                .offsets
+                .values()
+                .chain(self.compact.offsets.values())
+                .all(|versions| versions.len() == 1);
+        for index in indices {
+            if expected.is_some_and(|count| index >= count) {
+                complete = false;
+                continue;
+            }
+            let full = self.full.latest(index)?;
+            let compact = self.compact.latest(index)?;
+            let selected = match (full, compact) {
+                (Some(full), Some(compact)) => {
+                    let agrees = full.same_version(&compact);
+                    complete &= agrees;
+                    if full.truncated() && !compact.truncated() && agrees {
+                        compact
+                    } else {
+                        full
+                    }
+                }
+                (Some(full), None) => full,
+                (None, Some(compact)) => compact,
+                (None, None) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            complete &= !selected.truncated();
+            visit(selected)?;
+        }
+        Ok(complete)
     }
 }
 
@@ -464,7 +606,10 @@ mod tests {
         let wrapped = step(
             "<USER_REQUEST>Hello</USER_REQUEST>\n<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>",
         );
-        assert_eq!(wrapped.user_match("Hello"), Some(UserMatch::Wrapped));
+        assert_eq!(
+            wrapped.user_match("Hello"),
+            Some(UserMatch::Wrapped("Hello".into()))
+        );
         assert_eq!(wrapped.user_match("Other"), None);
         assert_eq!(
             step("<USER_REQUEST> Hello </USER_REQUEST>").user_match("Hello"),
@@ -473,7 +618,7 @@ mod tests {
         assert_eq!(step("Hello\n").user_match("Hello"), Some(UserMatch::Bare));
         assert_eq!(
             step("note\n<USER_REQUEST>Hello</USER_REQUEST>").user_match("Hello"),
-            Some(UserMatch::Wrapped)
+            Some(UserMatch::Wrapped("Hello".into()))
         );
     }
 }

@@ -1,8 +1,9 @@
 use super::{
-    Discovery, DiscoveryLookup, ParseObserver, ParseOptions, ParsedSession, RawSession, Source,
+    Discovery, DiscoveryLookup, Inventory, ParseObserver, ParseOptions, ParsedSession, RawSession,
+    Source,
     jsonl::{self, FileReader},
 };
-use crate::{Agent, DiscoveryContext, Entry, Result};
+use crate::{Agent, DiscoveryContext, Entry, Result, SessionKey};
 use std::path::Path;
 
 pub struct Pi(FileReader);
@@ -24,6 +25,14 @@ impl Source for Pi {
     ) -> Result<Discovery> {
         self.0.discover_with(ctx, lookup)
     }
+    fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        key: Option<&SessionKey>,
+    ) -> Result<Inventory> {
+        self.0.inventory(ctx, lookup, key)
+    }
     fn parse(
         &self,
         raw: &RawSession,
@@ -37,6 +46,6 @@ impl Source for Pi {
         jsonl::transcript(raw)
     }
     fn drifted(&self, raw: &RawSession) -> bool {
-        jsonl::drifted(raw)
+        self.0.drifted(raw)
     }
 }

@@ -1,6 +1,7 @@
 //! Readers for each agent's native session store.
 
 pub mod antigravity;
+mod append;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -13,9 +14,21 @@ pub mod sqlite;
 mod state;
 pub(crate) mod value;
 
+pub use append::{AppendObserver, AppendState, PREFIX_CHUNK, PrefixCheck};
 pub use state::*;
 
-use crate::{Agent, DiscoveryContext, Entry, EntryOrigin, Kind, Result, Session, TitleOrigin};
+use crate::{
+    Agent, DiscoveryContext, Entry, EntryOrigin, Error, Kind, Result, Session, SessionKey,
+    TitleOrigin,
+};
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -56,6 +69,31 @@ pub trait Source: Send + Sync {
         ctx: &DiscoveryContext,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> Result<Discovery>;
+    /// Discover with a separate report of intentional omissions.
+    fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        _key: Option<&SessionKey>,
+    ) -> Result<Inventory> {
+        if !ctx.exclusions().is_empty() {
+            return Err(Error::InvalidArgument(
+                "source does not implement exclusions".into(),
+            ));
+        }
+        Ok(Inventory {
+            discovery: self.discover_with(ctx, lookup)?,
+            matches: crate::ExclusionMatches::default(),
+        })
+    }
+
+    /// Find a candidate, falling back to full discovery for sources without targeted lookup.
+    fn locate(&self, ctx: &DiscoveryContext, key: &SessionKey) -> Result<Discovery> {
+        Ok(self
+            .inventory(ctx, None, Some(key))?
+            .into_discovery(self.agent()))
+    }
+
     fn parse(
         &self,
         raw: &RawSession,
@@ -112,10 +150,13 @@ fn registry_at(ctx: &DiscoveryContext, staging: Option<&Path>) -> Vec<Box<dyn So
         || cursor::Cursor::new(ctx),
         |path| cursor::Cursor::with_staging(ctx, path),
     );
-    let devin = staging.map_or_else(|| devin::Devin::new(ctx), devin::Devin::with_staging);
+    let devin = staging.map_or_else(
+        || devin::Devin::new(ctx),
+        |path| devin::Devin::with_staging(ctx, path),
+    );
     let opencode = staging.map_or_else(
         || opencode::Opencode::new(ctx),
-        opencode::Opencode::with_staging,
+        |path| opencode::Opencode::with_staging(ctx, path),
     );
     vec![
         Box::new(antigravity),

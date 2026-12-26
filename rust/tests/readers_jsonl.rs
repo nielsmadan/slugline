@@ -4,8 +4,9 @@ use slugline::{
     Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Kind, Result, Searchable,
     TitleOrigin, resolve_roots,
     sources::{
-        Discovery, DiscoveryLookup, KnownSource, ParseObserver, ParseOptions, ParsedSession,
-        RawSession, ResumeGuard, Source, fingerprint_paths, jsonl, registry, source_for,
+        AppendObserver, AppendState, Discovery, DiscoveryLookup, KnownSource, PREFIX_CHUNK,
+        ParseObserver, ParseOptions, ParsedSession, PrefixCheck, RawSession, ResumeGuard, Source,
+        fingerprint_paths, jsonl, registry, source_for,
     },
 };
 use std::{
@@ -1678,4 +1679,276 @@ fn readers_classify_tool_results_duplicates_and_mixed_entries() {
             "{agent}"
         );
     }
+}
+
+fn checkpoint(
+    source: &dyn Source,
+    raw: &RawSession,
+    previous: Option<(&AppendState, PrefixCheck)>,
+) -> (ParsedSession, Vec<Entry>, AppendState) {
+    let mut observer = previous.map_or_else(AppendObserver::default, |(state, check)| {
+        AppendObserver::resume(state, check)
+    });
+    let options = previous.map_or_else(ParseOptions::default, |(state, _)| state.options());
+    let (result, entries) = collect_with(source, raw, &options, Some(&mut observer));
+    let parsed = result.unwrap();
+    let state = observer.finish(&parsed).unwrap();
+    (parsed, entries, state)
+}
+
+#[test]
+fn append_torn_records_round_trip_from_the_last_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.claude_projects.join("project/session.jsonl");
+    write(
+        &path,
+        r#"{"type":"user","sessionId":"a","message":"first"}"#,
+    );
+    let (source, raw) = only(Agent::Claude, &ctx);
+    let (first, initial, mut state) = checkpoint(source.as_ref(), &raw, None);
+    assert!(first.torn);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(state.options(), ParseOptions::default());
+    assert_eq!(state.session.title, None);
+    for addition in [
+        "\ninvalid\n{\"type\":\"user\",",
+        "\"message\":\"second\"}",
+        "\n",
+    ] {
+        append(&path, addition);
+        let saved: AppendState = serde_json::from_value(json!(state)).unwrap();
+        let (parsed, entries, next) =
+            checkpoint(source.as_ref(), &raw, Some((&saved, PrefixCheck::Whole)));
+        let (cold, all, expected) = checkpoint(source.as_ref(), &raw, None);
+        assert_eq!(parsed, cold);
+        assert_eq!(next, expected);
+        assert_eq!(entries, all[usize::try_from(saved.entries).unwrap()..]);
+        assert_eq!(next.malformed, 1);
+        state = next;
+    }
+    assert_eq!(state.entries, 2);
+}
+
+#[test]
+fn append_skips_a_boundary_that_depends_on_a_torn_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.pi_sessions.join("s.jsonl");
+    let prefix = lines(&[json!({"type":"message","message":{"role":"user","content":"first"}})]);
+    let torn = json!({"type":"session","id":"s","parentSessionId":"old","isSubagent":true});
+    write(&path, &format!("{prefix}{torn}"));
+    let (source, raw) = only(Agent::Pi, &ctx);
+    for emit_torn in [true, false] {
+        let options = ParseOptions {
+            emit_torn,
+            ..ParseOptions::default()
+        };
+        let mut observer = AppendObserver::default();
+        let (parsed, entries) = collect_with(source.as_ref(), &raw, &options, Some(&mut observer));
+        let parsed = parsed.unwrap();
+        assert!(parsed.torn);
+        assert_eq!(parsed.session.parent.as_ref().unwrap().id, "old");
+        assert_eq!(entries[0].origin, EntryOrigin::Subagent);
+        assert_eq!(parsed.consumed, Some(prefix.len() as u64));
+        assert_eq!(parsed.boundary_entries, Some(1));
+        assert_eq!(parsed.boundary_session, None);
+        assert_eq!(observer.finish(&parsed), None);
+    }
+
+    let replacement = json!({"type":"session","id":"s","parentSessionId":"new"});
+    write(&path, &format!("{prefix}{replacement}\n"));
+    let (cold, entries, state) = checkpoint(source.as_ref(), &raw, None);
+    assert_eq!(cold.session.parent.as_ref().unwrap().id, "new");
+    assert_eq!(entries[0].origin, EntryOrigin::Human);
+    assert_eq!(state.session, cold.session);
+}
+
+#[test]
+fn append_rejects_a_header_that_first_appears_after_the_saved_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.pi_sessions.join("s.jsonl");
+    write(
+        &path,
+        &lines(&[json!({"type":"message","message":{"role":"user","content":"first"}})]),
+    );
+    let (source, raw) = only(Agent::Pi, &ctx);
+    let (first, entries, state) = checkpoint(source.as_ref(), &raw, None);
+    assert_eq!(first.session.parent, None);
+    assert_eq!(entries[0].origin, EntryOrigin::Human);
+
+    append(
+        &path,
+        &lines(&[
+            json!({"type":"session","id":"s","parentSessionId":"parent","isSubagent":true}),
+            json!({"type":"message","message":{"role":"user","content":"second"}}),
+        ]),
+    );
+    let (cold, entries) = parse(source.as_ref(), &raw);
+    assert_eq!(cold.session.key, first.session.key);
+    assert_eq!(cold.session.parent.unwrap().id, "parent");
+    assert_eq!(entries[0].origin, EntryOrigin::Subagent);
+    assert_eq!(entries[1].text, "second");
+    for check in [PrefixCheck::Whole, PrefixCheck::Ends] {
+        let mut observer = AppendObserver::resume(&state, check);
+        let (result, emitted) =
+            collect_with(source.as_ref(), &raw, &state.options(), Some(&mut observer));
+        assert!(matches!(result, Err(Error::ResumeRejected)), "{result:?}");
+        assert_eq!(emitted, []);
+    }
+}
+
+#[test]
+fn append_rejects_mismatched_options_counters_and_dependencies_before_emitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.droid_sessions.join("project/session.jsonl");
+    write(&path, &fixture(Agent::Droid));
+    let (source, raw) = only(Agent::Droid, &ctx);
+    let (_, _, state) = checkpoint(source.as_ref(), &raw, None);
+    append(&path, &fixture(Agent::Droid));
+    let reject = |saved: &AppendState, options: ParseOptions| {
+        let mut observer = AppendObserver::resume(saved, PrefixCheck::Whole);
+        let (result, entries) = collect_with(source.as_ref(), &raw, &options, Some(&mut observer));
+        assert!(matches!(result, Err(Error::ResumeRejected)), "{result:?}");
+        assert_eq!(entries, []);
+    };
+    let mut mismatch = state.options();
+    mismatch.start_index += 1;
+    reject(&state, mismatch);
+    reject(
+        &state,
+        ParseOptions {
+            guard: None,
+            ..state.options()
+        },
+    );
+    for invalid in [
+        AppendState {
+            lines: state.lines + 1,
+            ..state.clone()
+        },
+        AppendState {
+            malformed: u64::MAX,
+            ..state.clone()
+        },
+        AppendState {
+            entries: u64::MAX,
+            ..state.clone()
+        },
+        AppendState {
+            chunks: vec![],
+            ..state.clone()
+        },
+        AppendState {
+            consumed: u64::MAX,
+            ..state.clone()
+        },
+    ] {
+        reject(&invalid, invalid.options());
+        assert_eq!(invalid.checked_bytes(PrefixCheck::Whole), invalid.consumed);
+        assert!(invalid.checked_bytes(PrefixCheck::Ends) <= 3 * PREFIX_CHUNK);
+    }
+    let mut observer = AppendObserver::resume(&state, PrefixCheck::Whole);
+    let err = source
+        .parse(&raw, &state.options(), Some(&mut observer), &mut |_| {
+            Err(Error::Callback("stop".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Callback(message) if message.to_string() == "stop"));
+    let settings = path.with_extension("settings.json");
+    write(&settings, "{}");
+    reject(&state, state.options());
+    fs::remove_file(settings).unwrap();
+    let replacement = path.with_extension("copy");
+    fs::copy(&path, &replacement).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    reject(&state, state.options());
+}
+
+#[test]
+fn append_verifies_overlapping_tail_chunks_and_retains_skipped_digests() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.pi_sessions.join("session.jsonl");
+    let mut text = fixture(Agent::Pi);
+    text.push_str(&" ".repeat(usize::try_from(4 * PREFIX_CHUNK).unwrap() - text.len() - 1));
+    text.push('\n');
+    write(&path, &text);
+    let (source, raw) = only(Agent::Pi, &ctx);
+    let read = |previous| checkpoint(source.as_ref(), &raw, previous);
+    let (_, _, aligned) = read(None);
+    assert_eq!(aligned.checked_bytes(PrefixCheck::Ends), 2 * PREFIX_CHUNK);
+    append(&path, "   \n");
+    let (_, _, partial) = read(Some((&aligned, PrefixCheck::Ends)));
+    assert_eq!(
+        partial.checked_bytes(PrefixCheck::Ends),
+        2 * PREFIX_CHUNK + 4
+    );
+    assert!(partial.spot_checked);
+    append(&path, &fixture(Agent::Pi));
+    let (_, _, grown) = read(Some((&partial, PrefixCheck::Ends)));
+    assert!(grown.spot_checked);
+    assert_eq!(read(Some((&grown, PrefixCheck::Whole))).2, read(None).2);
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let verify = |state: &AppendState, check| {
+        let mut observer = AppendObserver::resume(state, check);
+        let (result, entries) =
+            collect_with(source.as_ref(), &raw, &state.options(), Some(&mut observer));
+        if result.is_err() {
+            assert_eq!(entries, []);
+        }
+        result
+    };
+    for offset in [PREFIX_CHUNK - 1, 3 * PREFIX_CHUNK, 4 * PREFIX_CHUNK] {
+        file.write_all_at(b"\t", offset).unwrap();
+        assert!(matches!(
+            verify(&partial, PrefixCheck::Ends),
+            Err(Error::ResumeRejected)
+        ));
+        file.write_all_at(b" ", offset).unwrap();
+    }
+    file.write_all_at(b"\t", 2 * PREFIX_CHUNK).unwrap();
+    let (_, _, resumed) = read(Some((&partial, PrefixCheck::Ends)));
+    assert!(matches!(
+        verify(&resumed, PrefixCheck::Whole),
+        Err(Error::ResumeRejected)
+    ));
+}
+
+#[test]
+fn append_looks_up_codex_names_again_after_an_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    write(
+        &ctx.roots.codex_sessions.join("session.jsonl"),
+        &fixture(Agent::Codex),
+    );
+    let names = &ctx.roots.codex_session_index;
+    write(
+        names,
+        "{\"id\":\"codex-canonical\",\"thread_name\":\"Named\"}\n",
+    );
+    let (source, raw) = only(Agent::Codex, &ctx);
+    let (first, _, state) = checkpoint(source.as_ref(), &raw, None);
+    assert_eq!(first.session.title.as_deref(), Some("Named"));
+    assert_eq!(state.session.title_origin, Some(TitleOrigin::Derived));
+    fs::remove_file(names).unwrap();
+    fs::create_dir(names).unwrap();
+    let (failed, _, again) = checkpoint(source.as_ref(), &raw, Some((&state, PrefixCheck::Whole)));
+    assert!(!failed.complete && failed.recheck);
+    assert_eq!(failed.session, state.session);
+    assert_eq!(again, state);
+    fs::remove_dir(names).unwrap();
+    write(
+        names,
+        "{\"id\":\"codex-canonical\",\"thread_name\":\"Recovered\"}\n",
+    );
+    let (recovered, _, next) =
+        checkpoint(source.as_ref(), &raw, Some((&again, PrefixCheck::Whole)));
+    assert!(recovered.complete);
+    assert_eq!(recovered.session.title.as_deref(), Some("Recovered"));
+    assert_eq!(next, state);
 }

@@ -1,0 +1,1527 @@
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use slugline::{
+    Agent, DiscoveryContext, Error, Exclusions, SessionKey, TailCursor, read_from_offset,
+    read_from_offset_in, read_raw, resolve_roots,
+    sources::{
+        AppendObserver, AppendState, Discovery, ParseOptions, ParsedSession, PrefixCheck,
+        RawSession, Source, source_for,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+};
+
+const AGENT: Agent = Agent::Antigravity;
+const STEP: &str = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-08-10T10:00:00Z\",\"content\":\"visible prompt\"}\n";
+
+fn key(id: &str) -> SessionKey {
+    SessionKey {
+        agent: AGENT,
+        id: id.into(),
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn fixture(dir: &Path) -> (DiscoveryContext, Connection) {
+    let ctx =
+        DiscoveryContext::new(resolve_roots(dir, &BTreeMap::new()).unwrap(), 0).with_indexing();
+    let root = &ctx.roots.antigravity_data;
+    fs::create_dir_all(root).unwrap();
+    let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,step_count INTEGER,workspace_uris TEXT,last_modified_time TEXT);
+    INSERT INTO conversation_summaries VALUES ('parent','Parent',0,'[\"file:///project%20dir\"]',NULL),('child','',1,'','2099-01-01 01:00:00.123+01:00'),('missing','Missing',1,NULL,NULL);
+    CREATE TABLE conversation_parents(conversation_id TEXT,parent_id TEXT);
+    INSERT INTO conversation_parents VALUES('child','parent');
+    CREATE TABLE conversations_fts(conversation_id TEXT,chunk_index INTEGER,title TEXT,archived INTEGER,workspace TEXT);
+    INSERT INTO conversations_fts VALUES ('child',-1,'FTS title',1,NULL);").unwrap();
+    (ctx, db)
+}
+
+fn find<'a>(found: &'a Discovery, id: &str) -> &'a RawSession {
+    found
+        .sessions
+        .iter()
+        .find(|raw| raw.key == key(id))
+        .unwrap()
+}
+
+fn exclude(ctx: &DiscoveryContext, paths: impl IntoIterator<Item = PathBuf>) -> DiscoveryContext {
+    ctx.clone()
+        .with_exclusions(Exclusions::new(BTreeSet::new(), paths).unwrap())
+}
+
+fn log(root: &Path) -> PathBuf {
+    root.join("brain/child/.system_generated/logs/transcript_full.jsonl")
+}
+
+fn native(root: &Path, id: &str) {
+    let path = root.join("conversations").join(format!("{id}.db"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+            INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+        )
+        .unwrap();
+}
+
+fn parse(source: &dyn Source, raw: &RawSession) -> ParsedSession {
+    source
+        .parse(raw, &ParseOptions::default(), None, &mut |_| Ok(()))
+        .unwrap()
+}
+
+#[test]
+fn summary_inventory_and_targeted_metadata_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    assert!(found.complete_agents.contains(&AGENT));
+    assert_eq!(found.sessions.len(), 3);
+    let parent = find(&found, "parent");
+    assert!(
+        parent
+            .source
+            .ends_with("conversation_summaries.db#session=parent")
+    );
+    assert!(read_raw(&ctx, parent).unwrap().complete);
+    assert!(!read_raw(&ctx, find(&found, "missing")).unwrap().complete);
+    write(&log(root), STEP);
+    write(&root.join("conversations/child.pb"), "opaque");
+    write(&root.join("conversations/bad id.db"), "bad");
+    write(&root.join("annotations/child.pbtxt"), "archived:false");
+    let located = source.locate(&ctx, &key("child")).unwrap();
+    assert_eq!(located.diagnostics, []);
+    assert_eq!(located.sessions.len(), 1);
+    let raw = find(&located, "child");
+    assert!(raw.source.ends_with("child.pb"));
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.session.title.as_deref(), Some("FTS title"));
+    assert_eq!(read.session.parent, Some(key("parent")));
+    assert_eq!(read.session.cwd.as_deref(), Some(Path::new("/project dir")));
+    assert!(!read.session.archived);
+    assert_eq!(read.session.source_updated_at, Some(4_070_908_800_123));
+    assert!(read.entries[0].automated);
+    assert_eq!(read.next_offset, None);
+    db.execute(
+        "INSERT INTO conversations_fts VALUES ('child',-1,'New',1,'/new')",
+        [],
+    )
+    .unwrap();
+    let updated = source.discover(&ctx).unwrap();
+    let read = read_raw(&ctx, find(&updated, "child")).unwrap();
+    assert_eq!(read.session.title.as_deref(), Some("New"));
+    assert_eq!(read.session.cwd.as_deref(), Some(Path::new("/new")));
+    assert_eq!(read.diagnostics[0].code, "malformed_metadata");
+}
+
+#[test]
+fn local_companions_hide_live_archived_and_offset_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    write(&path, STEP);
+    write(
+        &ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join("antigravity/child.jsonl"),
+        STEP,
+    );
+    let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    let mut stale = find(&found, "child").clone();
+    stale.dependencies.truncate(1);
+    for hidden in [
+        "annotations/child.pbtxt",
+        "brain/child/.system_generated/logs/transcript.jsonl",
+        "brain/child/.system_generated/logs/transcript_full.jsonl",
+        "conversations/child.pb",
+        "conversations/child.db-wal",
+        "conversations/child.db-shm",
+        "conversations/child.db-journal",
+    ] {
+        let guarded = exclude(&ctx, [root.join(hidden)]);
+        let source = source_for(&guarded, AGENT).unwrap();
+        let inventory = source.inventory(&guarded, None, None).unwrap();
+        assert_eq!(&inventory.matches.entries, guarded.exclusions());
+        assert_eq!(
+            inventory
+                .discovery
+                .sessions
+                .iter()
+                .map(|r| &r.key.id)
+                .collect::<Vec<_>>(),
+            ["missing", "parent"]
+        );
+        assert!(inventory.discovery.complete_agents.contains(&AGENT));
+        assert!(
+            source
+                .locate(&guarded, &key("child"))
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        assert!(matches!(
+            read_raw(&guarded, &stale),
+            Err(Error::Excluded(_))
+        ));
+        assert!(source.drifted(&stale));
+        assert_eq!(source.transcript(&stale), None);
+        assert!(matches!(
+            read_from_offset_in(&guarded, AGENT, &path, &TailCursor::from_offset(0), None),
+            Err(Error::Excluded(_))
+        ));
+    }
+}
+
+#[test]
+fn hidden_shared_files_are_optional_and_hidden_parents_supply_no_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    write(&path, STEP);
+    let history = root.join("history.jsonl");
+    let cache = root.join("cache/last_conversations.json");
+    write(
+        &history,
+        "{\"conversationId\":\"parent\",\"workspace\":\"/private\"}\n",
+    );
+    write(&cache, "{\"/cached\":\"parent\"}");
+    db.execute(
+        "UPDATE conversation_summaries SET title=X'FF' WHERE conversation_id='parent'",
+        [],
+    )
+    .unwrap();
+    let guarded = exclude(&ctx, [root.join("annotations/parent.pbtxt")]);
+    let found = source_for(&guarded, AGENT)
+        .unwrap()
+        .discover(&guarded)
+        .unwrap();
+    let read = read_raw(&guarded, find(&found, "child")).unwrap();
+    assert_eq!(read.session.parent, None);
+    assert_eq!(read.session.cwd, None);
+    assert_eq!(read.session.title.as_deref(), Some("FTS title"));
+    let unguarded = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    write(
+        &history,
+        "{\"conversationId\":\"child\",\"workspace\":\"/hidden\"}\n",
+    );
+    write(&cache, "{\"/public\":\"child\"}");
+    let guarded = exclude(
+        &ctx,
+        [root.join("conversation_summaries.db-shm"), history.clone()],
+    );
+    let source = source_for(&guarded, AGENT).unwrap();
+    let found = source.inventory(&guarded, None, None).unwrap();
+    assert_eq!(found.discovery.sessions.len(), 1);
+    assert!(found.discovery.complete_agents.contains(&AGENT));
+    assert_eq!(&found.matches.entries, guarded.exclusions());
+    let raw = find(&found.discovery, "child");
+    assert!(!raw.dependencies.contains(&history));
+    assert!(
+        !raw.dependencies
+            .contains(&root.join("conversation_summaries.db"))
+    );
+    assert!(raw.dependencies.contains(&cache));
+    let read = read_raw(&guarded, raw).unwrap();
+    assert_eq!(read.session.title.as_deref(), Some("visible prompt"));
+    assert_eq!(read.session.cwd.as_deref(), Some(Path::new("/public")));
+    assert!(matches!(
+        read_raw(&guarded, find(&unguarded, "child")),
+        Err(Error::Excluded(_))
+    ));
+    let tail =
+        read_from_offset_in(&guarded, AGENT, &path, &TailCursor::from_offset(0), None).unwrap();
+    assert_eq!(tail.entries[0].text, "visible prompt");
+}
+
+#[test]
+fn strict_reuse_and_drift_are_scoped_to_resolved_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    write(&root.join("conversations/child.db"), "corrupt");
+    let source = source_for(&ctx, AGENT).unwrap();
+    let first = source.discover(&ctx).unwrap();
+    let raw = find(&first, "child");
+    assert!(raw.source.ends_with("child.db"));
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.entries[0].text, "visible prompt");
+    assert_eq!(read.diagnostics[0].code, "source_unavailable");
+    db.execute(
+        "UPDATE conversation_summaries SET title='renamed' WHERE conversation_id='missing'",
+        [],
+    )
+    .unwrap();
+    let second = source.discover(&ctx).unwrap();
+    assert_eq!(raw.fingerprint, find(&second, "child").fingerprint);
+    assert_ne!(
+        find(&first, "missing").fingerprint,
+        find(&second, "missing").fingerprint
+    );
+    assert!(!source.drifted(raw));
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"child\",\"workspace\":\"/override\"}\n",
+    );
+    assert!(source.drifted(raw));
+    let mut emitted = 0;
+    assert!(
+        source
+            .parse(raw, &ParseOptions::default(), None, &mut |_| {
+                emitted += 1;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(emitted, 0);
+    let third = source.discover(&ctx).unwrap();
+    let raw = find(&third, "child");
+    assert_eq!(
+        read_raw(&ctx, raw).unwrap().session.cwd.as_deref(),
+        Some(Path::new("/override"))
+    );
+    let result = source.parse(raw, &ParseOptions::default(), None, &mut |_| {
+        write(&log(root).with_file_name("transcript.jsonl"), STEP);
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn full_discovery_reuses_metadata_until_the_shared_revision_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let staging = tempfile::tempdir().unwrap();
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = slugline::sources::source_for_in(&ctx, AGENT, staging.path()).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let raw = find(&found, "parent");
+    assert!(raw.snapshot.is_none());
+    let target = source.locate(&ctx, &key("child")).unwrap();
+    assert_eq!(target.sessions.len(), 1);
+    staging.close().unwrap();
+    assert!(!source.drifted(raw));
+    let read = source
+        .parse(raw, &ParseOptions::default(), None, &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(read.session.title.as_deref(), Some("Parent"));
+    db.execute(
+        "UPDATE conversation_summaries SET title='New' WHERE conversation_id='parent'",
+        [],
+    )
+    .unwrap();
+    assert!(source.drifted(raw));
+    assert!(
+        source
+            .parse(raw, &ParseOptions::default(), None, &mut |_| Ok(()))
+            .is_err()
+    );
+}
+
+#[test]
+fn guarded_catalog_rechecks_a_previously_hidden_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    db.execute_batch(
+        "UPDATE conversation_summaries SET workspace_uris=NULL;
+         INSERT INTO conversation_parents VALUES('parent','missing');",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"missing\",\"workspace\":\"/inherited\"}\n",
+    );
+    let hidden = dir.path().join("private");
+    let alias = root.join("annotations/missing.pbtxt");
+    write(&hidden, "");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    symlink(&hidden, &alias).unwrap();
+    let ctx = exclude(&ctx, [hidden]);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let old = find(&found, "child");
+    assert_eq!(parse(source.as_ref(), old).session.cwd, None);
+    fs::remove_file(alias).unwrap();
+    let target = source.locate(&ctx, &key("child")).unwrap();
+    let current = find(&target, "child");
+    assert!(source.drifted(old));
+    assert_eq!(
+        parse(source.as_ref(), current).session.cwd.as_deref(),
+        Some(Path::new("/inherited"))
+    );
+}
+
+#[test]
+fn guarded_default_discovery_drops_optional_metadata_and_rejects_stale_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, _db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"child\",\"workspace\":\"/private\"}\n",
+    );
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let stale = find(&found, "child");
+    assert!(stale.snapshot.is_some());
+    let guarded = exclude(
+        &ctx,
+        [
+            root.join("history.jsonl"),
+            root.join("conversation_summaries.db-wal"),
+        ],
+    );
+    let reader = source_for(&guarded, AGENT).unwrap();
+    assert!(reader.discover(&ctx).is_err());
+    assert!(matches!(read_raw(&guarded, stale), Err(Error::Excluded(_))));
+    let found = reader.discover(&guarded).unwrap();
+    assert!(found.complete_agents.contains(&AGENT));
+    let raw = find(&found, "child");
+    assert!(raw.snapshot.is_none());
+    let read = read_raw(&guarded, raw).unwrap();
+    assert_eq!(read.session.cwd, None);
+    assert_eq!(read.entries[0].text, "visible prompt");
+    assert_eq!(read.next_offset, Some(STEP.len() as u64));
+}
+
+#[test]
+fn targeted_exclusion_returns_before_listing_other_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    write(ctx.roots.archive.as_ref().unwrap(), "invalid archive");
+    write(&root.join("brain"), "invalid brain");
+    let exclusions = Exclusions::new(
+        BTreeSet::from([key("child")]),
+        [root.join("annotations/child.pbtxt")],
+    )
+    .unwrap();
+    let ctx = ctx.with_exclusions(exclusions);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let result = source.inventory(&ctx, None, Some(&key("child"))).unwrap();
+    assert_eq!(result.discovery.diagnostics, []);
+    assert!(result.discovery.complete_agents.contains(&AGENT));
+    assert_eq!(&result.matches.entries, ctx.exclusions());
+    assert!(result.discovery.sessions.is_empty());
+}
+
+#[test]
+fn guarded_resumes_rebuild_shared_metadata_from_visible_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    let history = root.join("history.jsonl");
+    db.execute(
+        "UPDATE conversation_summaries SET title='Private title' WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    write(
+        &history,
+        "{\"conversationId\":\"child\",\"workspace\":\"/private\"}\n",
+    );
+    write(&path, STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let seed = read_raw(&ctx, find(&found, "child")).unwrap().session;
+    assert_eq!(seed.title.as_deref(), Some("Private title"));
+    assert_eq!(seed.cwd.as_deref(), Some(Path::new("/private")));
+    assert!(seed.archived);
+    let next = STEP.replace("visible prompt", "public tail");
+    write(&path, &format!("{STEP}{next}"));
+    let guarded = exclude(&ctx, [root.join("conversation_summaries.db-wal"), history]);
+    let cursor = TailCursor::from_offset(STEP.len() as u64);
+    let tail = read_from_offset_in(&guarded, AGENT, &path, &cursor, Some(&seed)).unwrap();
+    assert_eq!(tail.session.title.as_deref(), Some("public tail"));
+    assert_eq!(tail.session.cwd, None);
+    assert!(!tail.session.archived);
+    let source = source_for(&guarded, AGENT).unwrap();
+    let found = source.locate(&guarded, &key("child")).unwrap();
+    let options = ParseOptions {
+        start_offset: cursor.offset,
+        start_index: 1,
+        start_line: 1,
+        seed_session: Some(seed),
+        ..ParseOptions::default()
+    };
+    let resumed = source
+        .parse(find(&found, "child"), &options, None, &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(resumed.session, tail.session);
+    assert_eq!(
+        resumed.session.started_at,
+        options.seed_session.unwrap().started_at
+    );
+}
+
+#[test]
+fn guarded_reads_reject_changed_metadata_before_emission() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    let ctx = exclude(&ctx, [root.join("history.jsonl")]);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let raw = find(&found, "child");
+    db.execute(
+        "UPDATE conversation_summaries SET title='Changed title' WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    assert!(source.drifted(raw));
+    let result = source.parse(raw, &ParseOptions::default(), None, &mut |_| {
+        panic!("stale entry")
+    });
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    let fresh = source.locate(&ctx, &key("child")).unwrap();
+    assert_eq!(
+        parse(source.as_ref(), find(&fresh, "child"))
+            .session
+            .title
+            .as_deref(),
+        Some("Changed title")
+    );
+}
+
+#[test]
+fn damaged_supplement_keeps_base_rows_and_independent_fts_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    db.execute_batch(
+        "DROP TABLE conversation_parents;
+        CREATE TABLE conversation_parents(conversation_id TEXT);
+        INSERT INTO conversation_parents VALUES('child');",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    native(root, "missing");
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.discover(&ctx).unwrap();
+    assert_eq!(all.sessions.len(), 3);
+    assert_eq!(all.advisories.len(), 1);
+    assert_eq!(all.advisories[0].code, "malformed_metadata");
+    assert_eq!(
+        all.advisories[0].message,
+        "Antigravity supplemental summary metadata could not be fully decoded"
+    );
+    for (id, title) in [
+        ("parent", "Parent"),
+        ("child", "FTS title"),
+        ("missing", "Missing"),
+    ] {
+        let target = source.locate(&ctx, &key(id)).unwrap();
+        assert_eq!(target.advisories, all.advisories);
+        let raw = find(&target, id);
+        assert_eq!(raw.fingerprint, find(&all, id).fingerprint);
+        let read = read_raw(&ctx, raw).unwrap();
+        assert_eq!(read.session.title.as_deref(), Some(title));
+        assert!(read.complete);
+    }
+}
+
+#[test]
+fn targeted_lookup_distinguishes_unreadable_inventory_from_a_missing_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let source = source_for(&ctx, AGENT).unwrap();
+    let lookup = || source.locate(&ctx, &key("unknown")).unwrap();
+    let missing = lookup();
+    assert_eq!(missing.sessions.len(), 0);
+    assert_eq!(missing.diagnostics, []);
+    assert!(missing.complete_agents.contains(&AGENT));
+    db.execute_batch(
+        "DROP TABLE conversation_summaries; CREATE TABLE conversation_summaries(title TEXT);",
+    )
+    .unwrap();
+    let malformed = lookup();
+    assert_eq!(malformed.diagnostics[0].code, "malformed_metadata");
+    assert_eq!(malformed.complete_agents, BTreeSet::new());
+    drop(db);
+    write(
+        &ctx.roots.antigravity_data.join("conversation_summaries.db"),
+        "invalid SQLite",
+    );
+    let corrupt = lookup();
+    assert_eq!(corrupt.diagnostics[0].code, "metadata_unavailable");
+    assert_eq!(corrupt.complete_agents, BTreeSet::new());
+}
+
+#[test]
+fn one_usable_live_transcript_is_still_a_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    write(&path, STEP);
+    fs::create_dir(path.with_file_name("transcript.jsonl")).unwrap();
+    write(&root.join("annotations"), "invalid directory");
+    write(&root.join("conversations"), "invalid directory");
+    let ctx = exclude(
+        &ctx,
+        [
+            root.join("conversation_summaries.db-wal"),
+            root.join("history.jsonl"),
+            root.join("cache/last_conversations.json"),
+        ],
+    );
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let raw = find(&found, "child");
+    assert_eq!(raw.dependencies, std::slice::from_ref(&path));
+    assert_eq!(source.transcript(raw), Some(path.as_path()));
+    assert!(!source.drifted(raw));
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.entries[0].text, "visible prompt");
+    assert!(!read.session.archived);
+}
+
+#[test]
+fn symlinked_directories_cannot_supply_native_or_optional_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let outside = dir.path().join("outside");
+    native(&outside, "child");
+    write(
+        &outside.join("annotations/child.pbtxt"),
+        "title:\"Outside\"",
+    );
+    write(
+        &outside.join("cache/last_conversations.json"),
+        "{\"/outside\":\"child\"}",
+    );
+    for name in ["conversations", "annotations", "cache"] {
+        symlink(outside.join(name), root.join(name)).unwrap();
+    }
+    write(&log(root), STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.discover(&ctx).unwrap();
+    let target = source.locate(&ctx, &key("child")).unwrap();
+    assert_eq!(target.diagnostics, []);
+    assert_eq!(target.advisories.len(), 1);
+    for found in [&all, &target] {
+        let raw = find(found, "child");
+        assert_eq!(raw.source, log(root).to_str().unwrap());
+        for name in ["conversations", "annotations", "cache"] {
+            assert!(
+                raw.dependencies
+                    .iter()
+                    .all(|p| !p.starts_with(root.join(name)))
+            );
+        }
+        let read = read_raw(&ctx, raw).unwrap();
+        assert_eq!(read.entries[0].text, "visible prompt");
+        assert_eq!(read.session.title.as_deref(), Some("FTS title"));
+        assert_eq!(read.session.cwd.as_deref(), Some(Path::new("/project dir")));
+        assert!(
+            read.diagnostics
+                .iter()
+                .any(|d| d.code == "source_unavailable")
+        );
+    }
+}
+
+#[test]
+fn damaged_logs_preserve_summary_and_native_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let broken = root.join("brain/missing/.system_generated");
+    write(&broken, "invalid directory");
+    native(root, "child");
+    let outside = dir.path().join("outside");
+    write(&outside.join("transcript_full.jsonl"), "invalid log");
+    let logs = log(root).parent().unwrap().to_path_buf();
+    fs::create_dir_all(logs.parent().unwrap()).unwrap();
+    symlink(&outside, &logs).unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.discover(&ctx).unwrap();
+    assert_eq!(all.diagnostics, []);
+    for (id, component) in [("missing", &broken), ("child", &logs)] {
+        let target = source.locate(&ctx, &key(id)).unwrap();
+        assert_eq!(target.diagnostics, []);
+        let raw = find(&target, id);
+        assert_eq!(raw.fingerprint, find(&all, id).fingerprint);
+        assert_eq!(source.transcript(raw), None);
+        assert!(raw.dependencies.iter().all(|p| !p.starts_with(component)));
+        assert!(!source.drifted(raw));
+        let read = read_raw(&ctx, raw).unwrap();
+        assert_eq!(read.diagnostics[0].code, "source_unavailable");
+        assert_eq!(read.diagnostics[0].source.as_deref(), component.to_str());
+        assert_eq!(
+            read.diagnostics[0].message,
+            "Antigravity transcript directory could not be read"
+        );
+        assert!(!read.recheck);
+        if id == "missing" {
+            assert_eq!(read.session.title.as_deref(), Some("Missing"));
+            assert_eq!(read.diagnostics[1].code, "unsupported_transcript");
+        } else {
+            assert_eq!(read.entries[0].text, "native prompt");
+            assert_eq!(read.diagnostics.len(), 1);
+        }
+    }
+    assert!(read_from_offset_in(&ctx, AGENT, &log(root), &TailCursor::default(), None).is_err());
+    fs::remove_file(broken).unwrap();
+    assert!(source.drifted(find(&all, "missing")));
+}
+
+#[test]
+fn standalone_exports_ignore_a_dangling_legacy_companion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, _db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    let pb = root.join("conversations/child.pb");
+    fs::create_dir_all(pb.parent().unwrap()).unwrap();
+    symlink(dir.path().join("missing"), &pb).unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics, []);
+    let raw = find(&found, "child");
+    assert!(!raw.dependencies.contains(&pb));
+    let read = read_raw(&ctx, raw).unwrap();
+    assert!(read.complete);
+    assert_eq!(read.entries[0].text, "visible prompt");
+    let guarded = exclude(&ctx, [pb]);
+    assert!(
+        source_for(&guarded, AGENT)
+            .unwrap()
+            .locate(&guarded, &key("child"))
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+}
+
+#[test]
+fn indexing_reports_invalid_export_names_in_a_shared_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let path = ctx.roots.archive.as_ref().unwrap().join("chat.2026.jsonl");
+    write(&path, STEP);
+    let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics.len(), 1);
+    assert_eq!(found.diagnostics[0].source.as_deref(), path.to_str());
+    assert_eq!(found.diagnostics[0].code, "source_unavailable");
+    assert_eq!(found.complete_agents, BTreeSet::new());
+}
+
+#[test]
+fn brain_validates_only_directories_and_default_lookup_matches_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let brain = ctx.roots.antigravity_data.join("brain");
+    write(&brain.join(".DS_Store"), "ordinary file");
+    let source = source_for(&ctx, AGENT).unwrap();
+    assert!(
+        source
+            .discover(&ctx)
+            .unwrap()
+            .complete_agents
+            .contains(&AGENT)
+    );
+    let team = brain.join("team.one");
+    write(&team.join(".system_generated/logs/transcript.jsonl"), STEP);
+    let strict = source.discover(&ctx).unwrap();
+    assert_eq!(strict.diagnostics.len(), 1);
+    assert_eq!(strict.diagnostics[0].source.as_deref(), team.to_str());
+    let plain = DiscoveryContext::new(ctx.roots.clone(), 0);
+    let reader = source_for(&plain, AGENT).unwrap();
+    let found = reader.discover(&plain).unwrap();
+    let target = reader.locate(&plain, &key("team.one")).unwrap();
+    assert_eq!(target.sessions.len(), 1);
+    assert_eq!(target.sessions[0].source, find(&found, "team.one").source);
+    assert_eq!(
+        reader
+            .locate(&plain, &key("../brain/team.one"))
+            .unwrap()
+            .sessions
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn invalid_brain_directories_need_a_visible_export_to_affect_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let brain = ctx.roots.antigravity_data.join("brain");
+    let helper = brain.join("helper.dir");
+    let logs = helper.join(".system_generated/logs");
+    let source = source_for(&ctx, AGENT).unwrap();
+    fs::create_dir_all(&helper).unwrap();
+    let empty = source.discover(&ctx).unwrap();
+    assert!(empty.complete_agents.contains(&AGENT));
+    assert_eq!(empty.diagnostics, []);
+
+    write(&logs.join("notes.jsonl"), STEP);
+    write(&logs.join("transcript.txt"), STEP);
+    fs::create_dir_all(logs.join("transcript_dir.jsonl")).unwrap();
+    let other = source.discover(&ctx).unwrap();
+    assert!(other.complete_agents.contains(&AGENT));
+    assert_eq!(other.diagnostics, []);
+
+    let export = logs.join("transcript_backup.jsonl");
+    write(&export, STEP);
+    fs::set_permissions(&export, fs::Permissions::from_mode(0o000)).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics.len(), 1);
+    assert_eq!(found.diagnostics[0].source.as_deref(), helper.to_str());
+    assert_eq!(
+        found.diagnostics[0].message,
+        "Antigravity conversation directory name is not a valid session id"
+    );
+    assert!(!found.complete_agents.contains(&AGENT));
+    for path in [export.clone(), logs.clone()] {
+        let protected = exclude(&ctx, [path]);
+        let inventory = source_for(&protected, AGENT)
+            .unwrap()
+            .inventory(&protected, None, None)
+            .unwrap();
+        assert_eq!(&inventory.matches.entries, protected.exclusions());
+        assert!(inventory.discovery.complete_agents.contains(&AGENT));
+        assert_eq!(inventory.discovery.diagnostics, []);
+    }
+
+    let full = logs.join("transcript_full.jsonl");
+    write(&full, STEP);
+    write(&logs.join("transcript.jsonl"), STEP);
+    let partial = exclude(&ctx, [export, full]);
+    let inventory = source_for(&partial, AGENT)
+        .unwrap()
+        .inventory(&partial, None, None)
+        .unwrap();
+    assert_eq!(&inventory.matches.entries, partial.exclusions());
+    assert_eq!(inventory.discovery.diagnostics, found.diagnostics);
+}
+
+#[test]
+fn an_unreadable_logs_folder_of_an_invalid_id_is_lost_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let team = ctx.roots.antigravity_data.join("brain/team.one");
+    let logs = team.join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+    for folder in [&logs, logs.parent().unwrap()] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = source.discover(&ctx).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!found.complete_agents.contains(&AGENT));
+        assert_eq!(found.diagnostics.len(), 1);
+        assert_eq!(found.diagnostics[0].source.as_deref(), team.to_str());
+        assert_eq!(found.diagnostics[0].code, "source_unavailable");
+    }
+}
+
+#[test]
+fn default_discovery_lists_archived_exports_with_dotted_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = DiscoveryContext::new(resolve_roots(dir.path(), &BTreeMap::new()).unwrap(), 0);
+    fs::create_dir_all(ctx.roots.antigravity_data.join("brain")).unwrap();
+    let archive = ctx.roots.archive.as_ref().unwrap();
+    write(&archive.join("chat.2026.jsonl"), STEP);
+    write(&archive.join("antigravity/team.one.jsonl"), STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics, []);
+    assert!(found.complete_agents.contains(&AGENT));
+    assert_eq!(found.sessions.len(), 2);
+    for id in ["chat.2026", "team.one"] {
+        let raw = find(&found, id);
+        let located = source.locate(&ctx, &key(id)).unwrap();
+        assert_eq!(find(&located, id).source, raw.source);
+        let read = read_raw(&ctx, raw).unwrap();
+        assert_eq!(read.entries[0].text, "visible prompt");
+        assert!(read.complete);
+    }
+}
+
+#[test]
+fn invalid_store_ids_fail_before_archive_probing_and_guarded_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let archive = ctx.roots.archive.as_ref().unwrap().join("antigravity");
+    let invalid = archive.join("bad id.jsonl");
+    write(&invalid, STEP);
+    write(&archive.join("ok.jsonl"), STEP);
+    write(
+        &ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join("codex/2026.08.10.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"other\"}}\n",
+    );
+    write(
+        &ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join("mixed/valid.jsonl"),
+        STEP,
+    );
+    fs::create_dir_all(root.join("brain")).unwrap();
+    let guarded = exclude(&ctx, [root.join("history.jsonl")]);
+    let source = source_for(&guarded, AGENT).unwrap();
+    let inventory = source.discover(&guarded).unwrap();
+    assert_eq!(inventory.diagnostics.len(), 1);
+    assert_eq!(inventory.diagnostics[0].source.as_deref(), invalid.to_str());
+    assert_eq!(inventory.diagnostics[0].code, "source_unavailable");
+    assert_eq!(
+        find(&inventory, "ok").source,
+        archive.join("ok.jsonl").to_str().unwrap()
+    );
+    assert!(
+        read_raw(&guarded, find(&inventory, "valid"))
+            .unwrap()
+            .session
+            .archived
+    );
+    assert_eq!(source.locate(&guarded, &key("ok")).unwrap().diagnostics, []);
+    let store = root.join("brain/bad id/.system_generated/logs/transcript_full.jsonl");
+    write(&store, STEP);
+    for path in [&invalid, &store] {
+        assert!(matches!(
+            read_from_offset_in(&guarded, AGENT, path, &TailCursor::default(), None),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    let standalone = read_from_offset(AGENT, &invalid, &TailCursor::default(), None, 0).unwrap();
+    assert_eq!(standalone.entries[0].text, "visible prompt");
+}
+
+#[test]
+fn lineage_stops_at_the_nearest_workspace_and_reports_unresolved_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    db.execute_batch("UPDATE conversation_summaries SET step_count=0;
+        INSERT INTO conversation_summaries(conversation_id,title,step_count) VALUES
+            ('loop-a','A',0),('loop-b','B',0),('mapped','Mapped',0);
+        INSERT INTO conversation_parents VALUES
+            ('missing','absent'),('parent','loop-a'),('loop-a','loop-b'),('loop-b','loop-a'),('mapped','loop-a');
+        WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<66)
+        INSERT INTO conversation_summaries(conversation_id,title,step_count)
+            SELECT 'depth-'||i,'Depth',0 FROM seq;
+        WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<65)
+        INSERT INTO conversation_parents SELECT 'depth-'||i,'depth-'||(i+1) FROM seq;").unwrap();
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"absent\",\"workspace\":\"/from-parent\"}\n{\"conversationId\":\"mapped\",\"workspace\":\"/own\"}\n",
+    );
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.discover(&ctx).unwrap();
+    for (id, cwd) in [
+        ("child", Some("/project dir")),
+        ("missing", Some("/from-parent")),
+        ("mapped", Some("/own")),
+        ("loop-a", None),
+        ("depth-0", None),
+    ] {
+        let raw = find(&all, id);
+        let target = source.locate(&ctx, &key(id)).unwrap();
+        assert_eq!(raw.fingerprint, find(&target, id).fingerprint);
+        let memoized = parse(source.as_ref(), raw);
+        let direct = read_raw(&ctx, find(&target, id)).unwrap();
+        assert_eq!(memoized.session, direct.session);
+        assert_eq!(memoized.diagnostics, direct.diagnostics);
+        assert_eq!(direct.session.cwd.as_deref(), cwd.map(Path::new));
+        assert_eq!(direct.complete, cwd.is_some());
+        assert!(!direct.recheck);
+        if cwd.is_none() {
+            assert_eq!(direct.diagnostics[0].code, "malformed_metadata");
+        }
+    }
+}
+
+#[test]
+fn scoped_mappings_skip_unrelated_ids_and_companions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    db.execute_batch(
+        "UPDATE conversation_parents SET parent_id='absent' WHERE conversation_id='child';
+         INSERT INTO conversation_parents VALUES('absent','parent');
+         INSERT INTO conversations_fts VALUES ('absent', -1, 'Orphan', 0, '/orphan');",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"unrelated\",\"workspace\":\"/private\"}\n{\"conversationId\":\"absent\",\"workspace\":\"/parent\"}\n",
+    );
+    write(
+        &root.join("cache/last_conversations.json"),
+        "{\"/other\":\"unrelated\",\"/cached\":\"absent\"}",
+    );
+    let exclusions = Exclusions::new(
+        BTreeSet::from([key("unrelated")]),
+        [root.join("conversations/unrelated.db-wal")],
+    )
+    .unwrap();
+    let ctx = ctx.with_exclusions(exclusions);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.inventory(&ctx, None, None).unwrap();
+    assert_eq!(&all.matches.entries, ctx.exclusions());
+    let target = source.inventory(&ctx, None, Some(&key("child"))).unwrap();
+    assert!(target.matches.entries.is_empty());
+    let full = find(&all.discovery, "child");
+    let targeted = find(&target.discovery, "child");
+    assert_eq!(full.fingerprint, targeted.fingerprint);
+    for raw in [full, targeted] {
+        let fresh = read_raw(&ctx, raw).unwrap();
+        let memoized = parse(source.as_ref(), raw);
+        assert_eq!(fresh.session.cwd.as_deref(), Some(Path::new("/parent")));
+        assert_eq!(fresh.session, memoized.session);
+    }
+}
+
+#[test]
+fn a_hidden_native_file_reports_every_companion_match_without_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = root.join("conversations/lone.db");
+    write(&path, "unreadable");
+    let exclusions = Exclusions::new(
+        BTreeSet::from([key("lone")]),
+        [
+            path,
+            root.join("annotations/lone.pbtxt"),
+            root.join("conversations/lone.db-shm"),
+        ],
+    )
+    .unwrap();
+    let ctx = ctx.with_exclusions(exclusions);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let inventory = source.inventory(&ctx, None, None).unwrap();
+    assert_eq!(&inventory.matches.entries, ctx.exclusions());
+    assert_eq!(inventory.discovery.sessions.len(), 3);
+    assert!(inventory.discovery.complete_agents.contains(&AGENT));
+}
+
+#[test]
+fn malformed_history_is_an_inventory_advisory_only_when_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let history = root.join("history.jsonl");
+    let valid = "{\"conversationId\":\"child\",\"workspace\":\"/history\"}\n";
+    write(&log(root), STEP);
+    write(&history, &format!("{valid}malformed history\n"));
+    let source = source_for(&ctx, AGENT).unwrap();
+    let all = source.discover(&ctx).unwrap();
+    assert_eq!(all.advisories.len(), 1);
+    let advisory = &all.advisories[0];
+    assert_eq!(advisory.code, "malformed_metadata");
+    assert_eq!(advisory.source.as_deref(), history.to_str());
+    assert_eq!(
+        advisory.message,
+        "Antigravity prompt history contains malformed records"
+    );
+    let target = source.locate(&ctx, &key("child")).unwrap();
+    assert_eq!(target.advisories, all.advisories);
+    let raw = find(&all, "child");
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.session.cwd.as_deref(), Some(Path::new("/history")));
+    assert!(read.complete);
+    assert!(!read.recheck);
+    let plain = DiscoveryContext::new(ctx.roots.clone(), 0);
+    let reader = source_for(&plain, AGENT).unwrap();
+    let found = reader.discover(&plain).unwrap();
+    let read = read_raw(&plain, find(&found, "child")).unwrap();
+    assert_eq!(read.diagnostics[0].code, "malformed_metadata");
+    assert!(!read.complete);
+    assert!(!read.recheck);
+    write(&history, &format!("{valid}{{\"conversationId\":"));
+    let found = reader.discover(&plain).unwrap();
+    let read = read_raw(&plain, find(&found, "child")).unwrap();
+    assert_eq!(read.diagnostics[0].code, "metadata_unavailable");
+    assert!(read.recheck);
+    write(&history, valid);
+    let repaired = source.discover(&ctx).unwrap();
+    assert_eq!(repaired.advisories, []);
+    assert_eq!(raw.fingerprint, find(&repaired, "child").fingerprint);
+}
+
+#[test]
+fn missing_summary_rows_and_databases_recover_on_metadata_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    db.execute(
+        "DELETE FROM conversation_summaries WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    let row_missing = source.discover(&ctx).unwrap();
+    let raw = find(&row_missing, "child");
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.diagnostics[0].code, "metadata_unavailable");
+    assert!(!read.recheck);
+    db.execute("INSERT INTO conversation_summaries(conversation_id,title,step_count) VALUES('child','Restored',1)", []).unwrap();
+    assert!(source.drifted(raw));
+    let recovered = source.discover(&ctx).unwrap();
+    let read = read_raw(&ctx, find(&recovered, "child")).unwrap();
+    assert!(read.complete);
+    assert_eq!(read.session.title.as_deref(), Some("Restored"));
+    drop(db);
+    fs::remove_file(root.join("conversation_summaries.db")).unwrap();
+    let absent = source.discover(&ctx).unwrap();
+    assert_eq!(absent.diagnostics[0].code, "metadata_unavailable");
+    let raw = find(&absent, "child");
+    let read = read_raw(&ctx, raw).unwrap();
+    assert_eq!(read.diagnostics[0].code, "metadata_unavailable");
+    assert!(!read.recheck);
+    assert_eq!(read.entries[0].text, "visible prompt");
+    let (_ctx, _db) = fixture(dir.path());
+    assert!(source.drifted(raw));
+    let recovered = source.discover(&ctx).unwrap();
+    assert!(read_raw(&ctx, find(&recovered, "child")).unwrap().complete);
+}
+
+fn child_transcript(ctx: &DiscoveryContext) -> slugline::SessionTranscript {
+    let source = source_for(ctx, AGENT).unwrap();
+    let found = source.locate(ctx, &key("child")).unwrap();
+    read_raw(ctx, find(&found, "child")).unwrap()
+}
+
+#[test]
+fn legacy_index_merges_versions_by_step_and_suppresses_rewound_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    db.execute(
+        "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    let path = log(&ctx.roots.antigravity_data);
+    let compact = path.with_file_name("transcript.jsonl");
+    let later = STEP
+        .replace("index\":0", "index\":1")
+        .replace("visible prompt", "later")
+        .replace("00Z", "01Z");
+    let stale = later
+        .replace("index\":1", "index\":2")
+        .replace("later", "stale");
+    let older = STEP.replace("visible prompt", "older");
+    let clipped = STEP
+        .replace("visible prompt", "vis\\n<truncated 8 bytes>\\nmpt")
+        .replace('}', r#","truncated_fields":["content"]}"#);
+    for (full, other, complete, expected) in [
+        (
+            STEP.to_owned(),
+            later.clone(),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            clipped.clone(),
+            format!("{later}{STEP}"),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{later}{clipped}"),
+            true,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            format!("{older}{STEP}"),
+            later.clone(),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{older}{later}"),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (
+            STEP.into(),
+            format!("{later}{stale}"),
+            false,
+            vec!["visible prompt", "later"],
+        ),
+        (STEP.into(), stale, false, vec!["visible prompt"]),
+        (
+            clipped,
+            later,
+            false,
+            vec!["vis\n<truncated 8 bytes>\nmpt", "later"],
+        ),
+    ] {
+        write(&path, &full);
+        write(&compact, &other);
+        let read = child_transcript(&ctx);
+        assert_eq!(read.complete, complete, "{:?}", read.diagnostics);
+        assert_eq!(
+            read.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if !complete {
+            assert_eq!(read.diagnostics[0].code, "unsupported_transcript");
+        }
+    }
+}
+
+#[test]
+fn damaged_optional_versions_leave_valid_steps_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    let path = log(root);
+    write(&path, STEP);
+    write(
+        &path.with_file_name("transcript.jsonl"),
+        "bad\n{}\n{\"type\":\"\",\"step_index\":0}\n",
+    );
+    for expected in ["visible prompt", "native prompt"] {
+        if expected == "native prompt" {
+            native(root, "child");
+        }
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(read.entries[0].text, expected);
+        assert_eq!(read.diagnostics[0].code, "malformed_records");
+        let source = source_for(&ctx, AGENT).unwrap();
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        assert_eq!(parse(source.as_ref(), find(&found, "child")).malformed, 3);
+    }
+}
+
+#[test]
+fn export_coverage_requires_a_full_read_even_with_a_verified_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let path = log(&ctx.roots.antigravity_data);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let clipped = STEP.replace('}', r#","truncated_fields":["content"]}"#);
+    for (record, count, diagnostic) in [
+        (
+            clipped.as_str(),
+            1,
+            "1 Antigravity transcript records have clipped content",
+        ),
+        (
+            STEP,
+            2,
+            "Antigravity transcript covers 1 of 2 recorded steps",
+        ),
+    ] {
+        db.execute(
+            "UPDATE conversation_summaries SET step_count=?1 WHERE conversation_id='child'",
+            [count],
+        )
+        .unwrap();
+        write(&path, record);
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        let raw = find(&found, "child");
+        let mut observer = AppendObserver::default();
+        let parsed = source
+            .parse(
+                raw,
+                &ParseOptions::default(),
+                Some(&mut observer),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert!(!parsed.complete);
+        assert_eq!(parsed.diagnostics[0].code, "unsupported_transcript");
+        assert_eq!(parsed.diagnostics[0].message, diagnostic);
+        assert_eq!(observer.finish(&parsed), None);
+
+        let identity = parsed.file_identity.unwrap();
+        let digest =
+            Sha256::digest(record.as_bytes())
+                .iter()
+                .fold(String::new(), |mut out, byte| {
+                    use std::fmt::Write as _;
+                    write!(out, "{byte:02x}").unwrap();
+                    out
+                });
+        let saved = AppendState {
+            consumed: parsed.consumed.unwrap(),
+            chunks: vec![digest],
+            spot_checked: false,
+            lines: parsed.lines.unwrap(),
+            entries: parsed.boundary_entries.unwrap(),
+            malformed: parsed.malformed,
+            dev: identity.dev,
+            ino: identity.ino,
+            others: parsed.companions.unwrap(),
+            session: parsed.boundary_session.unwrap(),
+        };
+        let mut observer = AppendObserver::resume(&saved, PrefixCheck::Whole);
+        let result = source.parse(raw, &saved.options(), Some(&mut observer), &mut |_| {
+            panic!("unexpected entry")
+        });
+        assert!(matches!(result, Err(Error::ResumeRejected)), "{result:?}");
+
+        let next = STEP
+            .replace("index\":0", "index\":1")
+            .replace("visible prompt", "later");
+        write(&path, &format!("{record}{next}"));
+        let cursor = TailCursor::from_offset(saved.consumed);
+        let tail = read_from_offset_in(&ctx, AGENT, &path, &cursor, Some(&saved.session)).unwrap();
+        assert_eq!(tail.entries[0].text, "later");
+    }
+}
+
+#[test]
+fn export_failures_keep_their_source_ids_and_tail_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    db.execute(
+        "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+        [],
+    )
+    .unwrap();
+    let path = log(&index.roots.antigravity_data);
+    let user = STEP
+        .replace("DONE", "ERROR")
+        .replace('}', r#","error":"user failed"}"#);
+    let planner = concat!(
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"ERROR","#,
+        r#""created_at":"2026-08-10T10:00:01Z","error":"planner failed"}"#,
+        "\n"
+    );
+    write(&path, &user);
+    let first = read_from_offset_in(&index, AGENT, &path, &TailCursor::default(), None).unwrap();
+    assert_eq!(first.next_cursor.offset, user.len() as u64);
+    assert_eq!(first.next_cursor.index, 2);
+    write(&path, &format!("{user}{planner}"));
+    let tail = read_from_offset_in(
+        &index,
+        AGENT,
+        &path,
+        &first.next_cursor,
+        Some(&first.session),
+    )
+    .unwrap();
+    assert_eq!(tail.next_cursor.offset, (user.len() + planner.len()) as u64);
+    assert_eq!(tail.entries[0].text, "planner failed");
+    assert_eq!(tail.entries[0].source_id, "step:1:0");
+    for ctx in [DiscoveryContext::new(index.roots.clone(), 0), index] {
+        let read = child_transcript(&ctx);
+        assert!(read.complete, "{:?}", read.diagnostics);
+        assert_eq!(read.entries.len(), 3);
+        assert_eq!(read.entries[0].text, "visible prompt");
+        assert_eq!(read.entries[0].source_id, "step:0:0");
+        for (entry, id, text) in [
+            (&read.entries[1], "step:0:1", "user failed"),
+            (&read.entries[2], "step:1:0", "planner failed"),
+        ] {
+            assert_eq!(entry.source_id, id);
+            assert_eq!(entry.text, text);
+            assert_eq!(entry.origin, slugline::EntryOrigin::System);
+            assert_eq!(entry.subtype.as_deref(), Some("error"));
+            assert!(entry.automated);
+        }
+    }
+}
+
+#[test]
+fn malformed_native_tool_metadata_keeps_prompt_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, summaries) = fixture(dir.path());
+    let root = &index.roots.antigravity_data;
+    native(root, "child");
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch(
+        "UPDATE steps SET metadata=X'0a0608a0c2e6d3062201ff';
+         INSERT INTO steps VALUES
+         (1,15,3,NULL,NULL,X'080f20032a0b0a0608a1c2e6d3062201ffa2010f0a0d6e617469766520616e73776572',0);",
+    )
+    .unwrap();
+    for ctx in [DiscoveryContext::new(index.roots.clone(), 0), index] {
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(read.diagnostics[0].code, "malformed_metadata");
+        assert_eq!(read.entries.len(), 2);
+        assert_eq!(read.entries[0].text, "native prompt");
+        assert_eq!(read.entries[0].timestamp, Some(1_786_356_000_000));
+        assert_eq!(read.entries[1].text, "native answer");
+        assert_eq!(read.entries[1].timestamp, Some(1_786_356_001_000));
+    }
+}
+
+#[test]
+fn native_prompt_keeps_literal_tags_inside_verified_context() {
+    for prompt in [
+        "Explain <USER_REQUEST>example</USER_REQUEST> here",
+        "Explain </USER_REQUEST> here",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _db) = fixture(dir.path());
+        let root = &ctx.roots.antigravity_data;
+        native(root, "child");
+        let db = Connection::open(root.join("conversations/child.db")).unwrap();
+        let len = u8::try_from(prompt.len()).unwrap();
+        let payload = [
+            &[8, 14, 32, 7, 154, 1, len + 2, 18, len][..],
+            prompt.as_bytes(),
+        ]
+        .concat();
+        db.execute(
+            "UPDATE steps SET step_payload=?, status=7, metadata=X'0a0608a0c2e6d306', error_details=X'12046661696c'",
+            [payload],
+        )
+        .unwrap();
+        let read = child_transcript(&ctx);
+        assert_eq!(read.entries[0].text, prompt);
+        assert_eq!(read.entries[1].text, "fail");
+        assert_eq!(read.entries[1].origin, slugline::EntryOrigin::System);
+        let wrapped = STEP
+            .replace(
+                "visible prompt",
+                &format!("<USER_REQUEST>{prompt}</USER_REQUEST><ADDITIONAL_METADATA>context</ADDITIONAL_METADATA>"),
+            )
+            .replace("DONE", "ERROR");
+        write(&log(root), &wrapped);
+        write(&log(root).with_file_name("transcript.jsonl"), &wrapped);
+        let ordinary = DiscoveryContext::new(ctx.roots.clone(), 0);
+        for mode in [&ordinary, &ctx] {
+            let read = child_transcript(mode);
+            assert!(read.complete, "{:?}", read.diagnostics);
+            assert_eq!(
+                read.entries
+                    .iter()
+                    .map(|entry| entry.text.as_str())
+                    .collect::<Vec<_>>(),
+                [prompt, "context", "fail"]
+            );
+            assert_eq!(read.entries[0].source_id, "step:0:0");
+            assert_eq!(read.entries[1].source_id, "step:0:1");
+            assert_eq!(
+                read.entries[1].subtype.as_deref(),
+                Some("additional_metadata")
+            );
+            assert!(read.entries[1].automated);
+        }
+        write(
+            &log(root),
+            &format!("{wrapped}{}", wrapped.replace("context", "older")),
+        );
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(
+            read.entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            [prompt, "fail"]
+        );
+    }
+}
+
+#[test]
+fn native_failures_command_search_and_tool_metadata_survive_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, summaries) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=8 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    db.execute_batch(
+        "
+        INSERT INTO steps VALUES
+         (1,15,7,NULL,X'12046661696c',X'080f2007a20100',0),
+         (2,101,7,NULL,X'12046f6f7073',X'086520079207060a046e6f7465',0),
+         (3,21,3,NULL,NULL,X'08152003e2010c12026c73aa01050a036f7574',0),
+         (4,132,3,X'22051203636174',NULL,X'08840120032a080a0608a0c2e6d306e2080712050a03616263',0),
+         (5,132,3,NULL,NULL,X'0884012003e20800',0),
+         (6,15,3,NULL,NULL,X'ff',0),
+         (8,23,3,NULL,NULL,X'08172003f201062204646f6e65',0);
+    ",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    let read = child_transcript(&ctx);
+    assert!(!read.complete);
+    assert_eq!(
+        read.diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "malformed_records",
+            "unsupported_transcript",
+            "unsupported_transcript"
+        ]
+    );
+    assert_eq!(
+        read.entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "native prompt",
+            "fail",
+            "note",
+            "oops",
+            "ls\nout",
+            "abc",
+            "done"
+        ]
+    );
+    for i in [1, 3] {
+        assert_eq!(read.entries[i].subtype.as_deref(), Some("error"));
+        assert!(read.entries[i].automated);
+    }
+    assert_eq!(read.entries[4].searchable, slugline::Searchable::Text);
+    assert_eq!(read.entries[4].tool_name.as_deref(), Some("run_command"));
+    assert_eq!(read.entries[5].searchable, slugline::Searchable::ToolResult);
+    assert_eq!(read.entries[5].tool_name.as_deref(), Some("cat"));
+    assert_eq!(read.entries[5].timestamp, Some(1_786_356_000_000));
+    assert_eq!(read.entries[6].subtype.as_deref(), Some("compaction"));
+    assert_eq!(read.entries[6].source_id, "step:8:0");
+}

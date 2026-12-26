@@ -21,14 +21,17 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 
 ## Invariants
 
-- The core is stateless: no index, persistent cache or resume state. The only memo is a Codex
-  reader's `session_index.jsonl`, keyed by its fingerprint and dropped with the reader.
+- Callers own the index, persistent cache and resume state. Keep the Codex `session_index.jsonl`
+  memo and the Antigravity indexing memo for summaries and workspace mappings local to the reader.
+  Invalidate each on a fingerprint change.
 - Never silently drop coverage: return diagnostics and completeness on every result.
 - Never open an agent's SQLite database directly; copy it with its sidecars into a private temporary
   snapshot first.
 - Never write to an agent store. The library prints nothing.
-- The usage read opens nothing below a root without an `Admitted` entry from its exclusion list.
-  Discovery and transcript reads ignore the list.
+- Apply the context's `Exclusions` during discovery, including archive probes and cache hits.
+  Bind the same policy to the reader for parsing, drift checks and hashing. Recheck the key,
+  source and dependencies of a supplied `RawSession` before use.
+- The usage read opens nothing below a root without an `Admitted` entry from its own exclusion list.
 
 ## Conventions
 
@@ -39,11 +42,13 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 
 ## Design Decisions & Constraints
 
-- **Indexer hooks without library state:** `Source::discover_with` accepts an optional
-  `&dyn DiscoveryLookup`, `Source::parse` accepts an optional `&mut dyn ParseObserver` and
-  `ResumeGuard` (verifying prefixes and hashing consumed bytes on the same open file handle in one
-  pass), and `Source::content_hashes` batches SQLite row hashing. Downstream indexers such as
-  `slimetrail` own all cache and append state through these hooks.
+- **Indexer hooks without library state** include `Source::discover_with` and `Source::inventory`,
+  both with an optional `&dyn DiscoveryLookup`. `inventory` returns structured omission matches.
+  `Source::content_hashes` batches SQLite row hashing. See the [Rust guide](rust/README.md).
+- `Source::parse` accepts an optional `&mut dyn ParseObserver` and a `ResumeGuard` in `ParseOptions`.
+  Verify prefixes and hash consumed bytes on the same open handle. `AppendObserver` checkpoints
+  stop at the last newline. A header beyond a saved prefix can change earlier origins, so reject
+  that resume before emission. Use whole reads for Antigravity indexing.
 - **Entry merging and titles:** Adjacent `Kind::Tool` blocks in one message merge into a single
   `ToolCall` entry (`Searchable::Text`) to preserve stable entry IDs; all `Message` and `Meta`
   merges require exact `(kind, origin, subtype, automated)` equality. `derive_title` runs before

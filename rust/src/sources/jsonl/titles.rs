@@ -1,6 +1,7 @@
 use super::{Dependencies, scan::records};
 use crate::{
     Agent, Diagnostic, Error, Result, Timestamp,
+    exclude::Guard,
     hex::hex,
     sources::{
         Fingerprint, KnownSource, RawSession,
@@ -32,6 +33,7 @@ pub fn fail_title_reads(count: usize) {
 }
 
 struct Titles {
+    omitted: Vec<String>,
     names: BTreeMap<String, Option<String>>,
     diagnostics: Vec<Diagnostic>,
     recheck: bool,
@@ -61,14 +63,19 @@ fn unreadable(path: &Path) -> Diagnostic {
         Agent::Codex,
         path,
         "source_unavailable",
-        "Session names could not be read; sessions may lack their native titles until the names file is readable",
+        "Session names could not be read; unchanged sessions keep their titles and reparsed sessions may lack titles until the index is readable",
     )
 }
 
-fn read_titles(path: &Path, now_ms: Timestamp) -> Titles {
+fn read_titles(path: &Path, now_ms: Timestamp, guard: &Guard<'_>) -> Titles {
+    let mut omitted = Vec::new();
     let mut names = BTreeMap::new();
     let status = records(path, now_ms, &mut |_, record| {
         if let (Some(id), Some(name)) = (record["id"].as_str(), record["thread_name"].as_str()) {
+            if guard.lists_id(Agent::Codex, id) {
+                omitted.push(id.to_owned());
+                return Ok(true);
+            }
             names.insert(
                 id.to_owned(),
                 (!name.trim().is_empty()).then(|| name.trim().to_owned()),
@@ -89,6 +96,7 @@ fn read_titles(path: &Path, now_ms: Timestamp) -> Titles {
         Err(_) => Some(unreadable(path)),
     };
     Titles {
+        omitted,
         names,
         diagnostics: diagnostic.into_iter().collect(),
         recheck,
@@ -159,7 +167,7 @@ impl Names {
         self.memo.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn load(&self) -> Result<Arc<Titles>> {
+    fn load(&self, guard: &Guard<'_>) -> Result<Arc<Titles>> {
         #[cfg(any(test, feature = "test-hooks"))]
         if FAILING_TITLE_READS.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
             return Err(Error::InvalidArgument(
@@ -174,9 +182,12 @@ impl Names {
             .filter(|(old, _)| *old == signature)
             .map(|(_, titles)| Arc::clone(titles));
         if let Some(titles) = cached {
+            for id in &titles.omitted {
+                guard.lists_id(Agent::Codex, id);
+            }
             return Ok(titles);
         }
-        let titles = Arc::new(read_titles(&self.path, self.now_ms));
+        let titles = Arc::new(read_titles(&self.path, self.now_ms, guard));
         if fingerprint(names)? != signature {
             return Err(Error::InvalidArgument(
                 "Session names changed during parsing".into(),
@@ -188,8 +199,8 @@ impl Names {
         Ok(titles)
     }
 
-    pub(super) fn marks(&self) -> Marks {
-        let read = || self.load().ok().filter(|titles| !titles.unavailable());
+    pub(super) fn marks(&self, guard: &Guard<'_>) -> Marks {
+        let read = || self.load(guard).ok().filter(|titles| !titles.unavailable());
         let titles = read().or_else(read);
         Marks {
             advisories: titles.as_ref().map_or_else(
@@ -200,8 +211,8 @@ impl Names {
         }
     }
 
-    pub(super) fn lookup(&self, id: &str) -> Lookup {
-        self.load().map_or_else(
+    pub(super) fn lookup(&self, id: &str, guard: &Guard<'_>) -> Lookup {
+        self.load(guard).map_or_else(
             |_| Lookup {
                 title: None,
                 diagnostics: vec![unreadable(&self.path)],
@@ -220,8 +231,8 @@ impl Names {
     }
 }
 
-/// Whether a JSONL session's transcript (or, without a title mark, any dependency) changed since
-/// discovery.
+/// Reports drift if the signature changed since discovery or cannot be verified.
+/// A title mark limits the check to the transcript. Otherwise all dependencies count.
 pub fn drifted(raw: &RawSession) -> bool {
     let current = match raw.fingerprint.title_mark {
         Some(_) => Dependencies::of(raw)

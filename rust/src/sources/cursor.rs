@@ -1,7 +1,7 @@
 //! Cursor agent transcripts with their `meta.json` and `store.db` companions.
 
 use super::{
-    Discovery, DiscoveryLookup, Fingerprint, ParseObserver, ParseOptions, ParsedSession,
+    Discovery, DiscoveryLookup, Fingerprint, Inventory, ParseObserver, ParseOptions, ParsedSession,
     PrivateSnapshot, RawSession, Source,
     jsonl::{ArchiveKind, archive_kind, assign_source_ids, content_entries, records},
     sqlite,
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Result, Session, SessionKey,
-    Timestamp, TitleOrigin, origin,
+    TitleOrigin, exclude::Guard, origin,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -24,8 +24,7 @@ use std::{
 /// Reads Cursor's JSONL agent transcripts; not resumable from a byte offset.
 pub struct Cursor {
     staging: Option<PathBuf>,
-    archive: Option<PathBuf>,
-    now_ms: Timestamp,
+    bound: DiscoveryContext,
 }
 
 struct CursorDependencies<'a> {
@@ -63,8 +62,7 @@ impl Cursor {
     pub fn new(ctx: &DiscoveryContext) -> Self {
         Self {
             staging: None,
-            archive: ctx.roots.archive.clone(),
-            now_ms: ctx.now_ms,
+            bound: ctx.clone(),
         }
     }
 
@@ -72,17 +70,135 @@ impl Cursor {
     pub(crate) fn with_staging(ctx: &DiscoveryContext, staging: &Path) -> Self {
         Self {
             staging: Some(staging.into()),
-            archive: ctx.roots.archive.clone(),
-            now_ms: ctx.now_ms,
+            bound: ctx.clone(),
         }
     }
 
+    fn validate(&self, raw: &RawSession, guard: &Guard<'_>) -> Result<()> {
+        if guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        let path = Path::new(&raw.source);
+        let archived = self.archived(path);
+        let hidden = guard.hides(path) | (archived && guard.hides_archive(path));
+        guard.check_raw(raw)?;
+        if hidden {
+            return Err(guard.excluded());
+        }
+        let invalid = || Error::InvalidArgument("invalid Cursor session".into());
+        let roots = &self.bound.roots;
+        let id = &raw.key.id;
+        if raw.key.agent != Agent::Cursor
+            || path.file_stem() != Some(id.as_ref())
+            || path.extension().is_none_or(|e| e != "jsonl")
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(invalid());
+        }
+        let dependencies = CursorDependencies::from_paths(&raw.dependencies)?;
+        let own = dependencies.own_metadata;
+        let owner = dependencies.parent_metadata;
+        let database = own.with_file_name("store.db");
+        let (root, chats) = if archived {
+            let archive = roots.archive.as_deref().ok_or_else(invalid)?;
+            if own != path.with_extension("").join("meta.json") || own != owner {
+                return Err(invalid());
+            }
+            (archive, archive)
+        } else {
+            let chat = |meta: &Path, id: &str| {
+                meta.starts_with(&roots.cursor_chats)
+                    && !meta
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    && meta.ends_with(Path::new(id).join("meta.json"))
+            };
+            let parent = parent(path);
+            if owner == own
+                && parent
+                    .as_ref()
+                    .is_some_and(|id| guard.hides(&roots.cursor_chats.join(id).join("meta.json")))
+            {
+                return Err(guard.excluded());
+            }
+            if !path
+                .components()
+                .any(|c| c.as_os_str() == "agent-transcripts")
+                || !chat(own, id)
+                || (own != owner && !parent.is_some_and(|id| chat(owner, &id)))
+            {
+                return Err(invalid());
+            }
+            (
+                roots.cursor_projects.as_path(),
+                roots.cursor_chats.as_path(),
+            )
+        };
+        let expected = CursorDependencies {
+            transcript: path,
+            own_metadata: own,
+            parent_metadata: owner,
+            database: &database,
+        }
+        .paths();
+        if guard.excludes(&raw.key, &expected) {
+            return Err(guard.excluded());
+        }
+        if raw.dependencies != expected
+            || raw
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !sqlite::snapshot_matches(snapshot, &database))
+        {
+            return Err(invalid());
+        }
+        validate_companion(root, path)?;
+        validate_companion(chats, own)?;
+        validate_companion(chats, owner)
+    }
+
     fn archived(&self, path: &Path) -> bool {
-        self.archive.as_ref().is_some_and(|a| path.starts_with(a))
+        self.bound
+            .roots
+            .archive
+            .as_ref()
+            .is_some_and(|a| path.starts_with(a))
     }
 }
 
-fn walk(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+#[derive(Default)]
+struct Walked {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+impl Walked {
+    fn metadata(&self) -> BTreeMap<String, PathBuf> {
+        let described = self
+            .files
+            .iter()
+            .filter(|p| p.file_name().is_some_and(|n| n == "meta.json"))
+            .filter_map(|p| p.parent());
+        self.folders
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(described)
+            .filter_map(|folder| {
+                Some((
+                    folder.file_name()?.to_str()?.to_owned(),
+                    folder.join("meta.json"),
+                ))
+            })
+            .collect()
+    }
+}
+
+fn walk(root: &Path, guard: &Guard<'_>, found: &mut Walked) -> Result<()> {
+    if guard.hides(root) {
+        return Ok(());
+    }
     let meta = fs::symlink_metadata(root).map_err(|source| Error::Io {
         path: root.into(),
         source,
@@ -102,18 +218,23 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 path: dir.clone(),
                 source,
             })?;
+            if guard.hides(&entry.path()) {
+                continue;
+            }
             let ty = entry.file_type().map_err(|source| Error::Io {
                 path: entry.path(),
                 source,
             })?;
             if ty.is_dir() {
+                found.folders.push(entry.path());
                 directories.push(entry.path());
             } else if ty.is_file() {
-                files.push(entry.path());
+                found.files.push(entry.path());
             }
         }
     }
-    files.sort();
+    found.files.sort();
+    found.folders.sort();
     Ok(())
 }
 
@@ -149,6 +270,7 @@ fn snapshot_for(
     database: &Path,
     snapshots: &mut BTreeMap<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>,
     staging: Option<&Path>,
+    guard: &Guard<'_>,
 ) -> Result<Arc<PrivateSnapshot>> {
     let current = fingerprint(&sqlite::dependencies(database))?;
     if let Some((_, snapshot)) = snapshots
@@ -157,7 +279,7 @@ fn snapshot_for(
     {
         return Ok(Arc::clone(snapshot));
     }
-    let (snapshot, captured) = sqlite::snapshot_at(database, staging)?;
+    let (snapshot, captured) = sqlite::guarded_snapshot(database, staging, guard)?;
     snapshots.insert(database.to_owned(), (captured, Arc::clone(&snapshot)));
     Ok(snapshot)
 }
@@ -177,17 +299,23 @@ fn known(
         })
 }
 
-fn archived_transcript(path: &Path, lookup: Option<&dyn DiscoveryLookup>) -> bool {
+fn archived_transcript(
+    path: &Path,
+    lookup: Option<&dyn DiscoveryLookup>,
+    key: &SessionKey,
+    dependencies: &[PathBuf],
+) -> bool {
     let unchanged = lookup
         .and_then(|lookup| lookup.known(path.to_string_lossy().as_ref()))
         .is_some_and(|known| {
-            known.key.agent == Agent::Cursor
-                && fingerprint(&known.dependencies).is_ok_and(|f| f == known.fingerprint)
+            known.key == *key
+                && known.dependencies == dependencies
+                && fingerprint(dependencies).is_ok_and(|f| f == known.fingerprint)
         });
     unchanged || matches!(archive_kind(path), Ok(ArchiveKind::Agent(Agent::Cursor)))
 }
 
-fn parent(path: &Path) -> Option<String> {
+pub(crate) fn parent(path: &Path) -> Option<String> {
     (path.parent()?.file_name()? == "subagents")
         .then(|| {
             path.parent()?
@@ -358,18 +486,39 @@ impl Source for Cursor {
         Agent::Cursor
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the ordered parsing states together"
-    )]
     fn discover_with(
         &self,
         ctx: &DiscoveryContext,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> Result<Discovery> {
+        Ok(self
+            .inventory(ctx, lookup, None)?
+            .into_discovery(Agent::Cursor))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered discovery states together"
+    )]
+    fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        target: Option<&SessionKey>,
+    ) -> Result<Inventory> {
+        let guard = Guard::for_discovery(&self.bound, ctx)?;
+        if target.is_some_and(|key| key.agent != Agent::Cursor || guard.lists(key)) {
+            return Ok(Inventory {
+                discovery: Discovery {
+                    complete_agents: BTreeSet::from([Agent::Cursor]),
+                    ..Discovery::default()
+                },
+                matches: guard.met(),
+            });
+        }
         let mut diagnostics = Vec::new();
-        let mut files = Vec::new();
-        if walk(&ctx.roots.cursor_projects, &mut files).is_err() {
+        let mut projects = Walked::default();
+        if walk(&ctx.roots.cursor_projects, &guard, &mut projects).is_err() {
             diagnostics.push(diagnostic(
                 Agent::Cursor,
                 &ctx.roots.cursor_projects,
@@ -377,8 +526,8 @@ impl Source for Cursor {
                 "Cursor transcripts could not be enumerated",
             ));
         }
-        let mut chats = Vec::new();
-        if walk(&ctx.roots.cursor_chats, &mut chats).is_err() {
+        let mut chats = Walked::default();
+        if walk(&ctx.roots.cursor_chats, &guard, &mut chats).is_err() {
             diagnostics.push(diagnostic(
                 Agent::Cursor,
                 &ctx.roots.cursor_chats,
@@ -386,41 +535,33 @@ impl Source for Cursor {
                 "Cursor chat metadata could not be enumerated",
             ));
         }
-        let metadata: BTreeMap<_, _> = chats
-            .into_iter()
-            .filter(|p| p.file_name().is_some_and(|n| n == "meta.json"))
-            .filter_map(|p| {
-                Some((
-                    p.parent()?.file_name()?.to_string_lossy().into_owned(),
-                    p.clone(),
-                ))
-            })
-            .collect();
-        let mut archived = Vec::new();
-        if let Some(archive) = &self.archive
+        let metadata = chats.metadata();
+        let mut archived = Walked::default();
+        if let Some(archive) = &self.bound.roots.archive
+            && !guard.hides(archive)
             && !fs::symlink_metadata(archive)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && walk(archive, &guard, &mut archived).is_err()
         {
-            if walk(archive, &mut archived).is_err() {
-                diagnostics.push(diagnostic(
-                    Agent::Cursor,
-                    archive,
-                    "source_unavailable",
-                    "Archive could not be enumerated",
-                ));
-            }
-            archived.retain(|p| {
-                p.extension().is_some_and(|e| e == "jsonl") && archived_transcript(p, lookup)
-            });
+            diagnostics.push(diagnostic(
+                Agent::Cursor,
+                archive,
+                "source_unavailable",
+                "Archive could not be enumerated",
+            ));
         }
         let mut snapshots = BTreeMap::<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>::new();
         let mut sessions = BTreeMap::<String, (bool, i128, RawSession)>::new();
-        let live = files
+        let live = projects
+            .files
             .into_iter()
             .filter(|p| p.components().any(|c| c.as_os_str() == "agent-transcripts"));
-        for path in live.chain(archived) {
+        for path in live.chain(archived.files) {
+            if target.is_some_and(|key| path.file_stem() != Some(key.id.as_ref())) {
+                continue;
+            }
             let archived = self.archived(&path);
-            if path.extension().is_some_and(|e| e == "txt") {
+            if !archived && path.extension().is_some_and(|e| e == "txt") {
                 diagnostics.push(diagnostic(
                     Agent::Cursor,
                     &path,
@@ -437,7 +578,20 @@ impl Source for Cursor {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let (chat_root, own, owner) = match &self.archive {
+            if Path::new(&id).file_name().is_none() {
+                diagnostics.push(diagnostic(
+                    Agent::Cursor,
+                    &path,
+                    "unsupported_transcript",
+                    "Invalid Cursor transcript name",
+                ));
+                continue;
+            }
+            let key = SessionKey {
+                agent: Agent::Cursor,
+                id: id.clone(),
+            };
+            let (chat_root, own, owner) = match &self.bound.roots.archive {
                 Some(archive) if archived => {
                     let own = path.with_extension("").join("meta.json");
                     (archive, own.clone(), own)
@@ -447,9 +601,16 @@ impl Source for Cursor {
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| ctx.roots.cursor_chats.join(&id).join("meta.json"));
-                    let owner = parent(&path)
-                        .and_then(|id| metadata.get(&id).cloned())
-                        .unwrap_or_else(|| own.clone());
+                    let owner = match parent(&path) {
+                        Some(parent) if metadata.contains_key(&parent) => metadata[&parent].clone(),
+                        Some(parent)
+                            if guard
+                                .hides(&ctx.roots.cursor_chats.join(&parent).join("meta.json")) =>
+                        {
+                            continue;
+                        }
+                        _ => own.clone(),
+                    };
                     (&ctx.roots.cursor_chats, own, owner)
                 }
             };
@@ -461,6 +622,12 @@ impl Source for Cursor {
                 database: &database,
             }
             .paths();
+            if guard.excludes(&key, &dependencies) | (archived && guard.hides_archive(&path)) {
+                continue;
+            }
+            if archived && !archived_transcript(&path, lookup, &key, &dependencies) {
+                continue;
+            }
             let source = path.to_string_lossy().into_owned();
             let result: Result<(i128, RawSession)> = (|| {
                 for companion in [&own, &owner] {
@@ -473,6 +640,7 @@ impl Source for Cursor {
                         &database,
                         &mut snapshots,
                         self.staging.as_deref(),
+                        &guard,
                     )?)
                 } else {
                     None
@@ -489,10 +657,7 @@ impl Source for Cursor {
                 Ok((
                     i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
                     RawSession {
-                        key: SessionKey {
-                            agent: Agent::Cursor,
-                            id: id.clone(),
-                        },
+                        key,
                         source,
                         dependencies,
                         fingerprint: signature,
@@ -502,7 +667,7 @@ impl Source for Cursor {
             })();
             match result {
                 Ok((time, raw)) => {
-                    if !owner.exists() {
+                    if !owner.exists() && (owner == own || !own.exists()) {
                         diagnostics.push(diagnostic(
                             Agent::Cursor,
                             &path,
@@ -518,6 +683,7 @@ impl Source for Cursor {
                         sessions.insert(id, (!archived, time, raw));
                     }
                 }
+                Err(Error::Excluded(_)) => {}
                 Err(_) => diagnostics.push(diagnostic(
                     Agent::Cursor,
                     &path,
@@ -531,11 +697,14 @@ impl Source for Cursor {
         } else {
             BTreeSet::new()
         };
-        Ok(Discovery {
-            sessions: sessions.into_values().map(|(_, _, raw)| raw).collect(),
-            diagnostics,
-            complete_agents,
-            ..Discovery::default()
+        Ok(Inventory {
+            matches: guard.met(),
+            discovery: Discovery {
+                sessions: sessions.into_values().map(|(_, _, raw)| raw).collect(),
+                diagnostics,
+                complete_agents,
+                ..Discovery::default()
+            },
         })
     }
 
@@ -551,6 +720,8 @@ impl Source for Cursor {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
         sqlite::require_full_read(Agent::Cursor, options)?;
+        let guard = Guard::new(&self.bound)?;
+        self.validate(raw, &guard)?;
         let dependencies = CursorDependencies::from_paths(&raw.dependencies)?;
         let path = dependencies.transcript;
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -574,26 +745,37 @@ impl Source for Cursor {
         };
         let owner = if dependencies.own_metadata == dependencies.parent_metadata {
             own.clone()
-        } else if let Ok(meta) = metadata(dependencies.parent_metadata) {
-            meta
         } else {
-            diagnostics.push(diagnostic(
-                Agent::Cursor,
-                path,
-                "metadata_unavailable",
-                "Cursor parent metadata is missing or malformed",
-            ));
-            Value::Null
+            match metadata(dependencies.parent_metadata) {
+                Ok(meta) => meta,
+                Err(Error::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound && own.is_object() =>
+                {
+                    own.clone()
+                }
+                Err(_) => {
+                    diagnostics.push(diagnostic(
+                        Agent::Cursor,
+                        path,
+                        "metadata_unavailable",
+                        "Cursor parent metadata is missing or malformed",
+                    ));
+                    Value::Null
+                }
+            }
         };
         let db = if dependencies.database.exists() {
             let result = raw.snapshot.as_ref().map_or_else(
                 || {
-                    sqlite::snapshot_at(dependencies.database, self.staging.as_deref())
+                    sqlite::guarded_snapshot(dependencies.database, self.staging.as_deref(), &guard)
                         .and_then(|(snapshot, _)| db_metadata(&snapshot))
                 },
                 |snapshot| db_metadata(snapshot),
             );
-            result.ok()
+            match result {
+                Err(error @ Error::Excluded(_)) => return Err(error),
+                result => result.ok(),
+            }
         } else {
             Some(Value::Null)
         };
@@ -633,7 +815,7 @@ impl Source for Cursor {
         };
         let mut pending = None;
         let mut index = 0;
-        let tally = records(path, self.now_ms, &mut |line, record| {
+        let tally = records(path, self.bound.now_ms, &mut |line, record| {
             let mut entries = normalize(record);
             assign_source_ids(&format!("line:{line}"), &mut entries);
             for mut entry in entries {
@@ -695,7 +877,10 @@ impl Source for Cursor {
     }
 
     fn drifted(&self, raw: &RawSession) -> bool {
-        fingerprint(&raw.dependencies).map_or(true, |current| current != raw.fingerprint)
+        Guard::new(&self.bound)
+            .and_then(|guard| self.validate(raw, &guard))
+            .and_then(|()| fingerprint(&raw.dependencies))
+            .map_or(true, |current| current != raw.fingerprint)
     }
 }
 
@@ -710,7 +895,12 @@ mod tests {
         let writer = rusqlite::Connection::open(&database).unwrap();
         writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES('0', '7b226e616d65223a226669727374227d');").unwrap();
         let mut snapshots = BTreeMap::new();
-        let first = snapshot_for(&database, &mut snapshots, None).unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(directory.path(), &BTreeMap::new()).unwrap(),
+            0,
+        );
+        let guard = Guard::new(&ctx).unwrap();
+        let first = snapshot_for(&database, &mut snapshots, None, &guard).unwrap();
         assert_eq!(db_metadata(&first).unwrap()["name"], "first");
         writer
             .execute(
@@ -718,7 +908,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        let later = snapshot_for(&database, &mut snapshots, None).unwrap();
+        let later = snapshot_for(&database, &mut snapshots, None, &guard).unwrap();
         assert_eq!(db_metadata(&later).unwrap()["name"], "later");
         assert_eq!(
             snapshots[&database].0,

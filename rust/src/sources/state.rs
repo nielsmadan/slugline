@@ -36,6 +36,33 @@ pub struct Discovery {
     pub complete_agents: BTreeSet<Agent>,
 }
 
+/// Discovery with a separate report of the entries that matched in this operation.
+#[derive(Debug, Default)]
+pub struct Inventory {
+    pub discovery: Discovery,
+    pub matches: crate::ExclusionMatches,
+}
+
+impl Inventory {
+    pub fn into_discovery(mut self, agent: Agent) -> Discovery {
+        if self.matches.left_out {
+            let advisory = Diagnostic {
+                agent: Some(agent),
+                source: None,
+                code: "sessions_excluded".into(),
+                message: format!(
+                    "Sessions or files on the exclusion list were left out: {}",
+                    self.matches.entries.entries().join(", ")
+                ),
+            };
+            if !self.discovery.advisories.contains(&advisory) {
+                self.discovery.advisories.push(advisory);
+            }
+        }
+        self.discovery
+    }
+}
+
 /// A session a caller already knows, keyed by its source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownSource {
@@ -47,11 +74,11 @@ pub struct KnownSource {
 /// Caller-provided knowledge that lets discovery skip work for unchanged sources.
 pub trait DiscoveryLookup {
     fn known(&self, source: &str) -> Option<KnownSource>;
-    /// Whether the caller can parse `candidate` without a new private snapshot.
+    /// Return `true` to let discovery omit a snapshot when cached session data can be reused.
     fn reuse_snapshot(&self, _source: &str, _candidate: &KnownSource) -> bool {
         false
     }
-    /// Optional content-hash reuse check for SQLite stores when caller verifies contents.
+    /// When `wants_content_verify` is true, return `true` if `content_hash` matches the cached session.
     fn verify_content(&self, _source: &str, _content_hash: &str) -> bool {
         true
     }
@@ -108,6 +135,11 @@ impl Default for ParseOptions {
 
 /// Hooks into a single parse pass over an uncompressed transcript.
 pub trait ParseObserver {
+    /// Check that the supplied source and options match the observer before prefix verification.
+    fn verify_options(&self, _raw: &RawSession, _options: &ParseOptions) -> Result<()> {
+        Ok(())
+    }
+
     /// Called once on the open transcript before reading from `consumed`. An error aborts the
     /// parse: [`crate::Error::Callback`] is returned unchanged, and any other error is reported as
     /// [`crate::Error::ResumeRejected`] when resuming (a nonzero offset or a guard).
@@ -120,10 +152,13 @@ pub trait ParseObserver {
 
 /// The outcome of parsing one session.
 ///
-/// `consumed` and `lines` cover newline-terminated lines only and are `None` for sources that
-/// cannot resume. `malformed` counts terminated malformed lines; `torn` reports a nonblank
-/// unterminated final line. `boundary_session` and `boundary_entries` are the session and entry
-/// count at `consumed`, before any native title lookup.
+/// `consumed` and `lines` count bytes and lines through the last newline. Both are `None` for
+/// sources without byte-offset support. For resumable JSONL, `malformed` counts malformed
+/// terminated lines and `torn` flags a nonblank unterminated final line. SQLite readers count
+/// malformed records. `boundary_session` and `boundary_entries` capture the session and entry
+/// count at `consumed`, before Codex `session_index` titles are applied.
+/// An unterminated header after a nonzero boundary leaves `boundary_session` unset because
+/// its metadata can change the origin of earlier entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedSession {
     pub session: Session,

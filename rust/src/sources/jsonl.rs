@@ -9,8 +9,8 @@ use super::{
     value::{diagnostic, fingerprint, flatten, io, string, timestamp, tool_text},
 };
 use crate::{
-    Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Kind, Result, Searchable,
-    Session, SessionKey, Timestamp, TitleOrigin, origin,
+    Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Error, Inventory, Kind, Result,
+    Searchable, Session, SessionKey, Timestamp, TitleOrigin, exclude::Guard, origin,
 };
 use scan::{Scan, decoded, leading, modified_ms, open_regular, recent, scan, scan_file};
 use serde_json::Value;
@@ -30,6 +30,7 @@ pub use titles::{UNAVAILABLE_TITLE_MARK, drifted, hashed};
 
 /// Reads the JSONL transcripts of Claude Code, Codex, Droid or Pi.
 pub struct FileReader {
+    bound: Option<DiscoveryContext>,
     agent: Agent,
     archives: Vec<PathBuf>,
     shared: Option<PathBuf>,
@@ -73,7 +74,10 @@ fn readable(path: PathBuf) -> PathBuf {
     }
 }
 
-fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
+fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool, guard: &Guard<'_>) -> Result<()> {
+    if guard.hides(root) {
+        return Ok(());
+    }
     let metadata = fs::symlink_metadata(root).map_err(|e| io(root, e))?;
     if metadata.file_type().is_symlink() {
         return Err(Error::InvalidArgument("source root is a symlink".into()));
@@ -83,11 +87,12 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
         for entry in fs::read_dir(&directory).map_err(|e| io(&directory, e))? {
             let entry = entry.map_err(|e| io(&directory, e))?;
             let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
-            if ty.is_dir() {
+            if ty.is_dir() && !guard.hides(&entry.path()) {
                 directories.push(entry.path());
             } else if ty.is_file()
                 && (entry.path().extension().is_some_and(|x| x == "jsonl")
                     || (zst && compressed(&entry.path())))
+                && !guard.hides(&entry.path())
             {
                 files.push(entry.path());
             }
@@ -98,6 +103,7 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
 
 #[derive(Default)]
 struct Header {
+    line: Option<u64>,
     id: Option<String>,
     parent: Option<String>,
     cwd: Option<PathBuf>,
@@ -117,7 +123,10 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
     match agent {
         Agent::Claude => {
             if let Some(id) = string(record, "sessionId") {
-                if in_subagents_dir(path) {
+                if in_subagents_dir(path)
+                    || (string(record, "agentId").is_some()
+                        && path.iter().any(|name| name == "subagents"))
+                {
                     header.id = string(record, "agentId")
                         .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()));
                     header.parent = Some(id);
@@ -187,8 +196,12 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
 
 fn header(agent: Agent, path: &Path, file: &File) -> Result<Header> {
     let mut header = Header::default();
-    scan_file(path, file, false, &mut |_, record| {
-        Ok(header_record(agent, path, &mut header, record))
+    scan_file(path, file, false, &mut |line, record| {
+        let more = header_record(agent, path, &mut header, record);
+        if !more {
+            header.line = Some(line);
+        }
+        Ok(more)
     })?;
     if agent == Agent::Claude && in_subagents_dir(path) {
         header.origin = Some(EntryOrigin::Subagent);
@@ -329,6 +342,15 @@ pub(crate) fn validate(options: &ParseOptions, path: &Path) -> Result<()> {
             "resume counters and seed session require a nonzero start offset".into(),
         ));
     }
+    if options.start_line > options.start_offset
+        || options.start_index > options.start_offset
+        || options.start_malformed > options.start_line
+    {
+        return Err(rejected(
+            options,
+            Error::InvalidArgument("resume counters exceed the prefix".into()),
+        ));
+    }
     if options.start_offset > 0 && compressed(path) {
         return Err(Error::InvalidArgument(
             "compressed transcripts cannot be read from a byte offset".into(),
@@ -353,6 +375,7 @@ impl FileReader {
         };
         archives.extend(shared.iter().cloned());
         Self {
+            bound: Some(ctx.clone()),
             agent,
             archives,
             shared,
@@ -364,6 +387,7 @@ impl FileReader {
 
     const fn standalone(agent: Agent, now_ms: Timestamp) -> Self {
         Self {
+            bound: None,
             agent,
             archives: Vec::new(),
             shared: None,
@@ -382,17 +406,20 @@ impl FileReader {
             .any(|archive| path.starts_with(archive))
     }
 
-    fn enumerate(&self, root: &Path) -> (Vec<PathBuf>, Vec<Diagnostic>) {
+    fn enumerate(&self, root: &Path, guard: &Guard<'_>) -> (Vec<PathBuf>, Vec<Diagnostic>) {
         let zst = self.agent == Agent::Codex;
         let mut files = Vec::new();
         let mut diagnostics = Vec::new();
-        if walk(root, &mut files, zst).is_err() {
+        if walk(root, &mut files, zst, guard).is_err() {
             diagnostics
                 .push(self.unavailable(root, "Required session store could not be enumerated"));
         }
         for archive in &self.archives {
+            if guard.hides(archive) {
+                continue;
+            }
             let failed = match fs::symlink_metadata(archive) {
-                Ok(metadata) if metadata.is_dir() => walk(archive, &mut files, zst).is_err(),
+                Ok(metadata) if metadata.is_dir() => walk(archive, &mut files, zst, guard).is_err(),
                 Ok(_) => true,
                 Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             };
@@ -436,22 +463,40 @@ impl FileReader {
     fn candidate(
         &self,
         path: &Path,
+        guard: &Guard<'_>,
         marks: Option<&titles::Marks>,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> std::result::Result<Option<Candidate>, Diagnostic> {
         let unreadable = || self.unavailable(path, "Session metadata could not be read");
+        if guard.hides_if_archived(path) {
+            return Ok(None);
+        }
+        if path.to_str().is_none() && !guard.exclusions().is_empty() {
+            return Err(unreadable());
+        }
         let source = path.to_string_lossy().into_owned();
         let mut dependencies = self.dependencies(path);
-        let base = fingerprint(&dependencies).map_err(|_| unreadable())?;
-        dependencies.extend(self.names.iter().map(|names| names.path().to_path_buf()));
         let known: Option<KnownSource> = lookup
             .and_then(|lookup| lookup.known(&source))
             .filter(|known| known.key.agent == self.agent);
+        if guard.hides_any(&dependencies) {
+            return Ok(None);
+        }
+        let base = fingerprint(&dependencies).map_err(|_| unreadable())?;
+        if marks.is_some()
+            && let Some(names) = &self.names
+        {
+            dependencies.push(names.path().to_path_buf());
+        }
         let signed =
             |id: &str| marks.map_or_else(|| base.clone(), |m| m.sign(&base, id, known.as_ref()));
-        let cached = known
-            .as_ref()
-            .filter(|known| known.fingerprint == signed(&known.key.id));
+        let cached = known.as_ref().filter(|known| {
+            known.dependencies == dependencies && known.fingerprint == signed(&known.key.id)
+        });
+        if cached.is_some_and(|known| guard.lists(&known.key)) {
+            return Ok(None);
+        }
+        let cached = cached.filter(|_| !guard.exclusions().has_session_ids());
         if cached.is_none() && !self.admitted(path)? {
             return Ok(None);
         }
@@ -472,6 +517,9 @@ impl FileReader {
             ))
         };
         let (key, modified) = identify().map_err(|_| unreadable())?;
+        if guard.lists(&key) {
+            return Ok(None);
+        }
         Ok(Some(Candidate {
             live: !self.archived(path),
             modified,
@@ -490,6 +538,27 @@ impl FileReader {
         ctx: &DiscoveryContext,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> Result<Discovery> {
+        Ok(self
+            .inventory(ctx, lookup, None)?
+            .into_discovery(self.agent))
+    }
+
+    pub(super) fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        key: Option<&SessionKey>,
+    ) -> Result<Inventory> {
+        let guard = Guard::for_discovery(self.bound.as_ref().unwrap_or(ctx), ctx)?;
+        if key.is_some_and(|key| key.agent != self.agent || guard.lists(key)) {
+            return Ok(Inventory {
+                discovery: Discovery {
+                    complete_agents: BTreeSet::from([self.agent]),
+                    ..Discovery::default()
+                },
+                matches: guard.met(),
+            });
+        }
         let root = match self.agent {
             Agent::Claude => &ctx.roots.claude_projects,
             Agent::Codex => &ctx.roots.codex_sessions,
@@ -497,21 +566,44 @@ impl FileReader {
             Agent::Pi => &ctx.roots.pi_sessions,
             _ => return Err(Error::InvalidArgument("not a JSONL agent".into())),
         };
-        let (files, mut diagnostics) = self.enumerate(root);
-        let marks = self.names.as_ref().map(Names::marks);
+        let (files, mut diagnostics) = self.enumerate(root, &guard);
+        let marks = self
+            .names
+            .as_ref()
+            .filter(|n| !guard.hides(n.path()))
+            .map(|n| n.marks(&guard));
+        let groups: [Vec<_>; 2] = if let Some(key) = key {
+            files
+                .into_iter()
+                .partition::<Vec<_>, _>(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains(&key.id))
+                        || lookup
+                            .and_then(|lookup| lookup.known(&path.to_string_lossy()))
+                            .is_some_and(|known| known.key == *key)
+                })
+                .into()
+        } else {
+            [files, Vec::new()]
+        };
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
-        for path in files {
-            match self.candidate(&path, marks.as_ref(), lookup) {
-                Ok(Some(candidate)) => {
-                    if chosen
-                        .get(&candidate.raw.key.id)
-                        .is_none_or(|old| candidate.beats(old))
-                    {
-                        chosen.insert(candidate.raw.key.id.clone(), candidate);
+        for group in groups {
+            for path in group {
+                match self.candidate(&path, &guard, marks.as_ref(), lookup) {
+                    Ok(Some(candidate)) if key.is_none_or(|key| key == &candidate.raw.key) => {
+                        if chosen
+                            .get(&candidate.raw.key.id)
+                            .is_none_or(|old| candidate.beats(old))
+                        {
+                            chosen.insert(candidate.raw.key.id.clone(), candidate);
+                        }
                     }
+                    Ok(_) => {}
+                    Err(diagnostic) => diagnostics.push(diagnostic),
                 }
-                Ok(None) => {}
-                Err(diagnostic) => diagnostics.push(diagnostic),
+            }
+            if key.is_none_or(|key| chosen.contains_key(&key.id)) {
+                break;
             }
         }
         let complete_agents = if diagnostics.is_empty() {
@@ -519,15 +611,63 @@ impl FileReader {
         } else {
             BTreeSet::new()
         };
-        Ok(Discovery {
-            sessions: chosen
-                .into_values()
-                .map(|candidate| candidate.raw)
-                .collect(),
-            diagnostics,
-            advisories: marks.map(|marks| marks.advisories).unwrap_or_default(),
-            complete_agents,
+        Ok(Inventory {
+            matches: guard.met(),
+            discovery: Discovery {
+                sessions: chosen
+                    .into_values()
+                    .map(|candidate| candidate.raw)
+                    .collect(),
+                diagnostics,
+                advisories: marks.map(|marks| marks.advisories).unwrap_or_default(),
+                complete_agents,
+            },
         })
+    }
+
+    fn check_input(
+        &self,
+        guard: &Guard<'_>,
+        raw: &RawSession,
+        options: &ParseOptions,
+    ) -> Result<()> {
+        if guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        let path = Path::new(&raw.source);
+        if raw.key.agent != self.agent {
+            return Err(Error::InvalidArgument(
+                "source and session agents differ".into(),
+            ));
+        }
+        let hidden = guard.hides_any(&self.dependencies(path))
+            | guard.hides_if_archived(path)
+            | guard.lists_id(self.agent, &fallback_id(self.agent, path))
+            | options
+                .guard
+                .as_ref()
+                .is_some_and(|resume| guard.lists(&resume.key))
+            | options
+                .seed_session
+                .as_ref()
+                .is_some_and(|seed| guard.lists(&seed.key) | guard.hides(Path::new(&seed.source)));
+        guard.check_raw(raw)?;
+        if hidden {
+            return Err(Error::Excluded(guard.met().entries));
+        }
+        Ok(())
+    }
+
+    pub(super) fn drifted(&self, raw: &RawSession) -> bool {
+        if let Some(ctx) = &self.bound
+            && !ctx.exclusions().is_empty()
+            && Guard::new(ctx)
+                .and_then(|guard| self.check_input(&guard, raw, &ParseOptions::default()))
+                .is_err()
+        {
+            return true;
+        }
+        drifted(raw)
     }
 
     fn companions(&self, raw: &RawSession) -> Result<String> {
@@ -548,13 +688,22 @@ impl FileReader {
         })
     }
 
-    fn settings(&self, path: &Path) -> Result<(bool, Option<Diagnostic>)> {
+    fn settings(
+        &self,
+        path: &Path,
+        guard: Option<&Guard<'_>>,
+    ) -> Result<(bool, Option<Diagnostic>)> {
         if self.agent != Agent::Droid {
             return Ok((false, None));
         }
         let settings = path.with_extension("settings.json");
+        if let Some(guard) = guard
+            && guard.hides(&settings)
+        {
+            return Err(Error::Excluded(guard.met().entries));
+        }
         fingerprint(std::slice::from_ref(&settings))?;
-        Ok(match File::open(&settings) {
+        Ok(match open_regular(&settings) {
             Ok(file) => match serde_json::from_reader::<_, Value>(BufReader::new(file)) {
                 Ok(value) if value.is_object() => (
                     value["tags"]
@@ -572,7 +721,9 @@ impl FileReader {
                     )),
                 ),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                (false, None)
+            }
             Err(_) => (
                 false,
                 Some(self.unavailable(&settings, "Settings could not be read")),
@@ -599,10 +750,10 @@ impl FileReader {
         }
     }
 
-    /// Parses one session in a single pass over its open transcript.
+    /// A late header can change earlier entry origins, so check for it before emitting entries.
     #[expect(
         clippy::too_many_lines,
-        reason = "Keep the single pass over one open file together"
+        reason = "Keep header lookup, prefix verification and parsing on one file handle"
     )]
     pub fn parse(
         &self,
@@ -612,11 +763,16 @@ impl FileReader {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
         let path = Path::new(&raw.source);
+        let guard = self.bound.as_ref().map(Guard::new).transpose()?;
+        if let Some(guard) = &guard {
+            self.check_input(guard, raw, options)?;
+        }
         validate(options, path)?;
         let zst = compressed(path);
         let offset = options.start_offset;
         let mut file = open_regular(path)?;
         let h = header(self.agent, path, &file)?;
+        let header_line = h.line;
         let key = SessionKey {
             agent: self.agent,
             id: h
@@ -624,6 +780,22 @@ impl FileReader {
                 .clone()
                 .unwrap_or_else(|| fallback_id(self.agent, path)),
         };
+        if let Some(guard) = &guard
+            && guard.lists(&key)
+        {
+            return Err(Error::Excluded(guard.met().entries));
+        }
+        if guard
+            .as_ref()
+            .is_some_and(|guard| !guard.exclusions().is_empty())
+            && !raw.key.id.is_empty()
+            && raw.key != key
+        {
+            return Err(rejected(
+                options,
+                Error::InvalidArgument("session changed after discovery".into()),
+            ));
+        }
         let metadata = file.metadata().map_err(|e| io(path, e))?;
         let identity = FileIdentity {
             dev: metadata.dev(),
@@ -631,7 +803,10 @@ impl FileReader {
         };
         let companions = self.companions(raw)?;
         if options.guard.as_ref().is_some_and(|guard| {
-            guard.key != key || guard.identity != identity || guard.companions != companions
+            guard.key != key
+                || guard.identity != identity
+                || guard.companions != companions
+                || (offset > 0 && header_line.is_some_and(|line| line > options.start_line))
         }) {
             return Err(Error::ResumeRejected);
         }
@@ -654,7 +829,8 @@ impl FileReader {
         }
         if !zst && let Some(observer) = observer.as_deref_mut() {
             observer
-                .verify_prefix(&mut file, offset)
+                .verify_options(raw, options)
+                .and_then(|()| observer.verify_prefix(&mut file, offset))
                 .map_err(|error| match error {
                     Error::ResumeRejected | Error::Callback(_) => error,
                     _ if offset > 0 || options.guard.is_some() => Error::ResumeRejected,
@@ -673,8 +849,18 @@ impl FileReader {
             .seed_session
             .clone()
             .unwrap_or_else(|| self.session(raw, path, key, h));
+        if self.agent == Agent::Codex
+            && session.title_origin == Some(TitleOrigin::Native)
+            && self
+                .bound
+                .as_ref()
+                .is_some_and(|ctx| !ctx.exclusions().is_empty())
+        {
+            session.title = None;
+            session.title_origin = None;
+        }
         session.source_updated_at = Some(modified_ms(&metadata));
-        let (exec, settings) = self.settings(path)?;
+        let (exec, settings) = self.settings(path, guard.as_ref())?;
         let session_origin = session_origin.or_else(|| exec.then_some(EntryOrigin::System));
         let mut index = options.start_index;
         let mut boundary = None;
@@ -719,15 +905,16 @@ impl FileReader {
             (None, None)
         } else {
             let (session, entries) = boundary.unwrap_or_else(|| (session.clone(), index));
-            (Some(session), Some(entries))
+            let reusable =
+                state.consumed == 0 || header_line.is_none_or(|line| line <= state.lines);
+            (reusable.then_some(session), Some(entries))
         };
         let mut diagnostics: Vec<_> = settings.into_iter().collect();
         let mut recheck = state.recheck;
-        if let Some(lookup) = self
-            .names
-            .as_ref()
-            .map(|names| names.lookup(&session.key.id))
+        if let (Some(names), Some(guard)) = (&self.names, &guard)
+            && !guard.hides(names.path())
         {
+            let lookup = names.lookup(&session.key.id, guard);
             if let Some(title) = lookup.title {
                 session.title = Some(title);
                 session.title_origin = Some(TitleOrigin::Native);
@@ -776,34 +963,64 @@ pub fn parse_file_from_offset(
     observer: Option<&mut dyn ParseObserver>,
     emit: &mut dyn FnMut(Entry) -> Result<()>,
 ) -> Result<ParsedSession> {
-    if !matches!(
-        agent,
-        Agent::Claude | Agent::Codex | Agent::Droid | Agent::Pi
-    ) {
-        return Err(Error::InvalidArgument(format!(
-            "{agent} transcripts cannot be read from a byte offset"
-        )));
+    FileReader::standalone(agent, now_ms).parse_offset(path, options, observer, emit)
+}
+
+impl FileReader {
+    pub(crate) fn for_tail(agent: Agent, ctx: &DiscoveryContext) -> Self {
+        Self {
+            bound: Some(ctx.clone()),
+            shared: ctx.roots.archive.clone(),
+            ..Self::standalone(agent, ctx.now_ms)
+        }
     }
-    if compressed(path) {
-        return Err(Error::InvalidArgument(
-            "compressed transcripts cannot be read from a byte offset".into(),
-        ));
-    }
-    let reader = FileReader::standalone(agent, now_ms);
-    let raw = RawSession {
-        key: SessionKey {
+    pub(crate) fn parse_offset(
+        &self,
+        path: &Path,
+        options: &ParseOptions,
+        observer: Option<&mut dyn ParseObserver>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<ParsedSession> {
+        let agent = self.agent;
+        if path.to_str().is_none()
+            && self
+                .bound
+                .as_ref()
+                .is_some_and(|ctx| !ctx.exclusions().is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "guarded transcript path is not UTF-8".into(),
+            ));
+        }
+        if !matches!(
             agent,
-            id: String::new(),
-        },
-        source: path.to_string_lossy().into_owned(),
-        dependencies: reader.dependencies(path),
-        fingerprint: super::Fingerprint {
-            signature: String::new(),
-            title_mark: None,
-        },
-        snapshot: None,
-    };
-    reader.parse(&raw, options, observer, emit)
+            Agent::Claude | Agent::Codex | Agent::Droid | Agent::Pi
+        ) {
+            return Err(Error::InvalidArgument(format!(
+                "{agent} transcripts cannot be read from a byte offset"
+            )));
+        }
+        if compressed(path) {
+            return Err(Error::InvalidArgument(
+                "compressed transcripts cannot be read from a byte offset".into(),
+            ));
+        }
+
+        let raw = RawSession {
+            key: SessionKey {
+                agent,
+                id: String::new(),
+            },
+            source: path.to_string_lossy().into_owned(),
+            dependencies: self.dependencies(path),
+            fingerprint: super::Fingerprint {
+                signature: String::new(),
+                title_mark: None,
+            },
+            snapshot: None,
+        };
+        self.parse(&raw, options, observer, emit)
+    }
 }
 
 fn update_metadata(session: &mut Session, record: &Value) {
@@ -928,7 +1145,7 @@ const fn tool_origin(origin: EntryOrigin) -> bool {
     matches!(origin, EntryOrigin::ToolCall | EntryOrigin::ToolResult)
 }
 
-// Tool calls and results in one block list merge as in slimetrail, so their ids stay stable.
+// Merging adjacent tool blocks preserves the source IDs of later entries.
 fn mergeable(last: &Entry, part: &Part) -> bool {
     last.kind == part.kind
         && last.subtype == part.subtype
@@ -1278,5 +1495,294 @@ fn normalize(agent: Agent, record: &Value) -> Vec<Entry> {
             message_entries(agent, record)
         }
         _ => metadata_entries(agent, record),
+    }
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+    use crate::{
+        Exclusions, TailCursor, discover_agent, locate_session, read_from_offset_in, read_raw,
+        resolve_roots,
+    };
+
+    #[test]
+    fn path_checks_precede_every_open_even_with_stale_dependencies() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let path = ctx.roots.droid_sessions.join("session.jsonl");
+        let settings = path.with_extension("settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"type":"session_start","id":"other"}"#).unwrap();
+        fs::write(&settings, "{}").unwrap();
+        let mut raw = discover_agent(&ctx, Agent::Droid)
+            .unwrap()
+            .sessions
+            .remove(0);
+        read_raw(&ctx, &raw).unwrap();
+        assert_eq!(
+            scan::OPENED.take(),
+            [path.clone(), path.clone(), settings.clone()]
+        );
+        raw.dependencies.clear();
+        for list in [
+            Exclusions::new(BTreeSet::new(), [path.clone()]).unwrap(),
+            Exclusions::new(BTreeSet::new(), [settings]).unwrap(),
+            Exclusions::new(
+                BTreeSet::from([SessionKey {
+                    agent: Agent::Droid,
+                    id: "session".into(),
+                }]),
+                [],
+            )
+            .unwrap(),
+        ] {
+            let held = ctx.clone().with_exclusions(list);
+            assert!(
+                discover_agent(&held, Agent::Droid)
+                    .unwrap()
+                    .sessions
+                    .is_empty()
+            );
+            assert!(locate_session(&held, &raw.key).unwrap().raw.is_none());
+            assert!(matches!(read_raw(&held, &raw), Err(Error::Excluded(_))));
+            assert!(matches!(
+                read_from_offset_in(&held, Agent::Droid, &path, &TailCursor::default(), None),
+                Err(Error::Excluded(_))
+            ));
+            assert!(FileReader::new(Agent::Droid, &held).drifted(&raw));
+            assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+        }
+    }
+
+    #[test]
+    fn known_key_and_explicit_key_stop_before_open() {
+        struct Known(KnownSource);
+        impl DiscoveryLookup for Known {
+            fn known(&self, _: &str) -> Option<KnownSource> {
+                Some(self.0.clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let path = ctx.roots.pi_sessions.join("renamed.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"type":"session","id":"hidden"}"#).unwrap();
+        let raw = discover_agent(&ctx, Agent::Pi).unwrap().sessions.remove(0);
+        assert_eq!(scan::OPENED.take(), std::slice::from_ref(&path));
+        let list = Exclusions::new(BTreeSet::from([raw.key.clone()]), []).unwrap();
+        let ctx = ctx.with_exclusions(list.clone());
+        let known = Known(KnownSource {
+            key: raw.key.clone(),
+            dependencies: raw.dependencies,
+            fingerprint: raw.fingerprint,
+        });
+        let reader = FileReader::new(Agent::Pi, &ctx);
+        let found = reader.inventory(&ctx, Some(&known), None).unwrap();
+        assert_eq!(found.matches.entries, list);
+        assert!(found.discovery.sessions.is_empty());
+        let located = locate_session(&ctx, &raw.key).unwrap();
+        assert!(located.complete && located.raw.is_none());
+        assert_eq!(located.advisories[0].code, "sessions_excluded");
+        assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+        fs::write(&path, r#"{"type":"session","id":"replacement"}"#).unwrap();
+        let changed = reader.inventory(&ctx, Some(&known), None).unwrap();
+        assert_eq!(changed.discovery.sessions[0].key.id, "replacement");
+        assert!(changed.matches.entries.is_empty());
+        assert_eq!(scan::OPENED.take(), [path]);
+        let wrong = "codex:replacement".parse().unwrap();
+        let found = reader.inventory(&ctx, None, Some(&wrong)).unwrap();
+        assert!(found.discovery.sessions.is_empty());
+        assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn targeted_lookup_opens_named_and_known_candidates_only() {
+        struct Known(PathBuf, KnownSource);
+        impl DiscoveryLookup for Known {
+            fn known(&self, source: &str) -> Option<KnownSource> {
+                (Path::new(source) == self.0).then(|| self.1.clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let named = ctx.roots.pi_sessions.join("target.jsonl");
+        let renamed = named.with_file_name("renamed.jsonl");
+        let other = named.with_file_name("other.jsonl");
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        let start = std::time::SystemTime::now();
+        for (age, (path, id)) in
+            (1..).zip([(&named, "target"), (&renamed, "target"), (&other, "other")])
+        {
+            fs::write(path, format!(r#"{{"type":"session","id":"{id}"}}"#)).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(start + std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        let key: SessionKey = "pi:target".parse().unwrap();
+        let reader = FileReader::new(Agent::Pi, &ctx);
+        let locate = |lookup: Option<&dyn DiscoveryLookup>| {
+            let found = reader.inventory(&ctx, lookup, Some(&key)).unwrap();
+            (
+                found.discovery.sessions[0].source.clone(),
+                scan::OPENED.take(),
+            )
+        };
+        assert_eq!(
+            locate(None),
+            (named.to_string_lossy().into(), vec![named.clone()])
+        );
+        let stale = KnownSource {
+            key: key.clone(),
+            dependencies: vec![renamed.clone()],
+            fingerprint: fingerprint(std::slice::from_ref(&other)).unwrap(),
+        };
+        assert_eq!(
+            locate(Some(&Known(renamed.clone(), stale))),
+            (
+                renamed.to_string_lossy().into(),
+                vec![renamed.clone(), named.clone()]
+            )
+        );
+        fs::remove_file(&named).unwrap();
+        assert_eq!(
+            locate(None),
+            (renamed.to_string_lossy().into(), vec![other, renamed])
+        );
+    }
+
+    #[test]
+    fn antigravity_companions_protect_archive_probes_and_cached_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        let path = archive.join("antigravity/child.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT"}"#,
+        )
+        .unwrap();
+        let raw = discover_agent(&ctx, Agent::Antigravity)
+            .unwrap()
+            .sessions
+            .remove(0);
+        assert_eq!(raw.dependencies, std::slice::from_ref(&path));
+        assert!(scan::OPENED.take().contains(&path));
+        for companion in ["annotations/child.pbtxt", "conversations/child.db-wal"] {
+            let list = Exclusions::new(
+                BTreeSet::new(),
+                [ctx.roots.antigravity_data.join(companion)],
+            )
+            .unwrap();
+            assert_eq!(
+                list.matching(&ctx.roots, home.path(), &raw.key, &raw.dependencies),
+                list
+            );
+            let held = ctx.clone().with_exclusions(list);
+            let found = crate::discover(&held).unwrap();
+            assert!(found.sessions.is_empty());
+            assert!(!scan::OPENED.take().contains(&path));
+        }
+    }
+
+    #[test]
+    fn a_cached_workflow_parent_cannot_hide_a_listed_child_identity() {
+        struct Known(KnownSource);
+        impl DiscoveryLookup for Known {
+            fn known(&self, _: &str) -> Option<KnownSource> {
+                Some(self.0.clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let path = ctx
+            .roots
+            .claude_projects
+            .join("parent/subagents/workflows/step.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"type":"user","agentId":"hidden","sessionId":"parent"}"#,
+        )
+        .unwrap();
+        let raw = discover_agent(&ctx, Agent::Claude)
+            .unwrap()
+            .sessions
+            .remove(0);
+        let known = Known(KnownSource {
+            key: "claude:parent".parse().unwrap(),
+            dependencies: raw.dependencies,
+            fingerprint: raw.fingerprint,
+        });
+        let list = Exclusions::new(BTreeSet::from([raw.key]), []).unwrap();
+        let ctx = ctx.with_exclusions(list.clone());
+        let reader = FileReader::new(Agent::Claude, &ctx);
+        let found = reader.inventory(&ctx, Some(&known), None).unwrap();
+        assert_eq!(found.matches.entries, list);
+        assert!(found.discovery.sessions.is_empty());
+    }
+
+    #[test]
+    fn archive_probes_skip_a_transcript_with_a_listed_companion() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        let droid = archive.join("session.jsonl");
+        let settings = droid.with_extension("settings.json");
+        let cursor = archive.join("chat.jsonl");
+        let store = cursor.with_extension("").join("store.db");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&droid, r#"{"type":"session_start","id":"session"}"#).unwrap();
+        fs::write(&settings, "{}").unwrap();
+        fs::write(&cursor, r#"{"role":"user","message":{"content":"prompt"}}"#).unwrap();
+        fs::write(&store, "unreadable").unwrap();
+        let list = Exclusions::new(BTreeSet::new(), [settings, store]).unwrap();
+        let ctx = ctx.with_exclusions(list.clone());
+        for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Droid] {
+            let found = FileReader::new(agent, &ctx)
+                .inventory(&ctx, None, None)
+                .unwrap();
+            assert_eq!(found.matches.entries, list);
+            assert!(found.discovery.sessions.is_empty());
+            assert!(matches!(
+                read_from_offset_in(&ctx, agent, &droid, &TailCursor::default(), None),
+                Err(Error::Excluded(_))
+            ));
+        }
+        assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn archive_probes_skip_missing_listed_companions_before_format_detection() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        fs::create_dir_all(archive).unwrap();
+        let hidden = archive.join("chat.jsonl");
+        let neighbor = archive.join("neighbor.jsonl");
+        fs::write(&hidden, r#"{"role":"user","message":{"content":"hidden"}}"#).unwrap();
+        fs::write(
+            &neighbor,
+            r#"{"type":"user","sessionId":"neighbor","message":"shown"}"#,
+        )
+        .unwrap();
+        let chat = hidden.with_extension("");
+        for path in [
+            chat.join("meta.json"),
+            chat.join("store.db-wal"),
+            chat.clone(),
+        ] {
+            let list = Exclusions::new(BTreeSet::new(), [path]).unwrap();
+            let held = ctx.clone().with_exclusions(list.clone());
+            let found = FileReader::new(Agent::Claude, &held)
+                .inventory(&held, None, None)
+                .unwrap();
+            assert_eq!(found.matches.entries, list);
+            assert_eq!(found.discovery.sessions[0].key.id, "neighbor");
+            let opened = scan::OPENED.take();
+            assert!(opened.contains(&neighbor));
+            assert!(!opened.contains(&hidden));
+        }
     }
 }

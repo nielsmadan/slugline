@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Exclusions, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -233,11 +233,36 @@ pub struct Roots {
 pub struct DiscoveryContext {
     pub roots: Roots,
     pub now_ms: Timestamp,
+    #[serde(default, skip_serializing_if = "Exclusions::is_empty")]
+    exclusions: Exclusions,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) indexing: bool,
 }
 
 impl DiscoveryContext {
     pub const fn new(roots: Roots, now_ms: Timestamp) -> Self {
-        Self { roots, now_ms }
+        Self {
+            roots,
+            now_ms,
+            exclusions: Exclusions::empty(),
+            indexing: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_exclusions(mut self, exclusions: Exclusions) -> Self {
+        self.exclusions = exclusions;
+        self
+    }
+
+    pub const fn exclusions(&self) -> &Exclusions {
+        &self.exclusions
+    }
+
+    #[must_use]
+    pub const fn with_indexing(mut self) -> Self {
+        self.indexing = true;
+        self
     }
 }
 

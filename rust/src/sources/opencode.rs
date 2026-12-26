@@ -2,12 +2,12 @@
 
 use super::{
     Discovery, DiscoveryLookup, Fingerprint, ParseObserver, ParseOptions, ParsedSession,
-    PrivateSnapshot, RawSession, Source, sqlite,
+    RawSession, Source, sqlite,
     value::{diagnostic, flatten, string, tool_text},
 };
 use crate::{
     Agent, DiscoveryContext, Entry, EntryOrigin, Kind, Result, Searchable, Session, SessionKey,
-    Timestamp, TitleOrigin, hex::hex, origin,
+    Timestamp, TitleOrigin, exclude::Guard, hex::hex, origin,
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 const LEGACY_MESSAGE: &str =
@@ -28,24 +27,21 @@ const UNSUPPORTED_SCHEMA_MESSAGE: &str = "OpenCode database has an unsupported s
 const SCHEMA_LABEL: &str = "OpenCode database";
 
 /// Reads `OpenCode` 2 sessions; not resumable from a byte offset.
-pub struct Opencode {
-    staging: Option<PathBuf>,
-}
+pub struct Opencode(sqlite::Reader);
 
 impl Opencode {
-    fn snapshot_for(&self, raw: &RawSession) -> Result<Arc<PrivateSnapshot>> {
-        sqlite::snapshot_for(raw, self.staging.as_deref(), "OpenCode")
+    pub fn new(ctx: &DiscoveryContext) -> Self {
+        Self(sqlite::Reader {
+            bound: ctx.clone(),
+            staging: None,
+            agent: Agent::Opencode,
+        })
     }
 
-    pub const fn new(_: &DiscoveryContext) -> Self {
-        Self { staging: None }
-    }
-
-    /// Takes database snapshots inside `staging`, a private `0700` directory.
-    pub(crate) fn with_staging(staging: &Path) -> Self {
-        Self {
-            staging: Some(staging.into()),
-        }
+    pub(crate) fn with_staging(ctx: &DiscoveryContext, staging: &Path) -> Self {
+        let mut reader = Self::new(ctx);
+        reader.0.staging = Some(staging.into());
+        reader
     }
 }
 
@@ -83,6 +79,7 @@ impl Queries {
         }
         let message_created = sqlite::optional(&message, "time_created");
         let message_updated = sqlite::optional(&message, "time_updated");
+        let visible = sqlite::visible("session_id");
         let part_updated = sqlite::optional(&part, "time_updated");
         Ok(Self {
             sessions: format!(
@@ -97,43 +94,65 @@ impl Queries {
             parts: has_parts
                 .then(|| "SELECT message_id, ordinal, data FROM session_part".to_string()),
             message_aggregates: format!(
-                "SELECT session_id, count(*), max(seq), max(rowid), max({message_updated}) FROM session_message GROUP BY session_id"
+                "SELECT session_id, count(*), max(seq), max(rowid), max({message_updated}) FROM session_message WHERE {visible} GROUP BY session_id COLLATE BINARY"
             ),
             part_aggregates: has_parts.then(|| {
                 format!(
-                    "SELECT session_id, count(*), max(rowid), max({part_updated}) FROM session_part GROUP BY session_id"
+                    "SELECT session_id, count(*), max(rowid), max({part_updated}) FROM session_part WHERE {visible} GROUP BY session_id COLLATE BINARY"
                 )
             }),
         })
     }
 
     fn header(&self) -> String {
-        format!("{} WHERE id=?", self.sessions)
+        format!("{} WHERE id COLLATE BINARY=?", self.sessions)
     }
 
     fn messages_of(&self) -> String {
-        format!("{} WHERE session_id=? ORDER BY seq", self.messages)
+        format!(
+            "{} WHERE session_id COLLATE BINARY=? ORDER BY seq",
+            self.messages
+        )
     }
 
     fn parts_of(&self) -> Option<String> {
-        self.parts
-            .as_ref()
-            .map(|parts| format!("{parts} WHERE session_id=? ORDER BY message_id, ordinal"))
+        self.parts.as_ref().map(|parts| {
+            format!("{parts} WHERE session_id COLLATE BINARY=? ORDER BY message_id, ordinal")
+        })
     }
 }
 
-fn change_keys(connection: &Connection, queries: &Queries) -> Result<Vec<(String, Fingerprint)>> {
+fn change_keys(
+    connection: &Connection,
+    queries: &Queries,
+    guard: &Guard<'_>,
+    target: Option<&str>,
+) -> Result<Vec<(String, Fingerprint)>> {
+    sqlite::record_ids(
+        connection,
+        "session_v2",
+        "id",
+        Agent::Opencode,
+        guard,
+        target,
+    )?;
+    let hidden = guard.ids(Agent::Opencode);
+    let params = (&hidden, target);
     let rows = connection
-        .prepare(&queries.sessions)?
-        .query_map([], |row| {
+        .prepare(&format!(
+            "{} WHERE {}",
+            queries.sessions,
+            sqlite::visible("id")
+        ))?
+        .query_map(params, |row| {
             Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
         })?
         .collect::<std::result::Result<Vec<(String, Vec<Value>)>, _>>()?;
-    let messages = sqlite::aggregates(connection, &queries.message_aggregates)?;
+    let messages = sqlite::aggregates(connection, &queries.message_aggregates, params)?;
     let parts = queries
         .part_aggregates
         .as_deref()
-        .map(|sql| sqlite::aggregates(connection, sql))
+        .map(|sql| sqlite::aggregates(connection, sql, params))
         .transpose()?
         .unwrap_or_default();
     rows.into_iter()
@@ -334,7 +353,11 @@ enum Inventory {
     Legacy,
 }
 
-fn migration_pending(connection: &Connection) -> Result<bool> {
+fn migration_pending(
+    connection: &Connection,
+    guard: &Guard<'_>,
+    target: Option<&str>,
+) -> Result<bool> {
     let value: Option<String> = if sqlite::table_exists(connection, "kv")? {
         connection
             .query_row(
@@ -355,25 +378,51 @@ fn migration_pending(connection: &Connection) -> Result<bool> {
     if completed || !sqlite::table_exists(connection, "session")? {
         return Ok(false);
     }
-    Ok(
-        connection.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| {
-            row.get::<_, i64>(0)
-        })? != 0,
-    )
+    legacy_rows(connection, guard, target)
+}
+
+fn legacy_rows(connection: &Connection, guard: &Guard<'_>, target: Option<&str>) -> Result<bool> {
+    if !sqlite::columns(connection, "session")?.contains("id") {
+        return Ok(
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| row.get(0))?
+        );
+    }
+    sqlite::record_ids(connection, "session", "id", Agent::Opencode, guard, target)?;
+    Ok(connection.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE {})",
+            sqlite::visible("id")
+        ),
+        (guard.ids(Agent::Opencode), target),
+        |row| row.get(0),
+    )?)
 }
 
 fn inventory(
     ctx: &DiscoveryContext,
     lookup: Option<&dyn DiscoveryLookup>,
     staging: Option<&Path>,
+    guard: &Guard<'_>,
+    target: Option<&str>,
 ) -> Result<Inventory> {
     let path = &ctx.roots.opencode_db;
     let dependencies = sqlite::dependencies(path);
-    let (snapshot, _) = sqlite::snapshot_at(path, staging)?;
+    let (snapshot, _) = sqlite::guarded_snapshot(path, staging, guard)?;
     let connection = sqlite::open(&snapshot)?;
     let transaction = connection.unchecked_transaction()?;
     if !sqlite::table_exists(&transaction, "session_v2")? {
         if sqlite::table_exists(&transaction, "session")? {
+            if !guard.exclusions().is_empty()
+                && !legacy_rows(&transaction, guard, target)?
+                && connection.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?
+            {
+                return Ok(Inventory::Ready {
+                    sessions: vec![],
+                    migration_pending: false,
+                });
+            }
             return Ok(Inventory::Legacy);
         }
         return Err(crate::Error::InvalidArgument(
@@ -381,7 +430,7 @@ fn inventory(
         ));
     }
     let queries = Queries::new(&transaction)?;
-    let found = change_keys(&transaction, &queries)?;
+    let found = change_keys(&transaction, &queries, guard, target)?;
     let store = sqlite::Store {
         agent: Agent::Opencode,
         path,
@@ -393,7 +442,7 @@ fn inventory(
     });
     Ok(Inventory::Ready {
         sessions,
-        migration_pending: migration_pending(&transaction)?,
+        migration_pending: migration_pending(&transaction, guard, target)?,
     })
 }
 
@@ -658,58 +707,97 @@ impl Source for Opencode {
         ctx: &DiscoveryContext,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> Result<Discovery> {
-        match inventory(ctx, lookup, self.staging.as_deref()) {
-            Ok(Inventory::Ready {
-                sessions,
-                migration_pending,
-            }) => Ok(Discovery {
-                sessions,
-                diagnostics: migration_pending
-                    .then(|| {
-                        diagnostic(
-                            Agent::Opencode,
-                            &ctx.roots.opencode_db,
-                            "migration_pending",
-                            MIGRATION_MESSAGE,
-                        )
-                    })
-                    .into_iter()
-                    .collect(),
-                complete_agents: if migration_pending {
-                    BTreeSet::new()
-                } else {
-                    BTreeSet::from([Agent::Opencode])
+        Ok(self
+            .inventory(ctx, lookup, None)?
+            .into_discovery(self.agent()))
+    }
+
+    fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        key: Option<&SessionKey>,
+    ) -> Result<super::Inventory> {
+        let guard = Guard::for_discovery(&self.0.bound, ctx)?;
+        let staging = self.0.staging.as_deref();
+        let discovery = if key.is_some_and(|key| key.agent != self.agent() || guard.lists(key))
+            | sqlite::hidden_store(&guard, &ctx.roots.opencode_db, staging)
+        {
+            Discovery {
+                complete_agents: BTreeSet::from([self.agent()]),
+                ..Discovery::default()
+            }
+        } else {
+            match inventory(ctx, lookup, staging, &guard, key.map(|key| key.id.as_str())) {
+                Ok(Inventory::Ready {
+                    sessions,
+                    migration_pending,
+                }) => Discovery {
+                    sessions,
+                    diagnostics: migration_pending
+                        .then(|| {
+                            diagnostic(
+                                Agent::Opencode,
+                                &ctx.roots.opencode_db,
+                                "migration_pending",
+                                MIGRATION_MESSAGE,
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    complete_agents: if migration_pending {
+                        BTreeSet::new()
+                    } else {
+                        BTreeSet::from([Agent::Opencode])
+                    },
+                    ..Discovery::default()
                 },
-                ..Discovery::default()
-            }),
-            Ok(Inventory::Legacy) => Ok(Discovery {
-                diagnostics: vec![diagnostic(
-                    Agent::Opencode,
-                    &ctx.roots.opencode_db,
-                    "unsupported_legacy_store",
-                    LEGACY_MESSAGE,
-                )],
-                ..Discovery::default()
-            }),
-            Err(_) => {
-                let (code, message) = if !ctx.roots.opencode_db.exists()
-                    && ctx.roots.opencode_legacy_storage.exists()
-                {
-                    ("unsupported_legacy_store", LEGACY_MESSAGE)
-                } else {
-                    ("source_unavailable", UNAVAILABLE_MESSAGE)
-                };
-                Ok(Discovery {
+                Ok(Inventory::Legacy) => Discovery {
                     diagnostics: vec![diagnostic(
                         Agent::Opencode,
                         &ctx.roots.opencode_db,
-                        code,
-                        message,
+                        "unsupported_legacy_store",
+                        LEGACY_MESSAGE,
                     )],
                     ..Discovery::default()
-                })
+                },
+                Err(crate::Error::Excluded(_)) => Discovery {
+                    complete_agents: BTreeSet::from([Agent::Opencode]),
+                    ..Discovery::default()
+                },
+                Err(_)
+                    if !ctx.roots.opencode_db.exists()
+                        && guard.hides(&ctx.roots.opencode_legacy_storage) =>
+                {
+                    Discovery {
+                        complete_agents: BTreeSet::from([Agent::Opencode]),
+                        ..Discovery::default()
+                    }
+                }
+                Err(_) => {
+                    let (code, message) = if !ctx.roots.opencode_db.exists()
+                        && ctx.roots.opencode_legacy_storage.exists()
+                    {
+                        ("unsupported_legacy_store", LEGACY_MESSAGE)
+                    } else {
+                        ("source_unavailable", UNAVAILABLE_MESSAGE)
+                    };
+                    Discovery {
+                        diagnostics: vec![diagnostic(
+                            Agent::Opencode,
+                            &ctx.roots.opencode_db,
+                            code,
+                            message,
+                        )],
+                        ..Discovery::default()
+                    }
+                }
             }
-        }
+        };
+        Ok(super::Inventory {
+            discovery,
+            matches: guard.met(),
+        })
     }
 
     fn parse(
@@ -720,7 +808,8 @@ impl Source for Opencode {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
         sqlite::require_full_read(Agent::Opencode, options)?;
-        let snapshot = self.snapshot_for(raw)?;
+        let guard = Guard::new(&self.0.bound)?;
+        let snapshot = self.0.snapshot_for(raw, &guard)?;
         let connection = sqlite::open(&snapshot)?;
         let transaction = connection.unchecked_transaction()?;
         let queries = Queries::new(&transaction)?;
@@ -812,9 +901,14 @@ impl Source for Opencode {
         })
     }
 
+    fn drifted(&self, raw: &RawSession) -> bool {
+        self.0.drifted(raw)
+    }
+
     fn content_hashes(&self, sessions: &[&RawSession]) -> Result<BTreeMap<String, String>> {
         let mut hashes = BTreeMap::new();
-        for (snapshot, raws) in sqlite::grouped(sessions, self.staging.as_deref(), "OpenCode")? {
+        let guard = Guard::new(&self.0.bound)?;
+        for (snapshot, raws) in self.0.grouped(sessions, &guard)? {
             let connection = sqlite::open(&snapshot)?;
             let transaction = connection.unchecked_transaction()?;
             let queries = Queries::new(&transaction)?;

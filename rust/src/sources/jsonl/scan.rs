@@ -33,7 +33,7 @@ pub(crate) struct Scan {
     pub(crate) recheck: bool,
 }
 
-/// Counts from a stateless scan of a JSONL file.
+/// A recent invalid final line without a newline sets `recheck` in a plain file.
 pub struct Tally {
     pub malformed: u64,
     pub recheck: bool,
@@ -83,8 +83,24 @@ pub(crate) fn scan(
     reader: &mut dyn BufRead,
     path: &Path,
     state: &mut Scan,
-    mut observer: Option<&mut dyn ParseObserver>,
+    observer: Option<&mut dyn ParseObserver>,
     visit: &mut dyn FnMut(u64, &Value, bool) -> Result<bool>,
+) -> Result<()> {
+    scan_positioned(
+        reader,
+        path,
+        state,
+        observer,
+        &mut |line, _, record, terminated| visit(line, record, terminated),
+    )
+}
+
+pub(crate) fn scan_positioned(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    state: &mut Scan,
+    mut observer: Option<&mut dyn ParseObserver>,
+    visit: &mut dyn FnMut(u64, u64, &Value, bool) -> Result<bool>,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     loop {
@@ -97,6 +113,7 @@ pub(crate) fn scan(
             break;
         }
         let line = state.lines + 1;
+        let offset = state.consumed;
         let terminated = bytes.last() == Some(&b'\n');
         if terminated {
             state.lines = line;
@@ -111,7 +128,7 @@ pub(crate) fn scan(
         state.torn |= !terminated;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) if value.is_object() && (terminated || state.policy.emit_torn) => {
-                if !visit(line, &value, terminated)? {
+                if !visit(line, offset, &value, terminated)? {
                     break;
                 }
             }
@@ -124,6 +141,11 @@ pub(crate) fn scan(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static OPENED:std::cell::RefCell<Vec<std::path::PathBuf>>=const{std::cell::RefCell::new(Vec::new())};
+}
+
 pub(crate) fn open_regular(path: &Path) -> Result<File> {
     let metadata = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
     if !metadata.is_file() {
@@ -131,6 +153,8 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
             "transcript must be a regular file".into(),
         ));
     }
+    #[cfg(test)]
+    OPENED.with_borrow_mut(|paths| paths.push(path.to_owned()));
     File::open(path).map_err(|e| io(path, e))
 }
 
@@ -165,7 +189,7 @@ pub(super) fn scan_file(
     Ok(state.tally())
 }
 
-/// Visits every JSON object record of a JSONL file (plain or `.jsonl.zst`) with its line number.
+/// Visits JSON objects with one-based line numbers. Return `Ok(false)` for the tally so far.
 pub fn records(
     path: &Path,
     now_ms: Timestamp,

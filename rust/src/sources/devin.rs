@@ -1,13 +1,13 @@
 //! Devin CLI sessions in a private snapshot of its `sessions.db`.
 
 use super::{
-    Discovery, DiscoveryLookup, ParseObserver, ParseOptions, ParsedSession, PrivateSnapshot,
-    RawSession, Source, sqlite,
+    Discovery, DiscoveryLookup, ParseObserver, ParseOptions, ParsedSession, RawSession, Source,
+    sqlite,
     value::{diagnostic, flatten, string},
 };
 use crate::{
     Agent, DiscoveryContext, Entry, EntryOrigin, Kind, Result, Searchable, Session, SessionKey,
-    Timestamp, TitleOrigin, hex::hex, origin,
+    Timestamp, TitleOrigin, exclude::Guard, hex::hex, origin,
 };
 use rusqlite::{Connection, Row};
 use serde_json::{Value, json};
@@ -15,28 +15,24 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 /// Reads Devin sessions and their subagent chains; not resumable from a byte offset.
-pub struct Devin {
-    staging: Option<PathBuf>,
-}
+pub struct Devin(sqlite::Reader);
 
 impl Devin {
-    fn snapshot_for(&self, raw: &RawSession) -> Result<Arc<PrivateSnapshot>> {
-        sqlite::snapshot_for(raw, self.staging.as_deref(), "Devin")
+    pub fn new(ctx: &DiscoveryContext) -> Self {
+        Self(sqlite::Reader {
+            bound: ctx.clone(),
+            staging: None,
+            agent: Agent::Devin,
+        })
     }
 
-    pub const fn new(_: &DiscoveryContext) -> Self {
-        Self { staging: None }
-    }
-
-    /// Takes database snapshots inside `staging`, a private `0700` directory.
-    pub(crate) fn with_staging(staging: &Path) -> Self {
-        Self {
-            staging: Some(staging.into()),
-        }
+    pub(crate) fn with_staging(ctx: &DiscoveryContext, staging: &Path) -> Self {
+        let mut reader = Self::new(ctx);
+        reader.0.staging = Some(staging.into());
+        reader
     }
 }
 
@@ -92,38 +88,43 @@ impl Queries {
     }
 
     fn header(&self) -> String {
-        format!("{} WHERE id=?", self.sessions)
+        format!("{} WHERE id COLLATE BINARY=?", self.sessions)
     }
 
     fn head(&self) -> String {
         format!(
-            "SELECT chain_node_id, {} FROM subagent_heads WHERE session_id=? AND agent_id=?",
+            "SELECT chain_node_id, {} FROM subagent_heads WHERE session_id COLLATE BINARY=? AND agent_id COLLATE BINARY=?",
             sqlite::optional(&self.heads, "updated_at"),
         )
     }
 
-    fn nodes_of(&self) -> String {
-        format!("{} WHERE session_id=? ORDER BY node_id", self.nodes)
+    fn has_heads(&self) -> bool {
+        ["session_id", "agent_id", "chain_node_id"]
+            .iter()
+            .all(|name| self.heads.contains(*name))
     }
 }
+
+const CHILD_ID: &str = "session_id || '/' || agent_id";
 
 fn subagent_heads(
     connection: &Connection,
     queries: &Queries,
+    hidden: &str,
+    target: Option<&str>,
 ) -> Result<Vec<(String, String, Value)>> {
     let heads = &queries.heads;
-    if !["session_id", "agent_id", "chain_node_id"]
-        .iter()
-        .all(|name| heads.contains(*name))
-    {
+    if !queries.has_heads() || target.is_some_and(|id| !id.contains('/')) {
         return Ok(Vec::new());
     }
+    let visible = sqlite::visible(CHILD_ID);
     Ok(connection
         .prepare(&format!(
-            "SELECT session_id, agent_id, chain_node_id, {} FROM subagent_heads ORDER BY session_id, agent_id",
+            "SELECT session_id, agent_id, chain_node_id, {} FROM subagent_heads WHERE {} AND {visible} ORDER BY session_id COLLATE BINARY, agent_id COLLATE BINARY",
             sqlite::optional(heads, "updated_at"),
+            sqlite::unlisted("session_id"),
         ))?
-        .query_map([], |row| {
+        .query_map((hidden,target), |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -131,6 +132,118 @@ fn subagent_heads(
             ))
         })?
         .collect::<std::result::Result<_, _>>()?)
+}
+
+// Discovery, parsing and hashing must skip nodes reachable only from excluded subagents.
+struct NodeScope {
+    parents: String,
+    restricted: BTreeMap<String, BTreeSet<i64>>,
+}
+
+impl NodeScope {
+    fn new(
+        connection: &Connection,
+        queries: &Queries,
+        guard: &Guard<'_>,
+        parents: &BTreeSet<&str>,
+    ) -> Result<Self> {
+        let mut restricted = BTreeMap::new();
+        if queries.has_heads() && guard.exclusions().has_session_ids() {
+            let listed = guard.devin_parents();
+            let candidates = parents.intersection(&listed).copied().collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                let mut statement = connection.prepare(&format!(
+                    "SELECT session_id, {CHILD_ID} FROM subagent_heads
+                     WHERE session_id COLLATE BINARY IN (SELECT value FROM json_each(?1))
+                     AND {CHILD_ID} IN (SELECT value FROM json_each(?2))"
+                ))?;
+                let mut rows = statement
+                    .query((serde_json::to_string(&candidates)?, guard.ids(Agent::Devin)))?;
+                let mut matched = BTreeMap::<String, Vec<String>>::new();
+                while let Some(row) = rows.next()? {
+                    let id = row.get::<_, String>(1)?;
+                    if guard.lists_id(Agent::Devin, &id) {
+                        matched.entry(row.get(0)?).or_default().push(id);
+                    }
+                }
+                for (parent, ids) in matched {
+                    let hidden = serde_json::to_string(&ids)?;
+                    let visible = visible_nodes(connection, &parent, &hidden)?;
+                    restricted.insert(parent, visible);
+                }
+            }
+        }
+        Ok(Self {
+            parents: serde_json::to_string(parents)?,
+            restricted,
+        })
+    }
+
+    const fn predicate() -> &'static str {
+        "session_id COLLATE BINARY IN (SELECT value FROM json_each(?1))
+         AND (session_id COLLATE BINARY NOT IN (SELECT key FROM json_each(?2))
+              OR (session_id COLLATE BINARY, node_id) IN
+                 (SELECT parent.key, node.value FROM json_each(?2) parent, json_each(parent.value) node))"
+    }
+
+    fn params(&self) -> Result<(&str, String)> {
+        Ok((&self.parents, serde_json::to_string(&self.restricted)?))
+    }
+
+    fn restriction_digests(&self) -> BTreeMap<&str, String> {
+        self.restricted
+            .iter()
+            .map(|(parent, ids)| {
+                let mut digest = Sha256::new();
+                for id in ids {
+                    digest.update(id.to_le_bytes());
+                }
+                (parent.as_str(), hex(digest.finalize()))
+            })
+            .collect()
+    }
+}
+
+fn visible_nodes(connection: &Connection, parent: &str, hidden: &str) -> Result<BTreeSet<i64>> {
+    let roots = format!(
+        "SELECT main_chain_id FROM sessions WHERE id COLLATE BINARY=?1
+         UNION ALL SELECT chain_node_id FROM subagent_heads
+         WHERE session_id COLLATE BINARY=?1 AND {CHILD_ID} NOT IN (SELECT value FROM json_each(?2))"
+    );
+    let mut heads = connection
+        .prepare_cached(&roots)?
+        .query_map((parent, hidden), |row| row.get::<_, Option<i64>>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let metadata = sqlite::optional(&sqlite::columns(connection, "message_nodes")?, "metadata");
+    let chains = format!(
+        "WITH RECURSIVE chain(id) AS (
+            SELECT value FROM json_each(?2)
+            UNION
+            SELECT parent_node_id FROM message_nodes JOIN chain ON node_id=chain.id
+            WHERE session_id COLLATE BINARY=?1
+         )
+         SELECT node_id, {metadata} FROM message_nodes
+         WHERE session_id COLLATE BINARY=?1 AND node_id IN (SELECT id FROM chain)"
+    );
+    let mut statement = connection.prepare_cached(&chains)?;
+    let mut visible = BTreeSet::new();
+    while !heads.is_empty() {
+        let mut rows = statement.query((parent, serde_json::to_string(&heads)?))?;
+        heads.clear();
+        while let Some(row) = rows.next()? {
+            if visible.insert(row.get(0)?) {
+                heads.extend(
+                    row.get::<_, Option<String>>(1)?
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|value| value["summarized_from"].as_i64()),
+                );
+            }
+        }
+    }
+    Ok(visible)
 }
 
 #[derive(Default)]
@@ -176,20 +289,19 @@ fn node_select(connection: &Connection) -> Result<String> {
 fn node_digests(
     connection: &Connection,
     queries: &Queries,
-    needed: &BTreeSet<&str>,
+    scope: &NodeScope,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    let query = format!("{} ORDER BY session_id, node_id", queries.nodes);
+    let query = format!(
+        "{} WHERE {} ORDER BY session_id COLLATE BINARY, node_id",
+        queries.nodes,
+        NodeScope::predicate()
+    );
     let mut statement = connection.prepare(&query)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(scope.params()?)?;
     let mut digests = BTreeMap::new();
     let mut current: Option<(String, Sha256)> = None;
     while let Some(row) = rows.next()? {
-        let Some(session) = row
-            .get::<_, Option<String>>(5)?
-            .filter(|session| needed.contains(session.as_str()))
-        else {
-            continue;
-        };
+        let session = row.get::<_, String>(5)?;
         if current.as_ref().is_none_or(|(id, _)| *id != session) {
             if let Some((id, hasher)) = current.take() {
                 digests.insert(id, hasher.finalize().to_vec());
@@ -227,9 +339,11 @@ fn content_hashes(
     connection: &Connection,
     queries: &Queries,
     ids: &BTreeSet<&str>,
+    guard: &Guard<'_>,
 ) -> Result<BTreeMap<String, String>> {
     let parents = ids.iter().map(|id| split(id).0).collect();
-    let digests = node_digests(connection, queries, &parents)?;
+    let scope = NodeScope::new(connection, queries, guard, &parents)?;
+    let digests = node_digests(connection, queries, &scope)?;
     ids.iter()
         .map(|id| {
             Ok((
@@ -244,16 +358,35 @@ fn discovery(
     ctx: &DiscoveryContext,
     lookup: Option<&dyn DiscoveryLookup>,
     staging: Option<&Path>,
+    guard: &Guard<'_>,
+    target: Option<&str>,
 ) -> Result<Vec<RawSession>> {
     let path = &ctx.roots.devin_sessions_db;
     let dependencies = sqlite::dependencies(path);
-    let (snapshot, _) = sqlite::snapshot_at(path, staging)?;
+    let (snapshot, _) = sqlite::guarded_snapshot(path, staging, guard)?;
     let connection = sqlite::open(&snapshot)?;
     let transaction = connection.unchecked_transaction()?;
     let queries = Queries::new(&transaction)?;
+    let hidden = guard.ids(Agent::Devin);
+    let parent = target.map(|id| split(id).0);
+    sqlite::record_ids(&transaction, "sessions", "id", Agent::Devin, guard, parent)?;
+    if queries.has_heads() {
+        sqlite::record_ids(
+            &transaction,
+            "subagent_heads",
+            CHILD_ID,
+            Agent::Devin,
+            guard,
+            target,
+        )?;
+    }
     let rows = transaction
-        .prepare(&queries.sessions)?
-        .query_map([], |row| {
+        .prepare(&format!(
+            "{} WHERE {}",
+            queries.sessions,
+            sqlite::visible("id")
+        ))?
+        .query_map((&hidden, parent), |row| {
             Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
         })?
         .collect::<std::result::Result<Vec<(String, Vec<Value>)>, _>>()?;
@@ -261,15 +394,32 @@ fn discovery(
     for (id, row) in &rows {
         by_id.entry(id.as_str()).or_insert(row);
     }
+    let scope = NodeScope::new(
+        &transaction,
+        &queries,
+        guard,
+        &by_id.keys().copied().collect(),
+    )?;
     let nodes = sqlite::aggregates(
         &transaction,
-        "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes GROUP BY session_id",
+        &format!(
+            "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes WHERE {} GROUP BY session_id COLLATE BINARY",
+            NodeScope::predicate()
+        ),
+        scope.params()?,
     )?;
-    let aggregate = |id: &str| nodes.get(id).cloned().unwrap_or(Value::Null);
+    let restricted = scope.restriction_digests();
+    let aggregate = |id: &str| {
+        let totals = nodes.get(id).cloned().unwrap_or(Value::Null);
+        match restricted.get(id) {
+            Some(digest) => json!([totals, digest]),
+            None => totals,
+        }
+    };
     let parents = rows
         .iter()
         .map(|(id, row)| (id.clone(), json!(["session", row, aggregate(id)])));
-    let children = subagent_heads(&transaction, &queries)?
+    let children = subagent_heads(&transaction, &queries, &hidden, target)?
         .into_iter()
         .filter_map(|(session, agent, head)| {
             let row = by_id.get(session.as_str())?;
@@ -277,10 +427,10 @@ fn discovery(
                 format!("{session}/{agent}"),
                 json!(["subagent", row, aggregate(&session), head]),
             ))
-        })
-        .collect::<Vec<_>>();
+        });
     let found = parents
         .chain(children)
+        .filter(|(id, _)| target.is_none_or(|target| target == id))
         .map(|(id, key)| {
             if id.is_empty() {
                 return Err(crate::Error::InvalidArgument(
@@ -298,7 +448,7 @@ fn discovery(
         snapshot: &snapshot,
     };
     Ok(sqlite::raw_sessions(&found, lookup, &store, |ids| {
-        content_hashes(&transaction, &queries, ids)
+        content_hashes(&transaction, &queries, ids, guard)
     }))
 }
 
@@ -309,12 +459,16 @@ fn seconds(value: Option<i64>) -> Option<Timestamp> {
 fn node_rows(
     connection: &Connection,
     queries: &Queries,
-    session: &str,
+    scope: &NodeScope,
     content: &mut Content,
     mut visit: impl FnMut(&Row<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut statement = connection.prepare_cached(&queries.nodes_of())?;
-    let mut rows = statement.query([session])?;
+    let mut statement = connection.prepare_cached(&format!(
+        "{} WHERE {} ORDER BY node_id",
+        queries.nodes,
+        NodeScope::predicate()
+    ))?;
+    let mut rows = statement.query(scope.params()?)?;
     while let Some(row) = rows.next()? {
         hash_node(&mut content.nodes, row)?;
         visit(row)?;
@@ -325,12 +479,12 @@ fn node_rows(
 fn load_nodes(
     connection: &Connection,
     queries: &Queries,
-    session: &str,
+    scope: &NodeScope,
     content: &mut Content,
 ) -> Result<(BTreeMap<i64, Node>, u64)> {
     let mut nodes = BTreeMap::new();
     let mut malformed = 0;
-    node_rows(connection, queries, session, content, |row| {
+    node_rows(connection, queries, scope, content, |row| {
         let message = row
             .get::<_, Option<String>>(2)?
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -662,26 +816,50 @@ impl Source for Devin {
         ctx: &DiscoveryContext,
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> Result<Discovery> {
-        discovery(ctx, lookup, self.staging.as_deref()).map_or_else(
-            |_| {
-                Ok(Discovery {
-                    diagnostics: vec![diagnostic(
-                        Agent::Devin,
-                        &ctx.roots.devin_sessions_db,
-                        "source_unavailable",
-                        "Devin sessions database could not be read consistently or has an unsupported schema",
-                    )],
-                    ..Discovery::default()
-                })
+        Ok(self
+            .inventory(ctx, lookup, None)?
+            .into_discovery(self.agent()))
+    }
+
+    fn inventory(
+        &self,
+        ctx: &DiscoveryContext,
+        lookup: Option<&dyn DiscoveryLookup>,
+        key: Option<&SessionKey>,
+    ) -> Result<super::Inventory> {
+        let guard = Guard::for_discovery(&self.0.bound, ctx)?;
+        let staging = self.0.staging.as_deref();
+        let sessions = if key.is_some_and(|key| key.agent != self.agent() || guard.lists(key))
+            | sqlite::hidden_store(&guard, &ctx.roots.devin_sessions_db, staging)
+        {
+            Ok(Vec::new())
+        } else {
+            discovery(ctx, lookup, staging, &guard, key.map(|key| key.id.as_str()))
+        };
+        let discovery = match sessions {
+            Ok(sessions) => Discovery {
+                sessions,
+                complete_agents: BTreeSet::from([Agent::Devin]),
+                ..Discovery::default()
             },
-            |sessions| {
-                Ok(Discovery {
-                    sessions,
-                    complete_agents: BTreeSet::from([Agent::Devin]),
-                    ..Discovery::default()
-                })
+            Err(crate::Error::Excluded(_)) => Discovery {
+                complete_agents: BTreeSet::from([Agent::Devin]),
+                ..Discovery::default()
             },
-        )
+            Err(_) => Discovery {
+                diagnostics: vec![diagnostic(
+                    Agent::Devin,
+                    &ctx.roots.devin_sessions_db,
+                    "source_unavailable",
+                    "Devin sessions database could not be read consistently or has an unsupported schema",
+                )],
+                ..Discovery::default()
+            },
+        };
+        Ok(super::Inventory {
+            discovery,
+            matches: guard.met(),
+        })
     }
 
     fn parse(
@@ -692,7 +870,8 @@ impl Source for Devin {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
         sqlite::require_full_read(Agent::Devin, options)?;
-        let snapshot = self.snapshot_for(raw)?;
+        let guard = Guard::new(&self.0.bound)?;
+        let snapshot = self.0.snapshot_for(raw, &guard)?;
         let connection = sqlite::open(&snapshot)?;
         let transaction = connection.unchecked_transaction()?;
         let queries = Queries::new(&transaction)?;
@@ -707,7 +886,8 @@ impl Source for Devin {
             &header,
             &mut content,
         )?;
-        let (nodes, mut malformed) = load_nodes(&transaction, &queries, parent_id, &mut content)?;
+        let scope = NodeScope::new(&transaction, &queries, &guard, &BTreeSet::from([parent_id]))?;
+        let (nodes, mut malformed) = load_nodes(&transaction, &queries, &scope, &mut content)?;
         let mut order = Vec::new();
         let complete_chain =
             head.is_none_or(|head| expand(&nodes, head, &mut BTreeSet::new(), &mut order));
@@ -791,14 +971,19 @@ impl Source for Devin {
         })
     }
 
+    fn drifted(&self, raw: &RawSession) -> bool {
+        self.0.drifted(raw)
+    }
+
     fn content_hashes(&self, sessions: &[&RawSession]) -> Result<BTreeMap<String, String>> {
         let mut hashes = BTreeMap::new();
-        for (snapshot, raws) in sqlite::grouped(sessions, self.staging.as_deref(), "Devin")? {
+        let guard = Guard::new(&self.0.bound)?;
+        for (snapshot, raws) in self.0.grouped(sessions, &guard)? {
             let connection = sqlite::open(&snapshot)?;
             let transaction = connection.unchecked_transaction()?;
             let queries = Queries::new(&transaction)?;
             let ids = raws.iter().map(|raw| raw.key.id.as_str()).collect();
-            let found = content_hashes(&transaction, &queries, &ids)?;
+            let found = content_hashes(&transaction, &queries, &ids, &guard)?;
             for raw in raws {
                 if let Some(hash) = found.get(&raw.key.id) {
                     hashes.insert(raw.source.clone(), hash.clone());
