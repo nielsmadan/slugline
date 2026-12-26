@@ -496,7 +496,12 @@ impl FileReader {
         if cached.is_some_and(|known| guard.lists(&known.key)) {
             return Ok(None);
         }
-        let cached = cached.filter(|_| !guard.exclusions().has_session_ids());
+        let named = |id: &str| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(id))
+        };
+        let cached =
+            cached.filter(|known| !guard.exclusions().has_session_ids() || named(&known.key.id));
         if cached.is_none() && !self.admitted(path)? {
             return Ok(None);
         }
@@ -1721,6 +1726,37 @@ mod guarded_tests {
         let found = reader.inventory(&ctx, Some(&known), None).unwrap();
         assert_eq!(found.matches.entries, list);
         assert!(found.discovery.sessions.is_empty());
+    }
+
+    #[test]
+    fn an_unrelated_listed_id_keeps_the_cached_identity_of_a_named_file() {
+        struct Known(KnownSource);
+        impl DiscoveryLookup for Known {
+            fn known(&self, _: &str) -> Option<KnownSource> {
+                Some(self.0.clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let path = ctx.roots.claude_projects.join("project/kept.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"type":"user","sessionId":"kept"}"#).unwrap();
+        let raw = discover_agent(&ctx, Agent::Claude)
+            .unwrap()
+            .sessions
+            .remove(0);
+        let known = Known(KnownSource {
+            key: raw.key.clone(),
+            dependencies: raw.dependencies,
+            fingerprint: raw.fingerprint,
+        });
+        let list = Exclusions::new(BTreeSet::from(["claude:other".parse().unwrap()]), []).unwrap();
+        let ctx = ctx.with_exclusions(list);
+        let reader = FileReader::new(Agent::Claude, &ctx);
+        scan::OPENED.take();
+        let found = reader.inventory(&ctx, Some(&known), None).unwrap();
+        assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+        assert_eq!(found.discovery.sessions[0].key, raw.key);
     }
 
     #[test]
