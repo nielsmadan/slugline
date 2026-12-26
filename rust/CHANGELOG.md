@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+### Features
+
+- Report record_timestamp_ms on record-scoped usage diagnostics (#6)
+- Report parent and root session on usage facts (#9)
+
+### Fixes
+
+- Read paginated Codex subagent usage from start ordinal (#7)
+- Skip non-model Antigravity planner responses in usage reader (#8)
+
 ## 0.3.0 - 2026-12-25
 
 ### Features
