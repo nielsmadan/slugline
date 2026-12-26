@@ -108,6 +108,9 @@ live conversation is the first available native database, legacy `.pb` file, exp
 in that order. The reader fingerprints local files and resolved metadata separately. A change to
 an unrelated summary can leave the conversation's fingerprint intact.
 
+An invalid session ID under `brain/` makes the inventory incomplete only when its
+`.system_generated/logs/` directory holds a visible regular `transcript*.jsonl` file.
+
 Native steps still determine membership. A legacy `.pb` can identify the source while the entries
 come from the exports. For a live legacy conversation, the reader
 combines `transcript_full.jsonl` and `transcript.jsonl` by step index. An agreeing complete record

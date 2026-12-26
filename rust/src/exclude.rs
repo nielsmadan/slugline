@@ -1,6 +1,6 @@
 use crate::{
     Agent, DiscoveryContext, Error, Result, Roots, SessionKey,
-    sources::{RawSession, cursor, sqlite, valid_id},
+    sources::{RawSession, antigravity, cursor, sqlite, valid_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +17,8 @@ const VERSION: u32 = 1;
 pub struct Exclusions {
     sessions: BTreeSet<SessionKey>,
     paths: BTreeSet<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    aliases: BTreeSet<(PathBuf, PathBuf)>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,8 @@ pub struct Exclusions {
 struct Stored {
     sessions: BTreeSet<SessionKey>,
     paths: BTreeSet<PathBuf>,
+    #[serde(default)]
+    aliases: BTreeSet<(PathBuf, PathBuf)>,
 }
 
 #[derive(Deserialize)]
@@ -69,10 +73,30 @@ fn check_path(path: &Path) -> Result<()> {
 impl TryFrom<Stored> for Exclusions {
     type Error = Error;
 
-    fn try_from(Stored { sessions, paths }: Stored) -> Result<Self> {
+    fn try_from(
+        Stored {
+            sessions,
+            paths,
+            aliases,
+        }: Stored,
+    ) -> Result<Self> {
         sessions.iter().try_for_each(check_id)?;
-        paths.iter().try_for_each(|path| check_path(path))?;
-        Ok(Self { sessions, paths })
+        for path in paths.iter().chain(aliases.iter().map(|(_, alias)| alias)) {
+            check_path(path)?;
+            if path.components().any(|part| part == Component::ParentDir) {
+                return Err(Error::InvalidArgument(
+                    "invalid stored exclusion path".into(),
+                ));
+            }
+        }
+        if aliases.iter().any(|(target, _)| !paths.contains(target)) {
+            return Err(Error::InvalidArgument("unknown exclusion target".into()));
+        }
+        Ok(Self {
+            sessions,
+            paths,
+            aliases,
+        })
     }
 }
 
@@ -81,6 +105,7 @@ impl Exclusions {
         Self {
             sessions: BTreeSet::new(),
             paths: BTreeSet::new(),
+            aliases: BTreeSet::new(),
         }
     }
 
@@ -104,14 +129,19 @@ impl Exclusions {
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
         sessions.iter().try_for_each(check_id)?;
-        let paths = paths
-            .into_iter()
-            .map(|path| {
-                check_path(&path)?;
-                source_identity(&path)
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self { sessions, paths })
+        let mut list = Self {
+            sessions,
+            ..Self::empty()
+        };
+        for path in paths {
+            check_path(&path)?;
+            let target = source_identity(&path)?;
+            if target != path && !path.components().any(|part| part == Component::ParentDir) {
+                list.aliases.insert((target.clone(), path));
+            }
+            list.paths.insert(target);
+        }
+        Ok(list)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -154,6 +184,7 @@ impl Exclusions {
     pub fn union(mut self, other: Self) -> Self {
         self.sessions.extend(other.sessions);
         self.paths.extend(other.paths);
+        self.aliases.extend(other.aliases);
         self
     }
 
@@ -163,6 +194,12 @@ impl Exclusions {
         Self {
             sessions: &self.sessions - &other.sessions,
             paths: &self.paths - &other.paths,
+            aliases: self
+                .aliases
+                .iter()
+                .filter(|(target, _)| !other.paths.contains(target))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -176,6 +213,7 @@ impl Exclusions {
             || self
                 .paths
                 .iter()
+                .chain(self.aliases.iter().map(|(_, alias)| alias))
                 .any(|path| text.contains(&*path.to_string_lossy()))
     }
 
@@ -196,6 +234,7 @@ impl Exclusions {
     fn extend(&mut self, other: &Self) {
         self.sessions.extend(other.sessions.iter().cloned());
         self.paths.extend(other.paths.iter().cloned());
+        self.aliases.extend(other.aliases.iter().cloned());
     }
 
     pub fn entries(&self) -> Vec<String> {
@@ -256,6 +295,9 @@ fn twin(path: &Path) -> Option<PathBuf> {
 /// Create a new matcher when store roots or directory symlinks change.
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
+    aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
+    antigravity: PathBuf,
+    archive: Option<PathBuf>,
     cwd: PathBuf,
     roots: BTreeSet<PathBuf>,
     chats: PathBuf,
@@ -270,11 +312,21 @@ impl<'a> ExclusionMatcher<'a> {
     fn new(exclusions: &'a Exclusions, roots: &Roots, cwd: &Path) -> Self {
         let mut matcher = Self {
             exclusions,
+            aliases: BTreeMap::new(),
+            antigravity: PathBuf::new(),
+            archive: None,
             cwd: cwd.into(),
             roots: BTreeSet::new(),
             chats: PathBuf::new(),
             folders: RefCell::default(),
         };
+        for (target, alias) in &exclusions.aliases {
+            matcher.aliases.entry(alias).or_default().push(target);
+        }
+        if !exclusions.is_empty() {
+            matcher.antigravity.clone_from(&roots.antigravity_data);
+            matcher.archive = roots.archive.as_ref().map(|root| resolved(&cwd.join(root)));
+        }
         if !exclusions.sessions.is_empty() {
             matcher.roots = [
                 &roots.antigravity_data,
@@ -341,16 +393,35 @@ impl<'a> ExclusionMatcher<'a> {
             }
             if !self.exclusions.paths.is_empty() {
                 let other = twin(candidate);
-                matched.paths.extend(
-                    candidate
-                        .ancestors()
-                        .chain(other.as_deref())
-                        .filter(|path| self.exclusions.paths.contains(*path))
-                        .map(Path::to_owned),
-                );
+                for path in candidate.ancestors().chain(other.as_deref()) {
+                    if self.exclusions.paths.contains(path) {
+                        matched.paths.insert(path.to_owned());
+                    }
+                    if let Some(targets) = self.aliases.get(path) {
+                        matched
+                            .paths
+                            .extend(targets.iter().map(|target| target.to_path_buf()));
+                    }
+                }
             }
         }
+        self.restore_aliases(&mut matched);
         matched
+    }
+
+    fn restore_aliases(&self, matched: &mut Exclusions) {
+        if self.exclusions.aliases.is_empty() {
+            return;
+        }
+        for path in &matched.paths {
+            matched.aliases.extend(
+                self.exclusions
+                    .aliases
+                    .range((path.clone(), PathBuf::new())..)
+                    .take_while(|(target, _)| target == path)
+                    .cloned(),
+            );
+        }
     }
 
     fn naming(&self, key: &SessionKey) -> Exclusions {
@@ -361,7 +432,7 @@ impl<'a> ExclusionMatcher<'a> {
                 .filter(|key| self.exclusions.sessions.contains(*key))
                 .cloned()
                 .collect(),
-            paths: BTreeSet::new(),
+            ..Exclusions::empty()
         }
     }
 
@@ -383,6 +454,11 @@ impl<'a> ExclusionMatcher<'a> {
         for path in dependencies {
             matched.extend(&self.hiding(path));
         }
+        if key.agent == Agent::Antigravity && valid_id(&key.id) {
+            for path in antigravity::local_paths(&self.antigravity, &key.id) {
+                matched.extend(&self.hiding(&path));
+            }
+        }
         if key.agent == Agent::Cursor && !self.exclusions.paths.is_empty() {
             let parent = dependencies.first().and_then(|path| cursor::parent(path));
             matched.paths.extend(
@@ -397,6 +473,7 @@ impl<'a> ExclusionMatcher<'a> {
                     })
                     .cloned(),
             );
+            self.restore_aliases(&mut matched);
         }
         matched
     }
@@ -468,6 +545,7 @@ impl<'a> Guard<'a> {
         let mut met = self.met.borrow_mut();
         met.entries.sessions.extend(entries.sessions);
         met.entries.paths.extend(entries.paths);
+        met.entries.aliases.extend(entries.aliases);
         met.left_out = true;
         true
     }
@@ -486,13 +564,29 @@ impl<'a> Guard<'a> {
             .fold(false, |hidden, path| self.hides(path) | hidden)
     }
 
+    pub(crate) fn hides_if_archived(&self, path: &Path, archive: Option<&Path>) -> bool {
+        !self.exclusions().is_empty()
+            && archive.is_some_and(|root| {
+                path.starts_with(root)
+                    || self.matcher.archive.as_ref().is_some_and(|archive| {
+                        self.matcher
+                            .with_resolved_parent(&self.matcher.cwd.join(path))
+                            .starts_with(archive)
+                    })
+            })
+            && self.hides_archive(path)
+    }
+
     // Archive format detection opens files before it knows which reader owns them.
     pub(crate) fn hides_archive(&self, path: &Path) -> bool {
         if self.exclusions().is_empty() {
             return false;
         }
         let chat = path.with_extension("");
+        let id = antigravity::session_id_from_path(path);
         self.hides(path)
+            | (valid_id(&id)
+                && self.hides_any(&antigravity::local_paths(&self.matcher.antigravity, &id)))
             | self.hides(&path.with_extension("settings.json"))
             | self.hides(&chat.join("meta.json"))
             | self.hides_any(&sqlite::dependencies(&chat.join("store.db")))
@@ -510,12 +604,13 @@ impl<'a> Guard<'a> {
             })
     }
 
-    pub(crate) fn lists_subagent_of(&self, devin: &str) -> bool {
+    pub(crate) fn devin_parents(&self) -> BTreeSet<&str> {
         self.exclusions()
             .sessions
             .iter()
-            .filter_map(devin_parent)
-            .any(|parent| parent.id == devin)
+            .filter(|key| key.agent == Agent::Devin)
+            .filter_map(|key| key.id.split_once('/').map(|(parent, _)| parent))
+            .collect()
     }
 
     pub(crate) fn excludes(&self, key: &SessionKey, dependencies: &[PathBuf]) -> bool {

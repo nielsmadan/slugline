@@ -335,6 +335,41 @@ fn full_discovery_reuses_metadata_until_the_shared_revision_changes() {
 }
 
 #[test]
+fn guarded_catalog_rechecks_a_previously_hidden_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    db.execute_batch(
+        "UPDATE conversation_summaries SET workspace_uris=NULL;
+         INSERT INTO conversation_parents VALUES('parent','missing');",
+    )
+    .unwrap();
+    write(&log(root), STEP);
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"missing\",\"workspace\":\"/inherited\"}\n",
+    );
+    let hidden = dir.path().join("private");
+    let alias = root.join("annotations/missing.pbtxt");
+    write(&hidden, "");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    symlink(&hidden, &alias).unwrap();
+    let ctx = exclude(&ctx, [hidden]);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let old = find(&found, "child");
+    assert_eq!(parse(source.as_ref(), old).session.cwd, None);
+    fs::remove_file(alias).unwrap();
+    let target = source.locate(&ctx, &key("child")).unwrap();
+    let current = find(&target, "child");
+    assert!(source.drifted(old));
+    assert_eq!(
+        parse(source.as_ref(), current).session.cwd.as_deref(),
+        Some(Path::new("/inherited"))
+    );
+}
+
+#[test]
 fn guarded_default_discovery_drops_optional_metadata_and_rejects_stale_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let (index, _db) = fixture(dir.path());
@@ -683,6 +718,92 @@ fn standalone_exports_ignore_a_dangling_legacy_companion() {
             .sessions
             .is_empty()
     );
+}
+
+#[test]
+fn indexing_reports_invalid_export_names_in_a_shared_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let path = ctx.roots.archive.as_ref().unwrap().join("chat.2026.jsonl");
+    write(&path, STEP);
+    let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics.len(), 1);
+    assert_eq!(found.diagnostics[0].source.as_deref(), path.to_str());
+    assert_eq!(found.diagnostics[0].code, "source_unavailable");
+    assert_eq!(found.complete_agents, BTreeSet::new());
+}
+
+#[test]
+fn brain_validates_only_directories_and_default_lookup_matches_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let brain = ctx.roots.antigravity_data.join("brain");
+    write(&brain.join(".DS_Store"), "ordinary file");
+    let source = source_for(&ctx, AGENT).unwrap();
+    assert!(
+        source
+            .discover(&ctx)
+            .unwrap()
+            .complete_agents
+            .contains(&AGENT)
+    );
+    let team = brain.join("team.one");
+    write(&team.join(".system_generated/logs/transcript.jsonl"), STEP);
+    let strict = source.discover(&ctx).unwrap();
+    assert_eq!(strict.diagnostics.len(), 1);
+    assert_eq!(strict.diagnostics[0].source.as_deref(), team.to_str());
+    let plain = DiscoveryContext::new(ctx.roots.clone(), 0);
+    let reader = source_for(&plain, AGENT).unwrap();
+    let found = reader.discover(&plain).unwrap();
+    let target = reader.locate(&plain, &key("team.one")).unwrap();
+    assert_eq!(target.sessions.len(), 1);
+    assert_eq!(target.sessions[0].source, find(&found, "team.one").source);
+    assert_eq!(
+        reader
+            .locate(&plain, &key("../brain/team.one"))
+            .unwrap()
+            .sessions
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn invalid_brain_directories_need_a_visible_export_to_affect_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let brain = ctx.roots.antigravity_data.join("brain");
+    let helper = brain.join("helper.dir");
+    let logs = helper.join(".system_generated/logs");
+    let source = source_for(&ctx, AGENT).unwrap();
+    fs::create_dir_all(&helper).unwrap();
+    let empty = source.discover(&ctx).unwrap();
+    assert!(empty.complete_agents.contains(&AGENT));
+    assert_eq!(empty.diagnostics, []);
+
+    write(&logs.join("notes.jsonl"), STEP);
+    write(&logs.join("transcript.txt"), STEP);
+    fs::create_dir_all(logs.join("transcript_dir.jsonl")).unwrap();
+    let other = source.discover(&ctx).unwrap();
+    assert!(other.complete_agents.contains(&AGENT));
+    assert_eq!(other.diagnostics, []);
+
+    let export = logs.join("transcript_backup.jsonl");
+    write(&export, STEP);
+    let found = source.discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics.len(), 1);
+    assert_eq!(found.diagnostics[0].source.as_deref(), helper.to_str());
+    assert!(!found.complete_agents.contains(&AGENT));
+    for path in [export, logs] {
+        let protected = exclude(&ctx, [path]);
+        let inventory = source_for(&protected, AGENT)
+            .unwrap()
+            .inventory(&protected, None, None)
+            .unwrap();
+        assert_eq!(&inventory.matches.entries, protected.exclusions());
+        assert!(inventory.discovery.complete_agents.contains(&AGENT));
+        assert_eq!(inventory.discovery.diagnostics, []);
+    }
 }
 
 #[test]

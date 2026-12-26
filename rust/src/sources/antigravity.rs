@@ -24,6 +24,7 @@ use crate::{
     Timestamp, TitleOrigin,
 };
 use crate::{exclude::Guard, sources::Inventory};
+pub(crate) use discovery::local_paths;
 use discovery::{Policy, legacy};
 use metadata::{
     Annotation, Summary, malformed_metadata, needs_recheck, read_annotation, read_summary,
@@ -167,7 +168,7 @@ fn walk_archive(policy: &Policy, root: &Path, files: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
-fn session_id_from_path(path: &Path) -> String {
+pub(crate) fn session_id_from_path(path: &Path) -> String {
     if let Some(logs) = path.parent()
         && logs.file_name().is_some_and(|n| n == "logs")
         && let Some(sysgen) = logs.parent()
@@ -249,17 +250,27 @@ impl NativeFailure {
     }
 }
 
+enum NativeOpenError {
+    Excluded(Error),
+    Unavailable(NativeFailure),
+}
+
 fn open_native(
     guard: &Guard,
     database: &Path,
     staging: Option<&Path>,
-) -> std::result::Result<(Arc<PrivateSnapshot>, rusqlite::Connection), NativeFailure> {
+) -> std::result::Result<(Arc<PrivateSnapshot>, rusqlite::Connection), NativeOpenError> {
     const UNREAD: &str = "Antigravity native conversation could not be read";
-    let (snapshot, _) = sqlite::guarded_snapshot(database, staging, guard)
-        .map_err(|_| NativeFailure::new(database, UNREAD, true))?;
+    let unavailable =
+        |transient| NativeOpenError::Unavailable(NativeFailure::new(database, UNREAD, transient));
+    let (snapshot, _) =
+        sqlite::guarded_snapshot(database, staging, guard).map_err(|err| match err {
+            Error::Excluded(_) => NativeOpenError::Excluded(err),
+            _ => unavailable(true),
+        })?;
     let connection = sqlite::open(&snapshot)
         .and_then(|connection| native::check(&connection).map(|()| connection))
-        .map_err(|_| NativeFailure::new(database, UNREAD, false))?;
+        .map_err(|_| unavailable(false))?;
     Ok((snapshot, connection))
 }
 
@@ -564,7 +575,8 @@ impl Antigravity {
                     Ok((_snapshot, connection)) => {
                         return self.parse_native(raw, deps, database, &connection, &id, emit);
                     }
-                    Err(failure) => Some(failure),
+                    Err(NativeOpenError::Excluded(err)) => return Err(err),
+                    Err(NativeOpenError::Unavailable(failure)) => Some(failure),
                 }
             }
         };
@@ -809,7 +821,12 @@ fn discover_archived(
             continue;
         }
         if !valid_id(&id) || path.to_str().is_none() {
-            if path.starts_with(archive.join("antigravity")) {
+            if path.starts_with(archive.join("antigravity"))
+                || matches!(
+                    archive_kind(&path),
+                    Ok(ArchiveKind::Agent(Agent::Antigravity))
+                )
+            {
                 diagnostics.push(unavailable(
                     &path,
                     "Antigravity archive name is not a valid session id",
@@ -998,6 +1015,74 @@ pub(crate) fn parse_file_from_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn summary_snapshot_failure_lasts_only_for_the_current_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing();
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root).unwrap();
+        let database = root.join("conversation_summaries.db");
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child');",
+            )
+            .unwrap();
+        let staging = dir.path().join("staging");
+        let reader = Antigravity::with_staging(&ctx, &staging);
+        let policy = Policy::new(&reader, &ctx, None).unwrap();
+        let first = policy.discover(None).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, diagnostic) = read_summary(&policy, &database, None, Some(&staging), "child");
+        assert_eq!(diagnostic.as_ref(), Some(&first.diagnostics[0]));
+        let next = reader.discover(&ctx).unwrap();
+        assert_eq!(next.sessions[0].key.id, "child");
+    }
+
+    #[test]
+    fn native_snapshot_exclusion_after_preflight_stops_export_emission() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        fs::write(&private, "").unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [private.clone()]).unwrap());
+        let root = &ctx.roots.antigravity_data;
+        let logs = export_logs(root, "child");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"prompt\"}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        fs::write(native_database(root, "child"), "invalid SQLite").unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let raw = &found.sessions[0];
+        let policy = Policy::new(&reader, &ctx, None).unwrap();
+        let deps = policy.checked(raw).unwrap();
+        symlink(private, root.join("conversations/child.db-wal")).unwrap();
+        let result = reader.parse_impl(
+            &policy,
+            &deps,
+            raw,
+            &ParseOptions::default(),
+            None,
+            &mut |_| panic!("export emitted after native exclusion"),
+        );
+        assert!(matches!(result, Err(Error::Excluded(_))));
+    }
 
     #[test]
     fn compressed_offset_read_is_rejected_at_offset_zero() {

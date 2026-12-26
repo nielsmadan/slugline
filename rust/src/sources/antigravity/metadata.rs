@@ -621,6 +621,9 @@ pub(super) fn read_summary(
     staging: Option<&Path>,
     id: &str,
 ) -> (Summary, Option<Diagnostic>) {
+    if let Some(failure) = policy.summary_failure.get() {
+        return (Summary::default(), Some(failure.clone()));
+    }
     if let Some(catalog) = policy.summaries.get() {
         return lineage(policy, database, id, |key| {
             query_conversation(
@@ -689,7 +692,7 @@ fn lineage(
     if summary
         .parent
         .as_ref()
-        .is_some_and(|parent| policy.hidden(parent))
+        .is_some_and(|parent| policy.hidden_ancestor(id, parent))
     {
         summary.parent = None;
     }
@@ -712,7 +715,7 @@ fn lineage(
         }
         next = ancestor
             .parent
-            .filter(|parent| summary.fallback.is_none() && !policy.hidden(parent));
+            .filter(|parent| summary.fallback.is_none() && !policy.hidden_ancestor(id, parent));
     }
     (summary, diag)
 }

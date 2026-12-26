@@ -821,8 +821,14 @@ fn cursor_child_keeps_its_store_and_checks_missing_parent_before_fallback() {
     assert_eq!(parsed.session.cwd, Some("/child".into()));
     fs::create_dir_all(meta.parent().unwrap()).unwrap();
     let missing = slugline::locate_session(&ctx, &raw.key).unwrap();
-    assert_eq!(missing.raw.unwrap().dependencies[2], meta);
+    assert!(missing.complete);
+    let missing = missing.raw.unwrap();
+    assert_eq!(missing.dependencies[2], meta);
+    let parsed = slugline::read_raw(&ctx, &missing).unwrap();
+    assert_eq!(parsed.session.cwd, Some("/child".into()));
+    assert!(parsed.complete);
     write(&meta, "{}");
+    assert!(source.drifted(&missing));
     cursor_hidden(&ctx, raw, &meta);
     cursor_hidden(&ctx, raw, meta.parent().unwrap());
     cursor_hidden(&ctx, raw, meta.parent().unwrap().parent().unwrap());
@@ -3066,6 +3072,8 @@ fn guarded_database_sources_validate_all_dependencies_and_pinned_snapshots() {
             .unwrap()
             .sessions
             .remove(0);
+        let listed = excluding(&ctx, &["devin:main", "opencode:main"], &[]);
+        assert!(source_for(&listed, agent).unwrap().drifted(&raw));
         let private = &raw.snapshot.as_ref().unwrap().database;
         for path in raw
             .dependencies
@@ -3075,6 +3083,7 @@ fn guarded_database_sources_validate_all_dependencies_and_pinned_snapshots() {
         {
             let held = excluding(&ctx, &[], std::slice::from_ref(&path));
             let source = source_for(&held, agent).unwrap();
+            assert!(source.drifted(&raw));
             assert!(matches!(
                 slugline::read_raw(&held, &raw),
                 Err(Error::Excluded(_))
@@ -3369,16 +3378,32 @@ fn case_distinct_ids_keep_separate_fingerprints_and_hashes() {
         let found = discover(source.as_ref(), &ctx);
         let hashes = all_hashes(source.as_ref(), &found);
         assert_eq!(hashes.len(), 2);
-        for raw in found.sessions {
+        for raw in &found.sessions {
             let located = slugline::locate_session(&ctx, &raw.key)
                 .unwrap()
                 .raw
                 .unwrap();
             assert_eq!(raw.fingerprint, located.fingerprint);
-            assert_eq!(
-                hashes[&raw.source],
-                parse(source.as_ref(), &raw).0.content_hash.unwrap()
-            );
+            let (parsed, entries) = parse(source.as_ref(), raw);
+            assert_eq!(hashes[&raw.source], parsed.content_hash.unwrap());
+            if agent == Agent::Opencode {
+                assert_eq!(texts(&entries), [raw.key.id.as_str()]);
+            }
+        }
+        if agent == Agent::Opencode {
+            let data = json!({"text": "changed", "time": {"created": 1_786_356_001_000_i64}});
+            let changed = opencode
+                .execute(
+                    "UPDATE original SET data=? WHERE session_id COLLATE BINARY='a'",
+                    [data.to_string()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            let after = all_hashes(source.as_ref(), &discover(source.as_ref(), &ctx));
+            let upper = &find(&found, "A").source;
+            let lower = &find(&found, "a").source;
+            assert_eq!(hashes[upper], after[upper]);
+            assert_ne!(hashes[lower], after[lower]);
         }
     }
 }

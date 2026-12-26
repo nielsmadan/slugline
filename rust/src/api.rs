@@ -329,6 +329,9 @@ pub fn read_from_offset(
 }
 
 /// Like [`read_from_offset`], applying the supplied context's exclusions and clock.
+///
+/// With exclusions, a Codex tail clears a native seed title. An Antigravity tail rebuilds
+/// metadata from the export and retains the seed's timestamps and any derived title.
 pub fn read_from_offset_in(
     ctx: &DiscoveryContext,
     agent: Agent,

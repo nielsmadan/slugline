@@ -158,6 +158,89 @@ fn stale_raw_is_reidentified_before_callbacks_and_tail() {
         read_from_offset_in(&held, Agent::Codex, &path, &TailCursor::default(), None),
         Err(Error::Excluded(_))
     ));
+    write(&path, &CODEX.replace("visible", "replacement"));
+    assert!(matches!(
+        source.parse(&raw, &ParseOptions::default(), None, &mut |_| panic!(
+            "stale entry"
+        )),
+        Err(Error::InvalidArgument(_))
+    ));
+    let tail =
+        read_from_offset_in(&held, Agent::Codex, &path, &TailCursor::default(), None).unwrap();
+    assert_eq!(tail.session.key.id, "replacement");
+    let unguarded = context(dir.path());
+    assert_eq!(
+        read_raw(&unguarded, &raw).unwrap().session.key,
+        tail.session.key
+    );
+}
+
+#[test]
+fn renamed_live_session_beats_a_named_archive_in_both_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.codex_sessions.join("renamed.jsonl");
+    write(&path, CODEX);
+    write(
+        &ctx.roots.archive.as_ref().unwrap().join("visible.jsonl"),
+        CODEX,
+    );
+    let target = key(Agent::Codex, "visible");
+    for found in [find_session(&ctx, &target), locate_session(&ctx, &target)] {
+        assert_eq!(found.unwrap().raw.unwrap().source, path.to_string_lossy());
+    }
+}
+
+#[test]
+fn archive_companions_are_checked_through_directory_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let archive = ctx.roots.archive.as_ref().unwrap();
+    write(&archive.join("visible.jsonl"), CODEX);
+    let alias = dir.path().join("alias");
+    symlink(archive, &alias).unwrap();
+    let list = Exclusions::new(BTreeSet::new(), [archive.join("visible/meta.json")]).unwrap();
+    let held = ctx.with_exclusions(list.clone());
+    let tail = read_from_offset_in(
+        &held,
+        Agent::Codex,
+        &alias.join("visible.jsonl"),
+        &TailCursor::default(),
+        None,
+    );
+    assert!(matches!(tail, Err(Error::Excluded(matches)) if matches == list));
+}
+
+#[test]
+fn stored_exclusions_keep_a_retargeted_spelling_and_the_original_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    let other = dir.path().join("other");
+    let link = dir.path().join("link");
+    write(&original.join("visible.jsonl"), CODEX);
+    write(&other.join("visible.jsonl"), CODEX);
+    symlink(&original, &link).unwrap();
+    let list = Exclusions::new(BTreeSet::new(), [link.clone()]).unwrap();
+    let stored = serde_json::to_value(&list).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    let restored: Exclusions = serde_json::from_value(stored).unwrap();
+    assert_eq!(restored, list);
+    assert_eq!(restored.entries().len(), 1);
+    let held = context(dir.path()).with_exclusions(restored);
+    for root in [&original, &link] {
+        let tail = read_from_offset_in(
+            &held,
+            Agent::Codex,
+            &root.join("visible.jsonl"),
+            &TailCursor::default(),
+            None,
+        );
+        assert!(matches!(tail, Err(Error::Excluded(matches)) if matches == list));
+    }
+    let malformed =
+        serde_json::json!({"sessions": [], "paths": [other.join("a/../visible.jsonl")]});
+    assert!(serde_json::from_value::<Exclusions>(malformed).is_err());
 }
 
 #[test]

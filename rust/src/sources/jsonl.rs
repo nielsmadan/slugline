@@ -15,6 +15,7 @@ use crate::{
 use scan::{Scan, decoded, leading, modified_ms, open_regular, recent, scan, scan_file};
 use serde_json::Value;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{BufReader, Seek, SeekFrom},
@@ -288,13 +289,18 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn beats(&self, other: &Self) -> bool {
-        match (self.live, self.modified).cmp(&(other.live, other.modified)) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => self.raw.source < other.raw.source,
-            std::cmp::Ordering::Less => false,
-        }
+    fn outranked_by(&self, live: bool, modified: i128, path: &Path) -> bool {
+        (live, modified, Reverse(path))
+            > (
+                self.live,
+                self.modified,
+                Reverse(Path::new(&self.raw.source)),
+            )
     }
+}
+
+fn modified_ns(m: &fs::Metadata) -> i128 {
+    i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec())
 }
 
 fn record_id(record: &Value, line: u64) -> String {
@@ -468,12 +474,7 @@ impl FileReader {
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> std::result::Result<Option<Candidate>, Diagnostic> {
         let unreadable = || self.unavailable(path, "Session metadata could not be read");
-        if self
-            .shared
-            .as_ref()
-            .is_some_and(|root| path.starts_with(root))
-            && guard.hides_archive(path)
-        {
+        if guard.hides_if_archived(path, self.shared.as_deref()) {
             return Ok(None);
         }
         if path.to_str().is_none() && !guard.exclusions().is_empty() {
@@ -484,7 +485,7 @@ impl FileReader {
         let known: Option<KnownSource> = lookup
             .and_then(|lookup| lookup.known(&source))
             .filter(|known| known.key.agent == self.agent);
-        if guard.hides_any(&dependencies) | known.as_ref().is_some_and(|k| guard.lists(&k.key)) {
+        if guard.hides_any(&dependencies) {
             return Ok(None);
         }
         let base = fingerprint(&dependencies).map_err(|_| unreadable())?;
@@ -496,10 +497,12 @@ impl FileReader {
         let signed =
             |id: &str| marks.map_or_else(|| base.clone(), |m| m.sign(&base, id, known.as_ref()));
         let cached = known.as_ref().filter(|known| {
-            !guard.exclusions().has_session_ids()
-                && known.fingerprint == signed(&known.key.id)
-                && known.dependencies == dependencies
+            known.dependencies == dependencies && known.fingerprint == signed(&known.key.id)
         });
+        if cached.is_some_and(|known| guard.lists(&known.key)) {
+            return Ok(None);
+        }
+        let cached = cached.filter(|_| !guard.exclusions().has_session_ids());
         if cached.is_none() && !self.admitted(path)? {
             return Ok(None);
         }
@@ -514,10 +517,7 @@ impl FileReader {
                 },
             };
             let m = fs::metadata(path).map_err(|e| io(path, e))?;
-            Ok((
-                key,
-                i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ))
+            Ok((key, modified_ns(&m)))
         };
         let (key, modified) = identify().map_err(|_| unreadable())?;
         if guard.lists(&key) {
@@ -553,7 +553,7 @@ impl FileReader {
         key: Option<&SessionKey>,
     ) -> Result<Inventory> {
         let guard = Guard::for_discovery(self.bound.as_ref().unwrap_or(ctx), ctx)?;
-        if key.is_some_and(|key| guard.lists(key)) {
+        if key.is_some_and(|key| key.agent != self.agent || guard.lists(key)) {
             return Ok(Inventory {
                 discovery: Discovery {
                     complete_agents: BTreeSet::from([self.agent]),
@@ -588,22 +588,28 @@ impl FileReader {
         };
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
         for group in groups {
+            let named_live = key
+                .and_then(|key| chosen.get(&key.id))
+                .is_some_and(|best| best.live);
             for path in group {
+                if let Some(best) = key.and_then(|key| chosen.get(&key.id))
+                    && fs::symlink_metadata(&path).is_ok_and(|meta| {
+                        !best.outranked_by(!self.archived(&path), modified_ns(&meta), &path)
+                    })
+                {
+                    continue;
+                }
                 match self.candidate(&path, &guard, marks.as_ref(), lookup) {
-                    Ok(Some(candidate)) => {
-                        if chosen
-                            .get(&candidate.raw.key.id)
-                            .is_none_or(|old| candidate.beats(old))
-                        {
+                    Ok(Some(candidate)) if key.is_none_or(|key| key == &candidate.raw.key) => {
+                        if chosen.get(&candidate.raw.key.id).is_none_or(|old| {
+                            old.outranked_by(candidate.live, candidate.modified, &path)
+                        }) {
                             chosen.insert(candidate.raw.key.id.clone(), candidate);
                         }
                     }
-                    Ok(None) => {}
-                    Err(diagnostic) => diagnostics.push(diagnostic),
+                    Err(diagnostic) if !named_live => diagnostics.push(diagnostic),
+                    _ => {}
                 }
-            }
-            if key.is_none_or(|key| chosen.contains_key(&key.id)) {
-                break;
             }
         }
         let complete_agents = if diagnostics.is_empty() {
@@ -641,11 +647,7 @@ impl FileReader {
             ));
         }
         let hidden = guard.hides_any(&self.dependencies(path))
-            | (self
-                .shared
-                .as_ref()
-                .is_some_and(|root| path.starts_with(root))
-                && guard.hides_archive(path))
+            | guard.hides_if_archived(path, self.shared.as_deref())
             | guard.lists_id(self.agent, &fallback_id(self.agent, path))
             | options
                 .guard
@@ -788,6 +790,17 @@ impl FileReader {
             && guard.lists(&key)
         {
             return Err(Error::Excluded(guard.met().entries));
+        }
+        if guard
+            .as_ref()
+            .is_some_and(|guard| !guard.exclusions().is_empty())
+            && !raw.key.id.is_empty()
+            && raw.key != key
+        {
+            return Err(rejected(
+                options,
+                Error::InvalidArgument("session changed after discovery".into()),
+            ));
         }
         let metadata = file.metadata().map_err(|e| io(path, e))?;
         let identity = FileIdentity {
@@ -1562,7 +1575,7 @@ mod guarded_tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, r#"{"type":"session","id":"hidden"}"#).unwrap();
         let raw = discover_agent(&ctx, Agent::Pi).unwrap().sessions.remove(0);
-        assert_eq!(scan::OPENED.take(), [path]);
+        assert_eq!(scan::OPENED.take(), std::slice::from_ref(&path));
         let list = Exclusions::new(BTreeSet::from([raw.key.clone()]), []).unwrap();
         let ctx = ctx.with_exclusions(list.clone());
         let known = Known(KnownSource {
@@ -1578,6 +1591,50 @@ mod guarded_tests {
         assert!(located.complete && located.raw.is_none());
         assert_eq!(located.advisories[0].code, "sessions_excluded");
         assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+        fs::write(&path, r#"{"type":"session","id":"replacement"}"#).unwrap();
+        let changed = reader.inventory(&ctx, Some(&known), None).unwrap();
+        assert_eq!(changed.discovery.sessions[0].key.id, "replacement");
+        assert!(changed.matches.entries.is_empty());
+        assert_eq!(scan::OPENED.take(), [path]);
+        let wrong = "codex:replacement".parse().unwrap();
+        let found = reader.inventory(&ctx, None, Some(&wrong)).unwrap();
+        assert!(found.discovery.sessions.is_empty());
+        assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn antigravity_companions_protect_archive_probes_and_cached_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        let path = archive.join("antigravity/child.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT"}"#,
+        )
+        .unwrap();
+        let raw = discover_agent(&ctx, Agent::Antigravity)
+            .unwrap()
+            .sessions
+            .remove(0);
+        assert_eq!(raw.dependencies, std::slice::from_ref(&path));
+        assert!(scan::OPENED.take().contains(&path));
+        for companion in ["annotations/child.pbtxt", "conversations/child.db-wal"] {
+            let list = Exclusions::new(
+                BTreeSet::new(),
+                [ctx.roots.antigravity_data.join(companion)],
+            )
+            .unwrap();
+            assert_eq!(
+                list.matching(&ctx.roots, home.path(), &raw.key, &raw.dependencies),
+                list
+            );
+            let held = ctx.clone().with_exclusions(list);
+            let found = crate::discover(&held).unwrap();
+            assert!(found.sessions.is_empty());
+            assert!(!scan::OPENED.take().contains(&path));
+        }
     }
 
     #[test]

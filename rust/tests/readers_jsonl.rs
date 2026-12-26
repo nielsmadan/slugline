@@ -1893,14 +1893,10 @@ fn append_verifies_overlapping_tail_chunks_and_retains_skipped_digests() {
     assert!(grown.spot_checked);
     assert_eq!(read(Some((&grown, PrefixCheck::Whole))).2, read(None).2);
     let file = OpenOptions::new().write(true).open(&path).unwrap();
-    let verify = |check| {
-        let mut observer = AppendObserver::resume(&partial, check);
-        let (result, entries) = collect_with(
-            source.as_ref(),
-            &raw,
-            &partial.options(),
-            Some(&mut observer),
-        );
+    let verify = |state: &AppendState, check| {
+        let mut observer = AppendObserver::resume(state, check);
+        let (result, entries) =
+            collect_with(source.as_ref(), &raw, &state.options(), Some(&mut observer));
         if result.is_err() {
             assert_eq!(entries, []);
         }
@@ -1909,15 +1905,15 @@ fn append_verifies_overlapping_tail_chunks_and_retains_skipped_digests() {
     for offset in [PREFIX_CHUNK - 1, 3 * PREFIX_CHUNK, 4 * PREFIX_CHUNK] {
         file.write_all_at(b"\t", offset).unwrap();
         assert!(matches!(
-            verify(PrefixCheck::Ends),
+            verify(&partial, PrefixCheck::Ends),
             Err(Error::ResumeRejected)
         ));
         file.write_all_at(b" ", offset).unwrap();
     }
     file.write_all_at(b"\t", 2 * PREFIX_CHUNK).unwrap();
-    verify(PrefixCheck::Ends).unwrap();
+    let (_, _, resumed) = read(Some((&partial, PrefixCheck::Ends)));
     assert!(matches!(
-        verify(PrefixCheck::Whole),
+        verify(&resumed, PrefixCheck::Whole),
         Err(Error::ResumeRejected)
     ));
 }

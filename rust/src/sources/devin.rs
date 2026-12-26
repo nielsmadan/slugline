@@ -149,24 +149,27 @@ impl NodeScope {
     ) -> Result<Self> {
         let mut restricted = BTreeMap::new();
         if queries.has_heads() && guard.exclusions().has_session_ids() {
-            let hidden = guard.ids(Agent::Devin);
-            for &parent in parents.iter().filter(|id| guard.lists_subagent_of(id)) {
-                let sql = format!(
-                    "SELECT {CHILD_ID} FROM subagent_heads
-                     WHERE session_id COLLATE BINARY=?1
+            let listed = guard.devin_parents();
+            let candidates = parents.intersection(&listed).copied().collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                let mut statement = connection.prepare(&format!(
+                    "SELECT session_id, {CHILD_ID} FROM subagent_heads
+                     WHERE session_id COLLATE BINARY IN (SELECT value FROM json_each(?1))
                      AND {CHILD_ID} IN (SELECT value FROM json_each(?2))"
-                );
-                let mut statement = connection.prepare_cached(&sql)?;
-                let mut rows = statement.query((parent, &hidden))?;
-                let mut matched = false;
+                ))?;
+                let mut rows = statement
+                    .query((serde_json::to_string(&candidates)?, guard.ids(Agent::Devin)))?;
+                let mut matched = BTreeMap::<String, Vec<String>>::new();
                 while let Some(row) = rows.next()? {
-                    matched |= guard.lists_id(Agent::Devin, &row.get::<_, String>(0)?);
+                    let id = row.get::<_, String>(1)?;
+                    if guard.lists_id(Agent::Devin, &id) {
+                        matched.entry(row.get(0)?).or_default().push(id);
+                    }
                 }
-                if matched {
-                    restricted.insert(
-                        parent.to_owned(),
-                        visible_nodes(connection, parent, &hidden)?,
-                    );
+                for (parent, ids) in matched {
+                    let hidden = serde_json::to_string(&ids)?;
+                    let visible = visible_nodes(connection, &parent, &hidden)?;
+                    restricted.insert(parent, visible);
                 }
             }
         }
@@ -185,6 +188,19 @@ impl NodeScope {
 
     fn params(&self) -> Result<(&str, String)> {
         Ok((&self.parents, serde_json::to_string(&self.restricted)?))
+    }
+
+    fn restriction_digests(&self) -> BTreeMap<&str, String> {
+        self.restricted
+            .iter()
+            .map(|(parent, ids)| {
+                let mut digest = Sha256::new();
+                for id in ids {
+                    digest.update(id.to_le_bytes());
+                }
+                (parent.as_str(), hex(digest.finalize()))
+            })
+            .collect()
     }
 }
 
@@ -392,10 +408,11 @@ fn discovery(
         ),
         scope.params()?,
     )?;
+    let restricted = scope.restriction_digests();
     let aggregate = |id: &str| {
         let totals = nodes.get(id).cloned().unwrap_or(Value::Null);
-        match scope.restricted.get(id) {
-            Some(ids) => json!([totals, ids]),
+        match restricted.get(id) {
+            Some(digest) => json!([totals, digest]),
             None => totals,
         }
     };
@@ -410,8 +427,7 @@ fn discovery(
                 format!("{session}/{agent}"),
                 json!(["subagent", row, aggregate(&session), head]),
             ))
-        })
-        .collect::<Vec<_>>();
+        });
     let found = parents
         .chain(children)
         .filter(|(id, _)| target.is_none_or(|target| target == id))
@@ -953,6 +969,10 @@ impl Source for Devin {
             companions: None,
             content_hash: Some(content.finish()),
         })
+    }
+
+    fn drifted(&self, raw: &RawSession) -> bool {
+        self.0.drifted(raw)
     }
 
     fn content_hashes(&self, sessions: &[&RawSession]) -> Result<BTreeMap<String, String>> {

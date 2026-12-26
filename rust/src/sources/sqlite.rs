@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -95,8 +96,14 @@ fn unchanged(captured: &Captured) -> Result<bool> {
     Ok(path == captured.stamp && handle == captured.stamp)
 }
 
-fn copy_captured(source: &Path, target: &Path, length: u64) -> Result<()> {
-    let count = fs::copy(source, target).map_err(|e| io(target, e))?;
+fn copy_captured(source: &Path, handle: Option<&File>, target: &Path, length: u64) -> Result<()> {
+    let count = if let Some(file) = handle {
+        let mut output = File::create_new(target).map_err(|e| io(target, e))?;
+        std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
+    } else {
+        fs::copy(source, target)
+    }
+    .map_err(|e| io(target, e))?;
     fs::set_permissions(target, fs::Permissions::from_mode(0o600)).map_err(|e| io(target, e))?;
     if count != length {
         return Err(Error::InvalidArgument(
@@ -172,10 +179,10 @@ fn attempt(
         return Err(guard.excluded());
     }
     for (source, target) in captured.iter().zip(&destinations).take(2) {
-        if let (Some(_), Some(meta)) = (&source.file, source.stamp) {
+        if let (Some(file), Some(meta)) = (&source.file, source.stamp) {
             let length = u64::try_from(meta[2])
                 .map_err(|_| Error::InvalidArgument("SQLite file is too large".into()))?;
-            copy_captured(&source.path, target, length)?;
+            copy_captured(&source.path, guard.map(|_| file), target, length)?;
         }
     }
     copied()?;
@@ -422,6 +429,13 @@ impl Reader {
         Ok(())
     }
 
+    pub(crate) fn drifted(&self, raw: &RawSession) -> bool {
+        !self.bound.exclusions().is_empty()
+            && Guard::new(&self.bound)
+                .and_then(|guard| self.validate(raw, &guard))
+                .is_err()
+    }
+
     pub(crate) fn snapshot_for(
         &self,
         raw: &RawSession,
@@ -624,7 +638,7 @@ mod tests {
                 writer.set_len(2).unwrap();
             }
             let target = dir.path().join("private.db");
-            let result = copy_captured(&path, &target, 8);
+            let result = copy_captured(&path, captured.file.as_ref(), &target, 8);
             assert!(
                 matches!(result, Err(Error::InvalidArgument(message)) if message == "SQLite source changed during copy")
             );
@@ -634,6 +648,22 @@ mod tests {
             );
             assert!(!unchanged(&captured).unwrap());
         }
+    }
+
+    #[test]
+    fn guarded_copy_uses_the_captured_file_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let hidden = dir.path().join("hidden.db");
+        let target = dir.path().join("private.db");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&hidden, b"replaced").unwrap();
+        let captured = capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(hidden, &path).unwrap();
+        copy_captured(&path, captured.file.as_ref(), &target, 8).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        assert!(unchanged(&captured).is_err());
     }
 
     #[test]

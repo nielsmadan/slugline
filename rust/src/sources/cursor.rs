@@ -667,7 +667,7 @@ impl Source for Cursor {
             })();
             match result {
                 Ok((time, raw)) => {
-                    if !owner.exists() {
+                    if !owner.exists() && (owner == own || !own.exists()) {
                         diagnostics.push(diagnostic(
                             Agent::Cursor,
                             &path,
@@ -745,16 +745,24 @@ impl Source for Cursor {
         };
         let owner = if dependencies.own_metadata == dependencies.parent_metadata {
             own.clone()
-        } else if let Ok(meta) = metadata(dependencies.parent_metadata) {
-            meta
         } else {
-            diagnostics.push(diagnostic(
-                Agent::Cursor,
-                path,
-                "metadata_unavailable",
-                "Cursor parent metadata is missing or malformed",
-            ));
-            Value::Null
+            match metadata(dependencies.parent_metadata) {
+                Ok(meta) => meta,
+                Err(Error::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound && own.is_object() =>
+                {
+                    own.clone()
+                }
+                Err(_) => {
+                    diagnostics.push(diagnostic(
+                        Agent::Cursor,
+                        path,
+                        "metadata_unavailable",
+                        "Cursor parent metadata is missing or malformed",
+                    ));
+                    Value::Null
+                }
+            }
         };
         let db = if dependencies.database.exists() {
             let result = raw.snapshot.as_ref().map_or_else(

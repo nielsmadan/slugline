@@ -901,6 +901,10 @@ impl Source for Opencode {
         })
     }
 
+    fn drifted(&self, raw: &RawSession) -> bool {
+        self.0.drifted(raw)
+    }
+
     fn content_hashes(&self, sessions: &[&RawSession]) -> Result<BTreeMap<String, String>> {
         let mut hashes = BTreeMap::new();
         let guard = Guard::new(&self.0.bound)?;

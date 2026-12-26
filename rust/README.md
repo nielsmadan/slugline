@@ -160,6 +160,13 @@ after a nonempty checkpoint can change earlier origins. Resume then returns `Err
 before emission. An unterminated header after a nonempty prefix prevents a checkpoint. On
 rejection, rediscover and rebuild the session from the start.
 
+The reader checks the header before verifying the prefix. A late or missing header can require
+scanning the whole file even with `Ends`. The byte count from `checked_bytes` covers hashing.
+
 When `finish` returns `None`, use a whole read next time. This includes compressed transcripts,
 Cursor, Devin, OpenCode and all Antigravity conversations. Antigravity export tails still work
 with `TailCursor` for a single file.
+
+With exclusions, `read_from_offset_in` clears a native Codex seed title. For Antigravity it
+rebuilds metadata from the export, keeping seed timestamps and any derived title. Use a full
+read to resolve current native metadata.

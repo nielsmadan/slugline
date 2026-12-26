@@ -11,7 +11,7 @@ use super::{
 use metadata::{Workspaces, metadata_unavailable};
 use serde_json::json;
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     path::Component,
     sync::Mutex,
 };
@@ -20,6 +20,7 @@ type Mappings = (Workspaces, Vec<Diagnostic>);
 pub(super) struct Memo {
     version: Fingerprint,
     ids: BTreeSet<String>,
+    hidden_ancestors: BTreeMap<String, String>,
     summaries: Option<Arc<metadata::Catalog>>,
     mappings: Arc<Mappings>,
 }
@@ -40,6 +41,13 @@ fn transcripts(root: &Path, id: &str) -> [PathBuf; 2] {
         logs.join("transcript_full.jsonl"),
         logs.join("transcript.jsonl"),
     ]
+}
+
+pub(crate) fn local_paths(root: &Path, id: &str) -> Vec<PathBuf> {
+    let mut paths = sqlite::dependencies(&native_database(root, id));
+    paths.extend([annotation(root, id), legacy(root, id)]);
+    paths.extend(transcripts(root, id));
+    paths
 }
 
 fn check_directories(root: &Path, dir: &Path) -> std::result::Result<bool, Diagnostic> {
@@ -81,7 +89,8 @@ pub(super) struct Policy<'a> {
     wanted: Option<&'a SessionKey>,
     pub(super) summaries: OnceCell<Arc<metadata::Catalog>>,
     pub(super) supplement_failed: Cell<bool>,
-    summary_failure: OnceCell<Diagnostic>,
+    pub(super) summary_failure: OnceCell<Diagnostic>,
+    hidden_ancestors: RefCell<BTreeMap<String, String>>,
     memo: &'a Mutex<Option<Memo>>,
     mappings: OnceCell<Arc<Mappings>>,
     mapping_issues: OnceCell<Vec<Diagnostic>>,
@@ -107,6 +116,7 @@ impl<'a> Policy<'a> {
             summaries: OnceCell::new(),
             supplement_failed: Cell::new(false),
             summary_failure: OnceCell::new(),
+            hidden_ancestors: RefCell::default(),
             memo: &reader.memo,
             mappings: OnceCell::new(),
             mapping_issues: OnceCell::new(),
@@ -122,16 +132,21 @@ impl<'a> Policy<'a> {
         if !valid_id(id) {
             return listed;
         }
-        let [full, compact] = transcripts(self.root, id);
-        let paths = [
-            annotation(self.root, id),
-            legacy(self.root, id),
-            full,
-            compact,
-        ];
         listed
-            | self.guard.hides_any(&paths)
-            | sqlite::hidden_store(&self.guard, &native_database(self.root, id), self.staging)
+            | self.guard.hides_any(&local_paths(self.root, id))
+            | self
+                .guard
+                .hides(self.staging.unwrap_or(&std::env::temp_dir()))
+    }
+
+    pub(super) fn hidden_ancestor(&self, id: &str, ancestor: &str) -> bool {
+        let hidden = self.hidden(ancestor);
+        if hidden && self.strict && self.wanted.is_none() && self.summaries.get().is_some() {
+            self.hidden_ancestors
+                .borrow_mut()
+                .insert(id.to_owned(), ancestor.to_owned());
+        }
+        hidden
     }
 
     pub(super) fn skip(&self, id: &str) -> bool {
@@ -368,17 +383,27 @@ impl<'a> Policy<'a> {
             .memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(saved) = memo.as_ref() {
-            if saved.version != version {
-                *memo = None;
-            } else if saved.ids.contains(id) {
-                if let Some(summaries) = &saved.summaries {
-                    self.summaries.get_or_init(|| Arc::clone(summaries));
-                }
-                self.mappings.get_or_init(|| Arc::clone(&saved.mappings));
-            }
+        let Some(saved) = memo.as_ref() else {
+            return Ok(());
+        };
+        if saved.version != version {
+            *memo = None;
+            return Ok(());
         }
+        if !saved.ids.contains(id) {
+            return Ok(());
+        }
+        let ancestor = saved.hidden_ancestors.get(id).cloned();
+        let summaries = saved.summaries.clone();
+        let mappings = Arc::clone(&saved.mappings);
         drop(memo);
+        if ancestor.is_some_and(|id| !self.hidden(&id)) {
+            return Ok(());
+        }
+        if let Some(summaries) = summaries {
+            self.summaries.get_or_init(|| summaries);
+        }
+        self.mappings.get_or_init(|| mappings);
         Ok(())
     }
 
@@ -456,6 +481,24 @@ impl<'a> Policy<'a> {
         ))
     }
 
+    fn has_export(&self, conversation: &Path) -> bool {
+        let logs = conversation.join(".system_generated/logs");
+        if self.guard.hides(&logs) || !check_directories(self.root, &logs).unwrap_or_default() {
+            return false;
+        }
+        fs::read_dir(logs).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                let Ok(entry) = entry else { return false };
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                bytes.starts_with(b"transcript")
+                    && bytes.ends_with(b".jsonl")
+                    && !self.guard.hides(&entry.path())
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+            })
+        })
+    }
+
     fn ids(&self, dir: &Path, native: bool, diagnostics: &mut Vec<Diagnostic>) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         if self.guard.hides(dir) {
@@ -496,29 +539,31 @@ impl<'a> Policy<'a> {
             if self.guard.hides(&path) | id.is_some_and(|id| self.skip(id)) {
                 continue;
             }
+            if !native {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        diagnostics.push(unavailable(
+                            &path,
+                            "Session directory metadata could not be read",
+                        ));
+                        continue;
+                    }
+                }
+            }
             let Some(id) = id.filter(|id| {
                 valid_id(id) || (!native && !self.strict && self.guard.exclusions().is_empty())
             }) else {
-                diagnostics.push(unavailable(
-                    &path,
-                    "Antigravity native conversation name is not a valid session id",
-                ));
+                if native || self.has_export(&path) {
+                    diagnostics.push(unavailable(
+                        &path,
+                        "Antigravity native conversation name is not a valid session id",
+                    ));
+                }
                 continue;
             };
-            if native {
-                ids.insert(id.to_owned());
-            } else {
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => {
-                        ids.insert(id.to_owned());
-                    }
-                    Ok(_) => {}
-                    Err(_) => diagnostics.push(unavailable(
-                        &path,
-                        "Session directory metadata could not be read",
-                    )),
-                }
-            }
+            ids.insert(id.to_owned());
         }
         ids
     }
@@ -720,10 +765,10 @@ impl<'a> Policy<'a> {
 
     pub(super) fn discover(&self, lookup: Option<&dyn DiscoveryLookup>) -> Result<Discovery> {
         let mut discovery = Discovery::default();
-        if self
-            .wanted
-            .is_some_and(|key| !valid_id(&key.id) || self.skip(&key.id))
-        {
+        if self.wanted.is_some_and(|key| {
+            ((!self.guard.exclusions().is_empty() || self.strict) && !valid_id(&key.id))
+                || self.skip(&key.id)
+        }) {
             discovery.complete_agents.insert(AGENT);
             return Ok(discovery);
         }
@@ -777,14 +822,15 @@ impl<'a> Policy<'a> {
         chosen: &mut BTreeMap<String, Candidate>,
     ) -> Result<()> {
         let diagnostics = &mut discovery.diagnostics;
-        let mut ids = self.wanted.map_or_else(
-            || {
+        let mut ids = match self.wanted {
+            Some(key) if valid_id(&key.id) => BTreeSet::from([key.id.clone()]),
+            Some(_) => self.ids(&self.root.join("brain"), false, diagnostics),
+            None => {
                 let mut ids = self.ids(&self.root.join("brain"), false, diagnostics);
                 ids.extend(self.ids(&self.root.join("conversations"), true, diagnostics));
                 ids
-            },
-            |key| BTreeSet::from([key.id.clone()]),
-        );
+            }
+        };
         let shared = self.shared();
         let db = self.root.join("conversation_summaries.db");
         let mut snapshot = None;
@@ -810,7 +856,10 @@ impl<'a> Policy<'a> {
                     &db,
                     "Antigravity conversation summary database is unavailable",
                 )),
-                Err(diag) => diagnostics.push(diag),
+                Err(diag) => {
+                    self.summary_failure.get_or_init(|| diag.clone());
+                    diagnostics.push(diag);
+                }
             }
         }
         if self.strict && self.wanted.is_none() {
@@ -856,6 +905,7 @@ impl<'a> Policy<'a> {
                 let memo = Memo {
                     version: before,
                     ids,
+                    hidden_ancestors: self.hidden_ancestors.take(),
                     summaries: self.summaries.get().cloned(),
                     mappings: Arc::clone(mappings),
                 };
