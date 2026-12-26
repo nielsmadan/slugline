@@ -46,7 +46,7 @@ layouts are:
 | Harness | Explicit root | Plain JSONL read |
 | --- | --- | --- |
 | Antigravity | Antigravity CLI app data directory | `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`). |
-| Claude Code | `projects` directory | `<project>/<uuid>.jsonl`, `<project>/<uuid>/subagents/agent-<hex>.jsonl`. |
+| Claude Code | `projects` directory | `<project>/<uuid>.jsonl`, `<project>/<uuid>/subagents/agent-<hex>.jsonl`, `<project>/<uuid>/subagents/workflows/<run>/agent-*.jsonl`, and `<project>/<uuid>/subagents/workflows/step.jsonl`. |
 | Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl` and `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`. |
 | Pi | Pi sessions directory | `<time>_<uuid>.jsonl` at the root, in project directories, and in a project's `subagents/` directory. Pi session versions 1–3 and legacy headers without a version. |
 
@@ -59,9 +59,10 @@ excluded, or when part of it already reports `SOURCE_UNAVAILABLE`.
 
 The reader does not open a shared archive, Codex's title index, companion metadata, database files,
 or SQLite sidecars; it stages no copies. `UNSUPPORTED_FORMAT` covers known unsupported candidates
-such as compressed JSONL. Cursor's
-transcript and companion metadata/database combination, Devin's `sessions.db` nodes, and OpenCode's
-`opencode.db` or legacy stores are not handled by this usage reader. Droid's `usage` record in the
+such as compressed JSONL and unrecognized JSONL below Claude's `subagents/`. Claude workflow run
+journals (`journal.jsonl`) are skipped. Cursor's transcript and companion metadata/database
+combination, Devin's `sessions.db` nodes, and OpenCode's `opencode.db` or legacy stores are not handled
+by this usage reader. Droid's `usage` record in the
 transcript fixture does not establish a native bucket definition or counter scope, so Droid is also
 unsupported. These four agents report `UNSUPPORTED_HARNESS` without opening any path.
 

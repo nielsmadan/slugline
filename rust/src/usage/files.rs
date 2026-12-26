@@ -42,6 +42,9 @@ enum Layout {
     ClaudeProject,
     ClaudeSession,
     ClaudeSubagents,
+    ClaudeWorkflows,
+    ClaudeWorkflowRun,
+    ClaudeUnknownSubagents,
     CodexLive(u8),
     CodexArchived,
     PiRoot,
@@ -50,11 +53,20 @@ enum Layout {
 }
 
 impl Layout {
-    fn branch(self, name: &str) -> Option<Self> {
+    fn branch(self, name: &str, file_type: FileType) -> Option<Self> {
         match self {
             Self::ClaudeRoot => Some(Self::ClaudeProject),
             Self::ClaudeProject if uuid(name) => Some(Self::ClaudeSession),
             Self::ClaudeSession if name == "subagents" => Some(Self::ClaudeSubagents),
+            Self::ClaudeSubagents if name == "workflows" => Some(Self::ClaudeWorkflows),
+            Self::ClaudeWorkflows if directory_candidate(file_type) => {
+                Some(Self::ClaudeWorkflowRun)
+            }
+            Self::ClaudeSubagents | Self::ClaudeWorkflowRun | Self::ClaudeUnknownSubagents
+                if directory_candidate(file_type) =>
+            {
+                Some(Self::ClaudeUnknownSubagents)
+            }
             Self::CodexLive(depth @ 0..=2)
                 if name.len() == if depth == 0 { 4 } else { 2 }
                     && name.bytes().all(|b| b.is_ascii_digit()) =>
@@ -73,6 +85,8 @@ impl Layout {
             Self::ClaudeSubagents => stem
                 .strip_prefix("agent-")
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            Self::ClaudeWorkflows => stem == "step",
+            Self::ClaudeWorkflowRun => stem.strip_prefix("agent-").is_some_and(|id| !id.is_empty()),
             Self::CodexLive(3) | Self::CodexArchived => {
                 stem.strip_prefix("rollout-").is_some_and(|suffix| {
                     suffix.is_ascii() && suffix.len() > 37 && uuid(&suffix[suffix.len() - 36..])
@@ -106,6 +120,9 @@ impl Layout {
             self,
             Self::ClaudeProject
                 | Self::ClaudeSubagents
+                | Self::ClaudeWorkflows
+                | Self::ClaudeWorkflowRun
+                | Self::ClaudeUnknownSubagents
                 | Self::CodexLive(3)
                 | Self::CodexArchived
                 | Self::PiRoot
@@ -115,8 +132,21 @@ impl Layout {
     }
 
     const fn subagent(self) -> bool {
-        matches!(self, Self::ClaudeSubagents | Self::PiSubagents)
+        matches!(
+            self,
+            Self::ClaudeSubagents
+                | Self::ClaudeWorkflows
+                | Self::ClaudeWorkflowRun
+                | Self::PiSubagents
+        )
     }
+}
+
+const fn directory_candidate(file_type: FileType) -> bool {
+    matches!(
+        file_type,
+        FileType::Directory | FileType::Unknown | FileType::Symlink
+    )
 }
 
 fn uuid(name: &str) -> bool {
@@ -374,14 +404,25 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn entry(&mut self, fd: &OwnedFd, base: &Stat, path: &Path, layout: Layout, name: &str) {
+    fn entry(
+        &mut self,
+        fd: &OwnedFd,
+        base: &Stat,
+        path: &Path,
+        layout: Layout,
+        name: &str,
+        file_type: FileType,
+    ) {
+        self.listed = true;
+        if matches!(layout, Layout::ClaudeWorkflowRun) && name == "journal.jsonl" {
+            return;
+        }
         let child_path = path.join(name);
         let plain = name.strip_suffix(".jsonl");
         let compressed = name.strip_suffix(".jsonl.zst");
-        let branch = layout.branch(name);
+        let branch = layout.branch(name, file_type);
         let supported = plain.is_some_and(|stem| layout.accepts(stem));
         let unsupported = layout.leaf() && (compressed.is_some() || plain.is_some() && !supported);
-        self.listed = true;
         self.recognized |= supported || layout.project(name);
         if !supported && !unsupported && branch.is_none() {
             return;
@@ -422,16 +463,18 @@ impl Walk<'_, '_> {
         for entry in entries {
             match entry {
                 Ok(entry) => match entry.file_name().to_str() {
-                    Ok(name) if !name.starts_with('.') => names.push(name.to_owned()),
+                    Ok(name) if !name.starts_with('.') => {
+                        names.push((name.to_owned(), entry.file_type()));
+                    }
                     Ok(_) => (),
                     Err(_) => self.note(UsageCode::UnsafePath, path),
                 },
                 Err(_) => self.note(UsageCode::SourceUnavailable, path),
             }
         }
-        names.sort_unstable();
-        for name in names {
-            self.entry(fd, base, path, layout, &name);
+        names.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (name, file_type) in names {
+            self.entry(fd, base, path, layout, &name, file_type);
         }
     }
 
