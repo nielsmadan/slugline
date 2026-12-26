@@ -1,3 +1,4 @@
+use super::Policy;
 use crate::{
     Agent, Diagnostic,
     sources::{Fingerprint, PrivateSnapshot, jsonl::scan::open_regular, sqlite, value::diagnostic},
@@ -18,10 +19,10 @@ const MAX_LINEAGE: usize = 64;
 
 type Mapping = BTreeMap<String, BTreeSet<PathBuf>>;
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq, Eq, Clone)]
 pub(super) struct Annotation {
     pub(super) title: Option<String>,
-    pub(super) archived: bool,
+    pub(super) archived: Option<bool>,
 }
 
 fn parse_pbtxt_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
@@ -172,7 +173,11 @@ fn parse_annotation(text: &str) -> std::result::Result<Annotation, ()> {
                     i += 1;
                 }
                 if key == b"archived" {
-                    out.archived = &bytes[val_start..i] == b"true";
+                    out.archived = match &bytes[val_start..i] {
+                        b"true" => Some(true),
+                        b"false" => Some(false),
+                        _ => return Err(()),
+                    };
                 }
             }
             None => break,
@@ -265,20 +270,18 @@ pub(super) fn read_annotation(path: &Path) -> (Annotation, Option<Diagnostic>) {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Summary {
+    pub(super) modified: Option<i64>,
+    pub(super) present: bool,
+    invalid: bool,
     pub(super) title: Option<String>,
     pub(super) cwd: Option<PathBuf>,
     pub(super) parent: Option<String>,
-    pub(super) subagent: bool,
+    pub(super) subagent: Option<crate::EntryOrigin>,
     pub(super) archived: bool,
     pub(super) step_count: Option<u64>,
-    ancestors: Vec<Ancestor>,
-}
-
-struct Ancestor {
-    id: String,
-    cwd: Option<PathBuf>,
+    pub(super) fallback: Option<PathBuf>,
 }
 
 pub(super) fn malformed_metadata(path: &Path, message: &str) -> Diagnostic {
@@ -350,68 +353,100 @@ fn workspace_cwd(raw_uris: &str) -> Option<PathBuf> {
     uris.iter().find_map(|uri| workspace_path(uri))
 }
 
-fn query_summary_row(
+pub(super) type Catalog = BTreeMap<String, Summary>;
+
+const FILTER: &str = "conversation_id COLLATE BINARY IN (SELECT value FROM json_each(?1))";
+
+fn field<T: rusqlite::types::FromSql>(
+    row: &rusqlite::Row,
+    index: usize,
+    invalid: &mut bool,
+) -> Option<T> {
+    row.get(index).unwrap_or_else(|_| {
+        *invalid = true;
+        None
+    })
+}
+
+fn clean(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn decode(row: &rusqlite::Row, strict: bool) -> Summary {
+    let mut invalid = false;
+    let title = clean(field(row, 1, &mut invalid)).or_else(|| clean(field(row, 2, &mut invalid)));
+    let uris = clean(field(row, 3, &mut invalid));
+    let cwd = uris.as_deref().and_then(workspace_cwd);
+    let parent = clean(field(row, 4, &mut invalid));
+    let subagent = parent.is_some() || clean(field(row, 5, &mut invalid)).is_some();
+    let step_count = field(row, 6, &mut invalid);
+    let time = clean(field(row, 7, &mut invalid));
+    let modified = time
+        .as_ref()
+        .and_then(|v| v.replacen(' ', "T", 1).parse::<jiff::Timestamp>().ok())
+        .map(jiff::Timestamp::as_millisecond);
+    invalid |= strict
+        && (time.is_some() && modified.is_none()
+            || uris.is_some_and(|u| u != "[]" && cwd.is_none()));
+    Summary {
+        invalid,
+        present: true,
+        title,
+        cwd,
+        parent,
+        subagent: subagent.then_some(crate::EntryOrigin::Subagent),
+        step_count,
+        modified,
+        ..Summary::default()
+    }
+}
+
+pub(super) fn catalog(
     conn: &rusqlite::Connection,
-    database: &Path,
-    id: &str,
-    summary: &mut Summary,
-) -> Option<Diagnostic> {
-    let Ok(exists) = sqlite::table_exists(conn, "conversation_summaries") else {
-        return Some(malformed_metadata(
-            database,
-            "Antigravity summaries schema could not be inspected",
-        ));
-    };
-    if !exists {
-        return None;
+    ids: &str,
+    policy: &Policy,
+) -> crate::Result<Catalog> {
+    let strict = policy.strict;
+    let mut catalog = Catalog::new();
+    let cols = sqlite::columns(conn, "conversation_summaries")?;
+    if strict {
+        sqlite::require(
+            &cols,
+            &["conversation_id"],
+            "Antigravity conversation summary",
+        )?;
     }
-    let Ok(cols) = sqlite::columns(conn, "conversation_summaries") else {
-        return Some(malformed_metadata(
-            database,
-            "Antigravity summaries schema could not be inspected",
-        ));
-    };
-    if !cols.contains("conversation_id") {
-        return None;
-    }
-    let query = format!(
-        "SELECT {}, {}, {}, {}, {}, {} FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-        sqlite::optional(&cols, "title"),
-        sqlite::optional(&cols, "preview"),
-        sqlite::optional(&cols, "workspace_uris"),
-        sqlite::optional(&cols, "parent_conversation_id"),
-        sqlite::optional(&cols, "agent_name"),
-        sqlite::optional(&cols, "step_count"),
-    );
-    let row = conn
-        .query_row(&query, [id], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })
-        .optional();
-    match row {
-        Ok(Some((title, preview, uris, parent, agent_name, count))) => {
-            let clean =
-                |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-            summary.title = clean(title).or_else(|| clean(preview));
-            summary.cwd = clean(uris).and_then(|u| workspace_cwd(&u));
-            summary.parent = clean(parent);
-            summary.subagent = summary.parent.is_some() || clean(agent_name).is_some();
-            summary.step_count = count.and_then(|count| u64::try_from(count).ok());
-            None
+    if cols.contains("conversation_id") {
+        let query = format!(
+            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries WHERE {FILTER}",
+            sqlite::optional(&cols, "title"),
+            sqlite::optional(&cols, "preview"),
+            sqlite::optional(&cols, "workspace_uris"),
+            sqlite::optional(&cols, "parent_conversation_id"),
+            sqlite::optional(&cols, "agent_name"),
+            sqlite::optional(&cols, "step_count"),
+            if strict {
+                sqlite::optional(&cols, "last_modified_time")
+            } else {
+                "NULL".into()
+            }
+        );
+        let mut statement = conn.prepare(&query)?;
+        let mut rows = statement.query([ids])?;
+        while let Some(row) = rows.next()? {
+            catalog
+                .entry(row.get(0)?)
+                .or_insert_with(|| decode(row, strict));
         }
-        Ok(None) => None,
-        Err(_) => Some(malformed_metadata(
-            database,
-            "Antigravity summary row could not be read",
-        )),
     }
+    if strict {
+        let parents = supplement_parents(conn, ids, &mut catalog);
+        let fts = supplement_fts(conn, ids, &mut catalog);
+        if parents.is_err() || fts.is_err() {
+            policy.supplement_failed.set(true);
+        }
+    }
+    Ok(catalog)
 }
 
 fn query_fts(
@@ -441,7 +476,7 @@ fn query_fts(
     if summary.cwd.is_none() && cols.contains("workspace") && cols.contains("chunk_index") {
         match conn
             .query_row(
-                "SELECT workspace FROM conversations_fts WHERE conversation_id = ?1 AND chunk_index = -1 ORDER BY rowid DESC LIMIT 1",
+                "SELECT workspace FROM conversations_fts WHERE conversation_id COLLATE BINARY = ?1 AND chunk_index = -1 ORDER BY rowid DESC LIMIT 1",
                 [id],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -460,7 +495,7 @@ fn query_fts(
     }
     match conn
         .query_row(
-            "SELECT MAX(archived) FROM conversations_fts WHERE conversation_id = ?1",
+            "SELECT MAX(archived) FROM conversations_fts WHERE conversation_id COLLATE BINARY = ?1",
             [id],
             |row| row.get::<_, Option<i64>>(0),
         )
@@ -478,21 +513,100 @@ fn query_fts(
     }
 }
 
+fn invalid_summary(database: &Path) -> Diagnostic {
+    malformed_metadata(
+        database,
+        "Antigravity conversation summary contains invalid metadata",
+    )
+}
+
+fn supplement_parents(
+    conn: &rusqlite::Connection,
+    ids: &str,
+    catalog: &mut Catalog,
+) -> crate::Result<()> {
+    if sqlite::table_exists(conn, "conversation_parents")? {
+        let mut statement = conn.prepare(&format!(
+            "SELECT conversation_id,parent_id FROM conversation_parents WHERE {FILTER}"
+        ))?;
+        let mut rows = statement.query([ids])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if let Some(summary) = catalog.get_mut(&id)
+                && summary.parent.is_none()
+            {
+                summary.parent = clean(field(row, 1, &mut summary.invalid));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn supplement_fts(
+    conn: &rusqlite::Connection,
+    ids: &str,
+    catalog: &mut Catalog,
+) -> crate::Result<()> {
+    let cols = sqlite::columns(conn, "conversations_fts")?;
+    if cols.is_empty() {
+        return Ok(());
+    }
+    sqlite::require(
+        &cols,
+        &["conversation_id", "chunk_index"],
+        "Antigravity archive index",
+    )?;
+    let sql = format!(
+        "SELECT conversation_id,{},{},{} FROM conversations_fts WHERE {FILTER} AND chunk_index=-1 ORDER BY rowid DESC",
+        sqlite::optional(&cols, "archived"),
+        sqlite::optional(&cols, "title"),
+        sqlite::optional(&cols, "workspace")
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let mut rows = statement.query([ids])?;
+    let mut seen = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let Some(summary) = catalog.get_mut(&id) else {
+            continue;
+        };
+        let latest = (
+            field::<i64>(row, 1, &mut summary.invalid),
+            field::<String>(row, 2, &mut summary.invalid),
+            field::<String>(row, 3, &mut summary.invalid),
+        );
+        if let Some(previous) = seen.get(&id) {
+            summary.invalid |= previous != &latest;
+            continue;
+        }
+        seen.insert(id, latest.clone());
+        let (archived, title, workspace) = latest;
+        summary.archived = archived.unwrap_or_default() != 0;
+        summary.title = summary.title.take().or_else(|| clean(title));
+        if summary.cwd.is_none()
+            && let Some(workspace) = clean(workspace)
+        {
+            summary.cwd = workspace_path(&workspace);
+            summary.invalid |= summary.cwd.is_none();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn snapshot_summaries(
+    policy: &Policy,
     database: &Path,
     staging: Option<&Path>,
 ) -> std::result::Result<Option<(Arc<PrivateSnapshot>, Fingerprint)>, Diagnostic> {
     match fs::symlink_metadata(database) {
-        Ok(meta) if meta.is_file() => {
-            sqlite::snapshot_at(database, staging)
-                .map(Some)
-                .map_err(|_| {
-                    metadata_unavailable(
-                        database,
-                        "Antigravity summaries database could not be snapshotted",
-                    )
-                })
-        }
+        Ok(meta) if meta.is_file() => sqlite::guarded_snapshot(database, staging, &policy.guard)
+            .map(Some)
+            .map_err(|_| {
+                metadata_unavailable(
+                    database,
+                    "Antigravity summaries database could not be snapshotted",
+                )
+            }),
         Ok(_) => Err(metadata_unavailable(
             database,
             "Antigravity summaries database is not a regular file",
@@ -506,16 +620,28 @@ pub(super) fn snapshot_summaries(
 }
 
 pub(super) fn read_summary(
+    policy: &Policy,
     database: &Path,
     snapshot: Option<&Arc<PrivateSnapshot>>,
     staging: Option<&Path>,
     id: &str,
 ) -> (Summary, Option<Diagnostic>) {
+    if let Some(catalog) = policy.summaries.get() {
+        return lineage(policy, database, id, |key| {
+            query_conversation(
+                policy,
+                None,
+                database,
+                key,
+                catalog.get(key).cloned().unwrap_or_default(),
+            )
+        });
+    }
     let owned_snapshot;
     let snap = if let Some(existing) = snapshot {
         existing.as_ref()
     } else {
-        match snapshot_summaries(database, staging) {
+        match snapshot_summaries(policy, database, staging) {
             Ok(Some((snap, _))) => {
                 owned_snapshot = snap;
                 owned_snapshot.as_ref()
@@ -542,38 +668,85 @@ pub(super) fn read_summary(
             )),
         );
     };
-    let (mut summary, mut diag) = query_conversation(&tx, database, id);
-    if summary.cwd.is_some() {
+    lineage(policy, database, id, |key| {
+        catalog(&tx, &serde_json::json!([key]).to_string(), policy).map_or_else(
+            |_| (Summary::default(), Some(invalid_summary(database))),
+            |mut rows| {
+                query_conversation(
+                    policy,
+                    Some(&tx),
+                    database,
+                    key,
+                    rows.remove(key).unwrap_or_default(),
+                )
+            },
+        )
+    })
+}
+
+fn lineage(
+    policy: &Policy,
+    database: &Path,
+    id: &str,
+    read: impl Fn(&str) -> (Summary, Option<Diagnostic>),
+) -> (Summary, Option<Diagnostic>) {
+    let (mut summary, mut diag) = read(id);
+    if summary
+        .parent
+        .as_ref()
+        .is_some_and(|parent| policy.hidden(parent))
+    {
+        summary.parent = None;
+    }
+    if summary.cwd.is_some() || summary.parent.is_none() {
         return (summary, diag);
     }
+    summary.fallback = policy.workspace(id);
     let mut seen = BTreeSet::from([id.to_owned()]);
     let mut next = summary.parent.clone();
-    while let Some(parent) = next.filter(|parent| seen.insert(parent.clone())) {
-        if summary.ancestors.len() >= MAX_LINEAGE {
+    while let Some(parent) = next.filter(|_| summary.fallback.is_none()) {
+        if seen.len() > MAX_LINEAGE || !seen.insert(parent.clone()) {
+            diag = diag.or_else(|| Some(invalid_summary(database)));
             break;
         }
-        let (ancestor, failure) = query_conversation(&tx, database, &parent);
+        let (ancestor, failure) = read(&parent);
+        summary.fallback = ancestor.cwd.or_else(|| policy.workspace(&parent));
         if let Some(failure) = failure {
             diag = diag.or(Some(failure));
             break;
         }
-        next = ancestor.parent;
-        summary.ancestors.push(Ancestor {
-            id: parent,
-            cwd: ancestor.cwd,
-        });
+        next = ancestor
+            .parent
+            .filter(|parent| summary.fallback.is_none() && !policy.hidden(parent));
     }
     (summary, diag)
 }
 
 fn query_conversation(
-    conn: &rusqlite::Connection,
+    policy: &Policy,
+    conn: Option<&rusqlite::Connection>,
     database: &Path,
     id: &str,
+    mut summary: Summary,
 ) -> (Summary, Option<Diagnostic>) {
-    let mut summary = Summary::default();
-    let failure = query_summary_row(conn, database, id, &mut summary)
-        .or_else(|| query_fts(conn, database, id, &mut summary));
+    let mut failure = summary.invalid.then(|| invalid_summary(database));
+    if !policy.strict
+        && failure.is_none()
+        && let Some(conn) = conn
+    {
+        failure = query_fts(conn, database, id, &mut summary);
+    }
+    if let Some(parent) = &summary.parent {
+        summary.subagent = Some(crate::EntryOrigin::Subagent);
+        if !super::valid_id(parent) || parent == id {
+            if policy.strict {
+                failure = Some(invalid_summary(database));
+            }
+            if policy.strict || !policy.guard.exclusions().is_empty() {
+                summary.parent = None;
+            }
+        }
+    }
     (summary, failure)
 }
 
@@ -606,7 +779,7 @@ fn bounded_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, Diagnostic>
 }
 
 #[derive(Default)]
-struct Workspaces {
+pub(super) struct Workspaces {
     history: Mapping,
     cache: Mapping,
 }
@@ -624,7 +797,7 @@ fn history_record(line: &[u8]) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-fn history_workspaces(bytes: &[u8]) -> Mapped {
+fn history_workspaces(bytes: &[u8], policy: Option<&Policy>, wanted: Option<&str>) -> Mapped {
     let terminated = bytes.last().is_none_or(|byte| *byte == b'\n');
     let lines = bytes
         .split(|byte| *byte == b'\n')
@@ -640,10 +813,11 @@ fn history_workspaces(bytes: &[u8]) -> Mapped {
             }
             continue;
         };
-        if let (Some(id), Some(path)) = (
-            record["conversationId"].as_str(),
-            record["workspace"].as_str().and_then(workspace_path),
-        ) {
+        if let Some(id) = record["conversationId"].as_str()
+            && wanted.is_none_or(|wanted| wanted == id)
+            && !policy.is_some_and(|p| p.hidden(id))
+            && let Some(path) = record["workspace"].as_str().and_then(workspace_path)
+        {
             mapped
                 .mapping
                 .entry(id.to_owned())
@@ -654,7 +828,7 @@ fn history_workspaces(bytes: &[u8]) -> Mapped {
     mapped
 }
 
-fn cache_workspaces(bytes: &[u8]) -> Mapped {
+fn cache_workspaces(bytes: &[u8], policy: Option<&Policy>, wanted: Option<&str>) -> Mapped {
     let Ok(entries) = serde_json::from_slice::<BTreeMap<String, String>>(bytes) else {
         return Mapped {
             malformed: 1,
@@ -663,7 +837,10 @@ fn cache_workspaces(bytes: &[u8]) -> Mapped {
     };
     let mut mapping: Mapping = BTreeMap::new();
     for (workspace, id) in entries {
-        if let Some(path) = workspace_path(&workspace) {
+        if wanted.is_none_or(|wanted| wanted == id)
+            && !policy.is_some_and(|p| p.hidden(&id))
+            && let Some(path) = workspace_path(&workspace)
+        {
             mapping.entry(id).or_default().insert(path);
         }
     }
@@ -675,8 +852,9 @@ fn cache_workspaces(bytes: &[u8]) -> Mapped {
 
 fn load_mapping(
     path: &Path,
-    parse: fn(&[u8]) -> Mapped,
+    parse: impl FnOnce(&[u8]) -> Mapped,
     diagnostics: &mut Vec<Diagnostic>,
+    history_advisory: bool,
 ) -> Mapping {
     let bytes = match bounded_file(path) {
         Ok(Some(bytes)) => bytes,
@@ -688,13 +866,15 @@ fn load_mapping(
     };
     let mapped = parse(&bytes);
     if mapped.malformed > 0 {
-        diagnostics.push(malformed_metadata(
-            path,
-            &format!(
+        let message = if history_advisory {
+            "Antigravity prompt history contains malformed records".into()
+        } else {
+            format!(
                 "{} Antigravity workspace mapping records are malformed",
                 mapped.malformed
-            ),
-        ));
+            )
+        };
+        diagnostics.push(malformed_metadata(path, &message));
     }
     if mapped.torn {
         diagnostics.push(metadata_unavailable(
@@ -706,17 +886,41 @@ fn load_mapping(
 }
 
 impl Workspaces {
-    fn load(root: &Path) -> (Self, Vec<Diagnostic>) {
+    pub(super) fn load(
+        root: &Path,
+        policy: Option<&Policy>,
+        wanted: Option<&str>,
+    ) -> (Self, Vec<Diagnostic>) {
         let [history, cache] = workspace_mapping_files(root);
         let mut diagnostics = Vec::new();
+        let mut load = |path: &Path, parse: fn(&[u8], Option<&Policy>, Option<&str>) -> Mapped| {
+            if policy.is_some_and(|p| p.guard.hides(path)) {
+                return Mapping::new();
+            }
+            let strict = policy.is_some_and(|p| p.strict);
+            if path == cache && super::check_regular_dir(&root.join("cache")).is_err() {
+                diagnostics.push(if strict {
+                    malformed_metadata(path, "Antigravity workspace cache could not be read")
+                } else {
+                    metadata_unavailable(path, "Antigravity workspace mappings could not be read")
+                });
+                return Mapping::new();
+            }
+            load_mapping(
+                path,
+                |bytes| parse(bytes, policy, wanted),
+                &mut diagnostics,
+                strict && path == history,
+            )
+        };
         let workspaces = Self {
-            history: load_mapping(&history, history_workspaces, &mut diagnostics),
-            cache: load_mapping(&cache, cache_workspaces, &mut diagnostics),
+            history: load(&history, history_workspaces),
+            cache: load(&cache, cache_workspaces),
         };
         (workspaces, diagnostics)
     }
 
-    fn unique(&self, id: &str) -> Option<PathBuf> {
+    pub(super) fn unique(&self, id: &str) -> Option<PathBuf> {
         let only = |map: &Mapping| {
             map.get(id)
                 .filter(|paths| paths.len() == 1)
@@ -724,21 +928,12 @@ impl Workspaces {
         };
         only(&self.history).or_else(|| only(&self.cache))
     }
-
-    fn cwd_for(&self, id: &str, ancestors: &[Ancestor]) -> Option<PathBuf> {
-        self.unique(id).or_else(|| {
-            ancestors
-                .iter()
-                .find_map(|ancestor| ancestor.cwd.clone().or_else(|| self.unique(&ancestor.id)))
-        })
-    }
 }
 
 pub(super) fn resolve_cwd(
-    root: Option<&Path>,
-    id: &str,
     summary: &Summary,
     native: impl FnOnce() -> std::result::Result<Option<PathBuf>, Diagnostic>,
+    fallback: impl FnOnce() -> (Option<PathBuf>, Vec<Diagnostic>),
 ) -> (Option<PathBuf>, Vec<Diagnostic>) {
     if let Some(cwd) = &summary.cwd {
         return (Some(cwd.clone()), Vec::new());
@@ -750,30 +945,41 @@ pub(super) fn resolve_cwd(
     if native.is_some() {
         return (native, diagnostics);
     }
-    let Some(root) = root else {
-        return (None, diagnostics);
-    };
-    let (workspaces, mapping_diagnostics) = Workspaces::load(root);
+    let (cwd, mapping_diagnostics) = fallback();
     diagnostics.extend(mapping_diagnostics);
-    (workspaces.cwd_for(id, &summary.ancestors), diagnostics)
+    (cwd, diagnostics)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resolve_cwd(
+        root: Option<&Path>,
+        id: &str,
+        summary: &Summary,
+        native: impl FnOnce() -> std::result::Result<Option<PathBuf>, Diagnostic>,
+    ) -> (Option<PathBuf>, Vec<Diagnostic>) {
+        super::resolve_cwd(summary, native, || {
+            let Some(root) = root else {
+                return (None, Vec::new());
+            };
+            let (workspaces, diagnostics) = Workspaces::load(root, None, Some(id));
+            (workspaces.unique(id), diagnostics)
+        })
+    }
 
     #[test]
     fn pbtxt_handles_non_ascii_comments_separators_and_nested_blocks() {
         let text = "# archived:true\n# café\nmeta { title:\"nested\" archived:true }\nmeta_colon:{ title:\"nested2\" }\ntitle:\"Real \\\"Title\\\"\" archived:true;\n";
         let ann = parse_annotation(text).unwrap();
         assert_eq!(ann.title.as_deref(), Some("Real \"Title\""));
-        assert!(ann.archived);
+        assert_eq!(ann.archived, Some(true));
 
         // Non-ASCII outside quotes never panics.
         let non_ascii = "café title:\"Ok\" archived:false,";
         let ann2 = parse_annotation(non_ascii).unwrap();
         assert_eq!(ann2.title.as_deref(), Some("Ok"));
-        assert!(!ann2.archived);
+        assert_eq!(ann2.archived, Some(false));
 
         // Unclosed quote returns Err.
         assert!(parse_annotation("title:\"unclosed").is_err());
@@ -795,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn cwd_prefers_exact_history_then_cache_then_the_nearest_ancestor() {
+    fn cwd_prefers_exact_history_then_cache() {
         let map = |entries: &[(&str, &[&str])]| {
             entries
                 .iter()
@@ -815,27 +1021,10 @@ mod tests {
                 ("p", &["/parent"]),
             ]),
         };
-        let ancestor = |id: &str, cwd: Option<&str>| Ancestor {
-            id: id.into(),
-            cwd: cwd.map(PathBuf::from),
-        };
-        assert_eq!(
-            workspaces.cwd_for("a", &[]),
-            Some(PathBuf::from("/history"))
-        );
-        assert_eq!(
-            workspaces.cwd_for("split", &[]),
-            Some(PathBuf::from("/cached"))
-        );
-        assert_eq!(
-            workspaces.cwd_for("x", &[ancestor("p", None), ancestor("q", Some("/q"))]),
-            Some(PathBuf::from("/parent"))
-        );
-        assert_eq!(
-            workspaces.cwd_for("x", &[ancestor("q", Some("/q")), ancestor("p", None)]),
-            Some(PathBuf::from("/q"))
-        );
-        assert_eq!(workspaces.cwd_for("x", &[]), None);
+        assert_eq!(workspaces.unique("a"), Some(PathBuf::from("/history")));
+        assert_eq!(workspaces.unique("split"), Some(PathBuf::from("/cached")));
+        assert_eq!(workspaces.unique("p"), Some(PathBuf::from("/parent")));
+        assert_eq!(workspaces.unique("x"), None);
     }
 
     #[test]
@@ -860,7 +1049,7 @@ mod tests {
     #[test]
     fn history_mappings_keep_valid_records_around_bad_ones() {
         let mapped = history_workspaces(
-            b"{\"conversationId\":\"a\",\"workspace\":\"/w\"}\n[]\n{\"conversationId\":\"b\",\"workspace\":\"/v\"}\n{\"conversationId\":\"c\",\"work",
+            b"{\"conversationId\":\"a\",\"workspace\":\"/w\"}\n[]\n{\"conversationId\":\"b\",\"workspace\":\"/v\"}\n{\"conversationId\":\"c\",\"work",None,None,
         );
         assert_eq!(
             mapped
@@ -872,7 +1061,7 @@ mod tests {
         );
         assert_eq!(mapped.malformed, 1);
         assert!(mapped.torn);
-        assert_eq!(cache_workspaces(b"[]").malformed, 1);
+        assert_eq!(cache_workspaces(b"[]", None, None).malformed, 1);
     }
 
     #[test]

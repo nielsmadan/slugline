@@ -366,12 +366,8 @@ fn tail(
         Ok(())
     };
     let parsed = if agent == Agent::Antigravity {
-        if ctx.is_some_and(|ctx| !ctx.exclusions().is_empty()) {
-            return Err(Error::InvalidArgument(
-                "Antigravity tail does not implement exclusions".into(),
-            ));
-        }
         sources::antigravity::parse_file_from_offset(
+            ctx,
             path,
             &options,
             now_ms,

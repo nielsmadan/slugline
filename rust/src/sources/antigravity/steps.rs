@@ -333,6 +333,7 @@ fn normalize(mut step: Step) -> Option<Step> {
     Some(step)
 }
 
+#[derive(Default)]
 struct Transcript {
     path: PathBuf,
     versions: BTreeMap<u64, Vec<Step>>,
@@ -407,6 +408,13 @@ pub(super) enum LogKind {
 }
 
 impl Logs {
+    pub(super) fn empty() -> Self {
+        Self {
+            full: Transcript::default(),
+            compact: Transcript::default(),
+        }
+    }
+
     pub(super) fn read(logs: &Path, now_ms: Timestamp) -> Self {
         Self {
             full: Transcript::read(&logs.join("transcript_full.jsonl"), now_ms),
