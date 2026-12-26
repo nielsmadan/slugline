@@ -119,6 +119,8 @@ struct Reader<'a> {
     path: &'a Path,
     claude_subagent: bool,
     session_id: Option<String>,
+    codex_seen_session_meta: bool,
+    codex_subagent_start: Option<u64>,
     discard_file: bool,
     meta: Meta,
     pi_efforts: HashMap<String, String>,
@@ -283,10 +285,36 @@ impl Reader<'_> {
         );
     }
 
+    fn codex_record_is_child(&mut self, record: &Value, line: u64) -> bool {
+        let Some(start) = self.codex_subagent_start else {
+            return true;
+        };
+        let Some(ordinal) = record["ordinal"].as_u64() else {
+            self.discard_file = true;
+            self.note(UsageCode::UnsupportedFormat, Some(line), None);
+            return false;
+        };
+        ordinal >= start
+    }
+
     fn codex(&mut self, record: &Value, line: u64) {
         let payload = &record["payload"];
         match text(&record["type"]) {
             Some("session_meta") => {
+                if !self.codex_seen_session_meta {
+                    self.codex_seen_session_meta = true;
+                    let start = &payload["subagent_history_start_ordinal"];
+                    if !start.is_null() {
+                        let Some(ordinal) = start.as_u64() else {
+                            self.discard_file = true;
+                            self.note(UsageCode::UnsupportedFormat, Some(line), None);
+                            return;
+                        };
+                        self.codex_subagent_start = Some(ordinal);
+                    }
+                } else if !self.codex_record_is_child(record, line) {
+                    return;
+                }
                 self.identity(first(&payload["id"], &payload["session_id"]), line);
                 self.meta = Meta {
                     cwd: owned(&payload["cwd"]),
@@ -295,6 +323,9 @@ impl Reader<'_> {
                 };
             }
             Some("turn_context") => {
+                if !self.codex_record_is_child(record, line) {
+                    return;
+                }
                 if let Some(cwd) = owned(&payload["cwd"]) {
                     self.meta.cwd = Some(cwd);
                 }
@@ -303,7 +334,7 @@ impl Reader<'_> {
             }
             Some("event_msg") if payload["type"] == "token_count" => {
                 let info = &payload["info"];
-                if info.is_null() {
+                if info.is_null() || !self.codex_record_is_child(record, line) {
                     return;
                 }
                 let mut found = false;
@@ -472,6 +503,8 @@ pub(super) fn read(
         path,
         claude_subagent,
         session_id: session_id.map(str::to_owned),
+        codex_seen_session_meta: false,
+        codex_subagent_start: None,
         discard_file: false,
         meta: Meta::default(),
         pi_efforts: HashMap::new(),

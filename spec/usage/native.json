@@ -31,6 +31,16 @@
       "",
       {"timestamp":"2026-12-21T00:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":8}}}}
     ],
+    "codex/sessions/2026/12/21/rollout-2026-12-21T00-05-00-77777777-7777-4777-8777-777777777777.jsonl": [
+      {"ordinal":0,"type":"session_meta","payload":{"id":"subagent-Y","forked_from_id":"thread-X","parent_thread_id":"thread-X","history_mode":"paginated","subagent_history_start_ordinal":45,"cwd":"/synthetic/codex/child","model_provider":"child-provider"}},
+      {"ordinal":1,"type":"session_meta","payload":{"id":"thread-X","cwd":"/synthetic/codex/parent","model_provider":"parent-provider"}},
+      {"ordinal":2,"type":"turn_context","payload":{"cwd":"/synthetic/codex/parent/sub","model":"parent-model","effort":"low"}},
+      {"ordinal":3,"timestamp":"2026-12-21T00:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500},"total_token_usage":{"input_tokens":900}}}},
+      {"ordinal":44,"type":"response_item","payload":{"type":"message","content":"TRANSCRIPT_CANARY"}},
+      {"ordinal":45,"timestamp":"2026-12-21T00:06:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":5},"total_token_usage":{"input_tokens":10,"output_tokens":5}}}},
+      {"ordinal":46,"type":"turn_context","payload":{"model":"child-model","effort":"medium"}},
+      {"ordinal":47,"timestamp":"2026-12-21T00:07:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25,"output_tokens":11}}}}
+    ],
     "codex/archived_sessions/rollout-2026-12-19T23-58-00-33333333-3333-4333-8333-333333333333.jsonl": [
       {"type":"session_meta","payload":{"id":"thread-X"}},
       {"timestamp":"2026-12-19T23:59:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120}}}}
@@ -76,6 +86,9 @@
       {"kind":"incremental","record_line":7,"timestamp_ms":1797811260000,"native_field":"codex_last_token_usage","counter_scope":null,"counts":{"input_tokens":12,"output_tokens":8,"reasoning_output_tokens":3,"total_tokens":20}},
       {"kind":"cumulative","record_line":7,"timestamp_ms":1797811260000,"counts":{"input_tokens":150}},
       {"kind":"cumulative","record_line":11,"timestamp_ms":1797811320000,"model":"codex-other","effort":null,"counts":{"input_tokens":8}},
+      {"session":{"agent":"codex","id":"subagent-Y"},"source":"{home}/codex/sessions/2026/12/21/rollout-2026-12-21T00-05-00-77777777-7777-4777-8777-777777777777.jsonl","kind":"incremental","counter_scope":null,"native_field":"codex_last_token_usage","record_line":6,"timestamp_ms":1797811560000,"cwd":"/synthetic/codex/child","model":null,"provider":"child-provider","effort":null,"counts":{"input_tokens":10,"output_tokens":5}},
+      {"session":{"agent":"codex","id":"subagent-Y"},"source":"{home}/codex/sessions/2026/12/21/rollout-2026-12-21T00-05-00-77777777-7777-4777-8777-777777777777.jsonl","kind":"cumulative","counter_scope":"reported_session_in_source","native_field":"codex_total_token_usage","record_line":6,"timestamp_ms":1797811560000,"cwd":"/synthetic/codex/child","model":null,"provider":"child-provider","effort":null,"counts":{"input_tokens":10,"output_tokens":5}},
+      {"session":{"agent":"codex","id":"subagent-Y"},"source":"{home}/codex/sessions/2026/12/21/rollout-2026-12-21T00-05-00-77777777-7777-4777-8777-777777777777.jsonl","kind":"cumulative","counter_scope":"reported_session_in_source","native_field":"codex_total_token_usage","record_line":8,"timestamp_ms":1797811620000,"cwd":"/synthetic/codex/child","model":"child-model","provider":"child-provider","effort":"medium","counts":{"input_tokens":25,"output_tokens":11}},
       {"session":{"agent":"codex","id":"thread-X"},"source":"{home}/codex/archived_sessions/rollout-2026-12-19T23-58-00-33333333-3333-4333-8333-333333333333.jsonl","kind":"cumulative","record_line":2,"counts":{"input_tokens":120}},
       {"session":{"agent":"pi","id":"Shared-ID"},"record_line":4,"native_field":"pi_message_usage","native_event_id":"assistant-event","timestamp_ms":1797811140000,"record_timestamp_ms":1797811260000,"model":"pi-actual","provider":"pi-provider","effort":"high","provider_effort":"native-high","cwd":"/synthetic/pi","counts":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":13,"cache_write_input_tokens":7,"cache_write_1h_input_tokens":5,"reasoning_output_tokens":4,"image_output_tokens":0,"total_tokens":30}},
       {"native_field":"pi_usage_entry","native_event_id":"cache-event","timestamp_ms":1797811320000,"effort":null,"counts":{"cache_write_input_tokens":3}},

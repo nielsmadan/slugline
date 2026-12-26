@@ -997,3 +997,192 @@ fn diagnostic_record_timestamps_match_scope() {
     assert_eq!(pi_discard_diags[0].record_line, Some(1));
     assert_eq!(pi_discard_diags[0].record_timestamp_ms, None);
 }
+
+#[test]
+fn codex_paginated_subagent_skips_inherited_prefix_and_reads_child_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let rollout = format!("codex/sessions/2026/12/21/{ROLLOUT}");
+    file(
+        &home,
+        &rollout,
+        concat!(
+            "{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"child-1\",\"forked_from_id\":\"parent-1\",\"parent_thread_id\":\"parent-1\",\"history_mode\":\"paginated\",\"subagent_history_start_ordinal\":45,\"cwd\":\"/synthetic/child\",\"model_provider\":\"child-provider\"}}\n",
+            "{\"ordinal\":1,\"type\":\"session_meta\",\"payload\":{\"id\":\"parent-1\",\"cwd\":\"/synthetic/parent\",\"model_provider\":\"parent-provider\"}}\n",
+            "{\"ordinal\":2,\"type\":\"turn_context\",\"payload\":{\"cwd\":\"/synthetic/parent/sub\",\"model\":\"parent-model\",\"effort\":\"low\"}}\n",
+            "{\"ordinal\":3,\"timestamp\":\"2026-12-21T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":999},\"total_token_usage\":{\"input_tokens\":999}}}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"unnumbered-non-usage\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}\n",
+            "{\"ordinal\":45,\"timestamp\":\"2026-12-21T00:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":12}}}}\n",
+            "{\"ordinal\":46,\"type\":\"turn_context\",\"payload\":{\"model\":\"child-model\",\"effort\":\"high\"}}\n",
+            "{\"ordinal\":47,\"timestamp\":\"2026-12-21T00:02:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":30}}}}\n",
+        ),
+    );
+    let result = super::read_usage(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(result.complete);
+    assert!(result.coverage[0].diagnostics.is_empty());
+    assert_eq!(result.facts.len(), 2);
+
+    assert_eq!(result.facts[0].session.id, "child-1");
+    assert_eq!(result.facts[0].record_line, 7);
+    assert_eq!(result.facts[0].counts.input_tokens, Some(12));
+    assert_eq!(result.facts[0].cwd.as_deref(), Some("/synthetic/child"));
+    assert_eq!(result.facts[0].provider.as_deref(), Some("child-provider"));
+    assert_eq!(result.facts[0].model, None);
+    assert_eq!(result.facts[0].effort, None);
+
+    assert_eq!(result.facts[1].session.id, "child-1");
+    assert_eq!(result.facts[1].record_line, 9);
+    assert_eq!(result.facts[1].counts.input_tokens, Some(30));
+    assert_eq!(result.facts[1].cwd.as_deref(), Some("/synthetic/child"));
+    assert_eq!(result.facts[1].provider.as_deref(), Some("child-provider"));
+    assert_eq!(result.facts[1].model.as_deref(), Some("child-model"));
+    assert_eq!(result.facts[1].effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn codex_paginated_subagent_discards_conflicting_session_id_at_or_after_start() {
+    for (name, second_ordinal) in [("at-start", 45), ("after-start", 46)] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        file(
+            &home,
+            format!("codex/sessions/2026/12/21/{ROLLOUT}"),
+            &format!(
+                concat!(
+                    "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"child-1\",\"subagent_history_start_ordinal\":45}}}}\n",
+                    "{{\"ordinal\":1,\"type\":\"session_meta\",\"payload\":{{\"id\":\"parent-1\"}}}}\n",
+                    "{{\"ordinal\":45,\"timestamp\":\"2026-12-21T00:01:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":10}}}}}}}}\n",
+                    "{{\"ordinal\":{second_ordinal},\"type\":\"session_meta\",\"payload\":{{\"id\":\"other-thread\"}}}}\n",
+                ),
+                second_ordinal = second_ordinal,
+            ),
+        );
+        let result = super::read_usage(&[source(
+            Agent::Codex,
+            &home,
+            "codex",
+            UsageAdmission::Exclusive,
+        )]);
+        assert!(!result.complete, "{name}");
+        assert!(result.facts.is_empty(), "{name}");
+        let diags = &result.coverage[0].diagnostics;
+        assert_eq!(diags.len(), 1, "{name}");
+        assert_eq!(diags[0].code, UsageCode::UnsupportedFormat, "{name}");
+        assert_eq!(diags[0].record_line, Some(4), "{name}");
+        assert_eq!(diags[0].record_timestamp_ms, None, "{name}");
+    }
+}
+
+#[test]
+fn codex_paginated_subagent_fails_safe_on_missing_or_invalid_ordinals() {
+    let header = "{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"child-1\",\"subagent_history_start_ordinal\":45}}\n";
+    let child_usage = "{\"ordinal\":45,\"timestamp\":\"2026-12-21T00:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10}}}}\n";
+    let cases = [
+        (
+            "token_count missing ordinal",
+            format!(
+                "{header}{{\"timestamp\":\"2026-12-21T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":5}}}}}}}}\n{child_usage}"
+            ),
+            2,
+        ),
+        (
+            "token_count negative ordinal",
+            format!(
+                "{header}{{\"ordinal\":-1,\"timestamp\":\"2026-12-21T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":5}}}}}}}}\n{child_usage}"
+            ),
+            2,
+        ),
+        (
+            "token_count string ordinal",
+            format!(
+                "{header}{{\"ordinal\":\"45\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":5}}}}}}}}\n{child_usage}"
+            ),
+            2,
+        ),
+        (
+            "turn_context missing ordinal",
+            format!(
+                "{header}{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"ambiguous-model\"}}}}\n{child_usage}"
+            ),
+            2,
+        ),
+        (
+            "subsequent session_meta missing ordinal",
+            format!(
+                "{header}{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"parent-1\"}}}}\n{child_usage}"
+            ),
+            2,
+        ),
+        (
+            "invalid start ordinal string",
+            format!(
+                "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"child-1\",\"subagent_history_start_ordinal\":\"45\"}}}}\n{child_usage}"
+            ),
+            1,
+        ),
+        (
+            "invalid start ordinal negative",
+            format!(
+                "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"child-1\",\"subagent_history_start_ordinal\":-1}}}}\n{child_usage}"
+            ),
+            1,
+        ),
+    ];
+
+    for (name, content, expected_line) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        file(
+            &home,
+            format!("codex/sessions/2026/12/21/{ROLLOUT}"),
+            &content,
+        );
+        let result = super::read_usage(&[source(
+            Agent::Codex,
+            &home,
+            "codex",
+            UsageAdmission::Exclusive,
+        )]);
+        assert!(!result.complete, "{name}");
+        assert!(result.facts.is_empty(), "{name}");
+        let diags = &result.coverage[0].diagnostics;
+        assert_eq!(diags.len(), 1, "{name}");
+        assert_eq!(diags[0].code, UsageCode::UnsupportedFormat, "{name}");
+        assert_eq!(diags[0].record_line, Some(expected_line), "{name}");
+        assert_eq!(diags[0].record_timestamp_ms, None, "{name}");
+    }
+}
+
+#[test]
+fn codex_rollout_without_start_ordinal_still_discards_second_session_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    file(
+        &home,
+        format!("codex/sessions/2026/12/21/{ROLLOUT}"),
+        concat!(
+            "{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\"}}\n",
+            "{\"ordinal\":1,\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-2\",\"subagent_history_start_ordinal\":45}}\n",
+            "{\"ordinal\":45,\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":5}}}}\n",
+        ),
+    );
+    let result = super::read_usage(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(!result.complete);
+    assert!(result.facts.is_empty());
+    let diags = &result.coverage[0].diagnostics;
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, UsageCode::UnsupportedFormat);
+    assert_eq!(diags[0].record_line, Some(2));
+    assert_eq!(diags[0].record_timestamp_ms, None);
+}
