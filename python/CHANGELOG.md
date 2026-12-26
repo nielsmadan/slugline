@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+### Features
+
+- Let transcript reads exclude sessions and recover sessions the readers missed (#16)
+
+### Fixes
+
+- Report a wrong Claude or Pi usage root as incomplete (#10)
+
 ## 0.3.0 - 2026-12-26
 
 ### Features
