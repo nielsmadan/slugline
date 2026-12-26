@@ -42,6 +42,9 @@ struct Block<'a> {
 type Item = (usize, usize, Option<Segment>);
 
 pub(crate) fn split_user_text(text: &str) -> Vec<Segment> {
+    if !text.contains('<') {
+        return vec![human(text)];
+    }
     let items = items(text, blocks(text));
     if items.is_empty() {
         return vec![human(text)];
