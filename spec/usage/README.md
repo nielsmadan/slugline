@@ -158,6 +158,30 @@ batch refused for its admissions still reads and validates the list but looks at
   `agentId`, not the containing session's ID. Pi uses the session header ID. Antigravity JSONL
   records do not repeat the conversation UUID per line, so its canonical session ID is the `<uuid>`
   directory under `brain/<uuid>/`.
+- `parent` is an optional `SessionKey` naming the session that spawned this session, read only from
+  the file's own records (never from its path or another file). A session is never its own parent,
+  and a missing or empty value is `null` with no diagnostic:
+  - Claude: on a child record (`subagents/` or `isSidechain: true`), that record's `sessionId` —
+    the containing top-level session, not necessarily the direct parent for nested subagents.
+  - Codex: from the child's own first `session_meta`, `parent_thread_id`, falling back to
+    `source.subagent.thread_spawn.parent_thread_id` — the direct parent. `forked_from_id` and
+    `session_id` are never used (a fork is not a subagent), and inherited parent context in a
+    paginated rollout does not change it.
+  - Pi: `parentSessionId` from the session header, only when the file is marked as a subagent
+    (`isSubagent: true` or placed in a `subagents/` directory, which only decides whether the
+    header's value counts) — the direct parent. `parentSession` is never used (it marks a fork).
+  - Antigravity: always `null`; its JSONL transcript names no parent.
+- `root_session` is an optional `SessionKey` naming the top-level session a subagent belongs to,
+  read only from the file's own records. A session is never its own `root_session`, and a missing
+  or empty value is `null` with no diagnostic:
+  - Claude: the same value as `parent` (the child record's `sessionId`).
+  - Codex: `session_id` of the child's own first `session_meta`, only when that record marks a
+    subagent (`source.subagent` is present and non-null, or `parent_thread_id` is a non-empty
+    string at top level or under `source.subagent.thread_spawn`). Holds the root thread ID even for
+    a nested subagent whose `parent` is an intermediate thread. `null` when the record does not
+    mark a subagent (including forks and resumes), when `session_id` is absent (never guessed from
+    `parent`), or when it equals the session's own ID.
+  - Pi and Antigravity: always `null`.
 - `record_line` is the one-based physical JSONL line (blank and malformed lines count). Facts
   follow native line order **within a file**. There is no global chronological order across files.
   On a Codex line with both channels, `last_token_usage` precedes `total_token_usage` in the result.

@@ -112,14 +112,18 @@ struct Observation<'a> {
     provider: Option<&'a str>,
     effort: Option<&'a str>,
     provider_effort: Option<&'a str>,
+    parent: Option<&'a str>,
+    root_session: Option<&'a str>,
 }
 
 struct Reader<'a> {
     agent: Agent,
     path: &'a Path,
-    claude_subagent: bool,
+    subagent_dir: bool,
     session_id: Option<String>,
-    codex_seen_session_meta: bool,
+    parent_id: Option<String>,
+    root_session_id: Option<String>,
+    seen_header: bool,
     codex_subagent_start: Option<u64>,
     discard_file: bool,
     meta: Meta,
@@ -174,6 +178,22 @@ impl Reader<'_> {
             self.note(UsageCode::InvalidTimestamp, Some(line), record_timestamp_ms);
         }
         let cumulative = observation.field == UsageField::CodexTotalTokenUsage;
+        let parent = observation
+            .parent
+            .or(self.parent_id.as_deref())
+            .filter(|parent_id| *parent_id != id)
+            .map(|parent_id| SessionKey {
+                agent: self.agent,
+                id: parent_id.to_owned(),
+            });
+        let root_session = observation
+            .root_session
+            .or(self.root_session_id.as_deref())
+            .filter(|root_id| *root_id != id)
+            .map(|root_id| SessionKey {
+                agent: self.agent,
+                id: root_id.to_owned(),
+            });
         self.facts.push(UsageFact {
             session: SessionKey {
                 agent: self.agent,
@@ -209,6 +229,8 @@ impl Reader<'_> {
                 .map(str::to_owned)
                 .or_else(|| self.meta.effort.clone()),
             provider_effort: observation.provider_effort.map(str::to_owned),
+            parent,
+            root_session,
         });
     }
 
@@ -248,6 +270,8 @@ impl Reader<'_> {
                 provider: None,
                 effort: None,
                 provider_effort: None,
+                parent: None,
+                root_session: None,
             },
             &record["created_at"],
             line,
@@ -255,7 +279,7 @@ impl Reader<'_> {
     }
 
     fn claude(&mut self, record: &Value, line: u64) {
-        let child = self.claude_subagent || record["isSidechain"] == true;
+        let child = self.subagent_dir || record["isSidechain"] == true;
         let key = if child { "agentId" } else { "sessionId" };
         self.identity(text(&record[key]), line);
         if let Some(cwd) = owned(&record["cwd"]) {
@@ -265,7 +289,7 @@ impl Reader<'_> {
             return;
         }
         let message = &record["message"];
-        if child && !self.claude_subagent && text(&record[key]).is_none() {
+        if child && !self.subagent_dir && text(&record[key]).is_none() {
             self.note(
                 UsageCode::MissingSessionId,
                 Some(line),
@@ -273,6 +297,7 @@ impl Reader<'_> {
             );
             return;
         }
+        let parent = child.then(|| text(&record["sessionId"])).flatten();
         self.emit(
             Observation {
                 usage: &message["usage"],
@@ -285,6 +310,8 @@ impl Reader<'_> {
                 provider: None,
                 effort: None,
                 provider_effort: None,
+                parent,
+                root_session: parent,
             },
             &record["timestamp"],
             line,
@@ -307,8 +334,8 @@ impl Reader<'_> {
         let payload = &record["payload"];
         match text(&record["type"]) {
             Some("session_meta") => {
-                if !self.codex_seen_session_meta {
-                    self.codex_seen_session_meta = true;
+                if !self.seen_header {
+                    self.seen_header = true;
                     let start = &payload["subagent_history_start_ordinal"];
                     if !start.is_null() {
                         let Some(ordinal) = start.as_u64() else {
@@ -317,6 +344,18 @@ impl Reader<'_> {
                             return;
                         };
                         self.codex_subagent_start = Some(ordinal);
+                    }
+                    let parent = first(
+                        &payload["parent_thread_id"],
+                        &payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"],
+                    );
+                    let is_subagent = parent.is_some()
+                        || payload["source"]
+                            .get("subagent")
+                            .is_some_and(|value| !value.is_null());
+                    self.parent_id = parent.map(str::to_owned);
+                    if is_subagent {
+                        self.root_session_id = owned(&payload["session_id"]);
                     }
                 } else if !self.codex_record_is_child(record, line) {
                     return;
@@ -362,6 +401,8 @@ impl Reader<'_> {
                                 provider: None,
                                 effort: None,
                                 provider_effort: None,
+                                parent: None,
+                                root_session: None,
                             },
                             &record["timestamp"],
                             line,
@@ -390,6 +431,12 @@ impl Reader<'_> {
             }
             self.identity(text(&record["id"]), line);
             self.meta.cwd = owned(&record["cwd"]);
+            if !self.seen_header {
+                self.seen_header = true;
+                if self.subagent_dir || record["isSubagent"] == true {
+                    self.parent_id = owned(&record["parentSessionId"]);
+                }
+            }
             return;
         }
         let effort = if kind == Some("thinking_level_change") {
@@ -440,6 +487,8 @@ impl Reader<'_> {
                         .flatten()
                 }),
                 provider_effort: text(&data["providerThinkingLevel"]),
+                parent: None,
+                root_session: None,
             },
             &record["timestamp"],
             line,
@@ -500,16 +549,18 @@ pub(super) fn read(
     file: &File,
     agent: Agent,
     path: &Path,
-    claude_subagent: bool,
+    subagent_dir: bool,
     session_id: Option<&str>,
     coverage: &mut UsageCoverage,
 ) -> Vec<UsageFact> {
     Reader {
         agent,
         path,
-        claude_subagent,
+        subagent_dir,
         session_id: session_id.map(str::to_owned),
-        codex_seen_session_meta: false,
+        parent_id: None,
+        root_session_id: None,
+        seen_header: false,
         codex_subagent_start: None,
         discard_file: false,
         meta: Meta::default(),

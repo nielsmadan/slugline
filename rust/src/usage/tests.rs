@@ -1245,3 +1245,231 @@ fn codex_rollout_without_start_ordinal_still_discards_second_session_id() {
     assert_eq!(diags[0].record_line, Some(2));
     assert_eq!(diags[0].record_timestamp_ms, None);
 }
+
+type Lineage = (
+    crate::SessionKey,
+    Option<crate::SessionKey>,
+    Option<crate::SessionKey>,
+);
+
+fn lineage(result: &UsageRead) -> Vec<Lineage> {
+    result
+        .facts
+        .iter()
+        .map(|fact| {
+            (
+                fact.session.clone(),
+                fact.parent.clone(),
+                fact.root_session.clone(),
+            )
+        })
+        .collect()
+}
+
+fn session_key(agent: Agent, id: &str) -> crate::SessionKey {
+    crate::SessionKey {
+        agent,
+        id: id.to_owned(),
+    }
+}
+
+#[test]
+fn claude_usage_parent_and_root_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+
+    file(
+        &home,
+        "claude/proj/11111111-1111-4111-8111-111111111111/subagents/agent-aa01.jsonl",
+        concat!(
+            "{\"type\":\"assistant\",\"sessionId\":\"root-c\",\"agentId\":\"agent-aa01\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n",
+            "{\"type\":\"assistant\",\"agentId\":\"agent-aa01\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n",
+        ),
+    );
+    file(
+        &home,
+        "claude/proj/11111111-1111-4111-8111-111111111111/subagents/agent-aa02.jsonl",
+        "{\"type\":\"assistant\",\"sessionId\":\"\",\"agentId\":\"agent-aa02\",\"message\":{\"usage\":{\"input_tokens\":2}}}\n",
+    );
+    file(
+        &home,
+        "claude/proj/11111111-1111-4111-8111-111111111111/subagents/agent-aa03.jsonl",
+        "{\"type\":\"assistant\",\"sessionId\":\"agent-aa03\",\"agentId\":\"agent-aa03\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n",
+    );
+    file(
+        &home,
+        "claude/proj/22222222-2222-4222-8222-222222222222.jsonl",
+        "{\"type\":\"assistant\",\"sessionId\":\"root-side\",\"agentId\":\"side-1\",\"isSidechain\":true,\"message\":{\"usage\":{\"input_tokens\":4}}}\n",
+    );
+
+    let result = super::read_usage(&[source(
+        Agent::Claude,
+        &home,
+        "claude",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(result.complete);
+    assert!(result.coverage[0].diagnostics.is_empty());
+    assert_eq!(
+        lineage(&result),
+        vec![
+            (
+                session_key(Agent::Claude, "agent-aa01"),
+                Some(session_key(Agent::Claude, "root-c")),
+                Some(session_key(Agent::Claude, "root-c")),
+            ),
+            (session_key(Agent::Claude, "agent-aa01"), None, None),
+            (session_key(Agent::Claude, "agent-aa02"), None, None),
+            (session_key(Agent::Claude, "agent-aa03"), None, None),
+            (
+                session_key(Agent::Claude, "side-1"),
+                Some(session_key(Agent::Claude, "root-side")),
+                Some(session_key(Agent::Claude, "root-side")),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn codex_usage_parent_and_root_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+
+    let cases = [
+        (
+            "00-01-00-11111111-1111-4111-8111-111111111111",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-child-1\",\"parent_thread_id\":\"c-mid\",\"session_id\":\"c-root\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"c-ignored\"}}}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10}}}}\n",
+        ),
+        (
+            "00-02-00-22222222-2222-4222-8222-222222222222",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-child-2\",\"parent_thread_id\":\"\",\"session_id\":\"c-root\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"c-mid\"}}}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":11}}}}\n",
+        ),
+        (
+            "00-03-00-33333333-3333-4333-8333-333333333333",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-child-3\",\"parent_thread_id\":\"c-mid\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":12}}}}\n",
+        ),
+        (
+            "00-04-00-44444444-4444-4444-8444-444444444444",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-child-4\",\"session_id\":\"c-root\",\"source\":{\"subagent\":\"review\"}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":13}}}}\n",
+        ),
+        (
+            "00-05-00-55555555-5555-4555-8555-555555555555",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-fork\",\"forked_from_id\":\"c-mid\",\"session_id\":\"c-root\",\"source\":\"cli\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":14}}}}\n",
+        ),
+        (
+            "00-06-00-66666666-6666-4666-8666-666666666666",
+            "{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"c-paginated\",\"parent_thread_id\":\"c-mid\",\"session_id\":\"c-root\",\"subagent_history_start_ordinal\":10}}\n{\"ordinal\":1,\"type\":\"session_meta\",\"payload\":{\"id\":\"c-mid\",\"parent_thread_id\":\"c-other\",\"session_id\":\"c-other-root\"}}\n{\"ordinal\":10,\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":15}}}}\n",
+        ),
+        (
+            "00-07-00-77777777-7777-4777-8777-777777777777",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-self\",\"parent_thread_id\":\"c-self\",\"session_id\":\"c-self\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":16}}}}\n",
+        ),
+        (
+            "00-08-00-88888888-8888-4888-8888-888888888888",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c-null-subagent\",\"session_id\":\"c-root\",\"source\":{\"subagent\":null}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":17}}}}\n",
+        ),
+    ];
+    for (suffix, body) in cases {
+        file(
+            &home,
+            format!("codex/sessions/2026/12/21/rollout-2026-12-21T{suffix}.jsonl"),
+            body,
+        );
+    }
+
+    let result = super::read_usage(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(result.complete);
+    assert!(result.coverage[0].diagnostics.is_empty());
+    assert_eq!(
+        lineage(&result),
+        vec![
+            (
+                session_key(Agent::Codex, "c-child-1"),
+                Some(session_key(Agent::Codex, "c-mid")),
+                Some(session_key(Agent::Codex, "c-root")),
+            ),
+            (
+                session_key(Agent::Codex, "c-child-2"),
+                Some(session_key(Agent::Codex, "c-mid")),
+                Some(session_key(Agent::Codex, "c-root")),
+            ),
+            (
+                session_key(Agent::Codex, "c-child-3"),
+                Some(session_key(Agent::Codex, "c-mid")),
+                None,
+            ),
+            (
+                session_key(Agent::Codex, "c-child-4"),
+                None,
+                Some(session_key(Agent::Codex, "c-root")),
+            ),
+            (session_key(Agent::Codex, "c-fork"), None, None),
+            (
+                session_key(Agent::Codex, "c-paginated"),
+                Some(session_key(Agent::Codex, "c-mid")),
+                Some(session_key(Agent::Codex, "c-root")),
+            ),
+            (session_key(Agent::Codex, "c-self"), None, None),
+            (session_key(Agent::Codex, "c-null-subagent"), None, None),
+        ]
+    );
+}
+
+#[test]
+fn pi_usage_parent_and_root_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+
+    file(
+        &home,
+        "pi/proj/2026-12-21T00-01-00.000Z_11111111-1111-4111-8111-111111111111.jsonl",
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p-flag\",\"parentSessionId\":\"p-parent\",\"isSubagent\":true}\n{\"type\":\"session\",\"version\":3,\"id\":\"p-flag\",\"parentSessionId\":\"p-other\",\"isSubagent\":true}\n{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":20}}}\n",
+    );
+    file(
+        &home,
+        "pi/proj/2026-12-21T00-03-00.000Z_33333333-3333-4333-8333-333333333333.jsonl",
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p-unmarked\",\"parentSessionId\":\"p-parent\",\"isSubagent\":\"true\"}\n{\"type\":\"session\",\"version\":3,\"id\":\"p-unmarked\",\"parentSessionId\":\"p-parent\",\"isSubagent\":true}\n{\"type\":\"message\",\"id\":\"m3\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":22}}}\n",
+    );
+    file(
+        &home,
+        "pi/proj/subagents/2026-12-21T00-02-00.000Z_22222222-2222-4222-8222-222222222222.jsonl",
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p-dir\",\"parentSessionId\":\"p-parent\"}\n{\"type\":\"message\",\"id\":\"m2\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":21}}}\n",
+    );
+    file(
+        &home,
+        "pi/proj/subagents/2026-12-21T00-04-00.000Z_44444444-4444-4444-8444-444444444444.jsonl",
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p-fork\",\"parentSession\":\"/synthetic/pi/origin.jsonl\",\"isSubagent\":true}\n{\"type\":\"message\",\"id\":\"m4\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":23}}}\n",
+    );
+    file(
+        &home,
+        "pi/proj/subagents/2026-12-21T00-05-00.000Z_55555555-5555-4555-8555-555555555555.jsonl",
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p-self\",\"parentSessionId\":\"p-self\",\"isSubagent\":true}\n{\"type\":\"message\",\"id\":\"m5\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":24}}}\n",
+    );
+
+    let result = super::read_usage(&[source(Agent::Pi, &home, "pi", UsageAdmission::Exclusive)]);
+    assert!(result.complete);
+    assert!(result.coverage[0].diagnostics.is_empty());
+    assert_eq!(
+        lineage(&result),
+        vec![
+            (
+                session_key(Agent::Pi, "p-flag"),
+                Some(session_key(Agent::Pi, "p-parent")),
+                None,
+            ),
+            (session_key(Agent::Pi, "p-unmarked"), None, None),
+            (
+                session_key(Agent::Pi, "p-dir"),
+                Some(session_key(Agent::Pi, "p-parent")),
+                None,
+            ),
+            (session_key(Agent::Pi, "p-fork"), None, None),
+            (session_key(Agent::Pi, "p-self"), None, None),
+        ]
+    );
+}

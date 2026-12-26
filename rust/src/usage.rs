@@ -84,6 +84,8 @@ pub struct UsageFact {
     pub provider: Option<String>,
     pub effort: Option<String>,
     pub provider_effort: Option<String>,
+    pub parent: Option<SessionKey>,
+    pub root_session: Option<SessionKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
