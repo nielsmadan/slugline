@@ -5,12 +5,22 @@ use crate::{Agent, SessionKey, Timestamp};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
 };
 
 const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn scan_to_newline(reader: &mut impl BufRead) -> io::Result<bool> {
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() || bytes.contains(&b'\n') {
+            return Ok(!bytes.is_empty());
+        }
+        let length = bytes.len();
+        reader.consume(length);
+    }
+}
 
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.is_empty())
@@ -495,19 +505,26 @@ impl Reader<'_> {
         );
     }
 
-    fn consume(mut self, file: &File) -> Vec<UsageFact> {
-        let mut reader = BufReader::new(file);
+    fn consume(mut self, input: impl Read) -> Vec<UsageFact> {
+        let mut reader = BufReader::new(input);
         let mut buffer = Vec::new();
+        let mut saw_line = false;
         for line in 1.. {
             buffer.clear();
-            match reader
+            let complete_line = reader
                 .by_ref()
                 .take(MAX_RECORD_BYTES + 1)
                 .read_until(b'\n', &mut buffer)
-            {
-                Ok(0) => break,
-                Ok(size) if size as u64 <= MAX_RECORD_BYTES && buffer.ends_with(b"\n") => (),
-                Ok(_) => {
+                .and_then(|size| {
+                    if size as u64 > MAX_RECORD_BYTES && !buffer.ends_with(b"\n") {
+                        return scan_to_newline(&mut reader);
+                    }
+                    Ok(buffer.ends_with(b"\n"))
+                });
+            match complete_line {
+                Ok(false) => break,
+                Ok(true) if buffer.len() as u64 <= MAX_RECORD_BYTES => (),
+                Ok(true) => {
                     self.note(UsageCode::IncompleteRecord, Some(line), None);
                     break;
                 }
@@ -516,6 +533,7 @@ impl Reader<'_> {
                     break;
                 }
             }
+            saw_line = true;
             if buffer.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
@@ -538,7 +556,7 @@ impl Reader<'_> {
                 return Vec::new();
             }
         }
-        if self.session_id.is_none() {
+        if saw_line && self.session_id.is_none() {
             self.note(UsageCode::MissingSessionId, None, None);
         }
         self.facts
@@ -546,7 +564,7 @@ impl Reader<'_> {
 }
 
 pub(super) fn read(
-    file: &File,
+    input: impl Read,
     agent: Agent,
     path: &Path,
     subagent_dir: bool,
@@ -568,5 +586,44 @@ pub(super) fn read(
         facts: Vec::new(),
         coverage,
     }
-    .consume(file)
+    .consume(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_record_is_only_reported_when_terminated() {
+        let path = Path::new("synthetic.jsonl");
+        for (ending, expected) in [
+            (b"\n".as_slice(), Some(UsageCode::IncompleteRecord)),
+            (b"".as_slice(), None),
+        ] {
+            let input = io::repeat(b' ').take(MAX_RECORD_BYTES + 2).chain(ending);
+            let mut coverage = UsageCoverage {
+                agent: Agent::Codex,
+                root: Path::new("synthetic").into(),
+                complete: true,
+                diagnostics: Vec::new(),
+            };
+            read(
+                input,
+                Agent::Codex,
+                path,
+                false,
+                Some("session"),
+                &mut coverage,
+            );
+            assert_eq!(coverage.complete, expected.is_none());
+            assert_eq!(
+                coverage
+                    .diagnostics
+                    .iter()
+                    .map(|note| (note.code, note.record_line))
+                    .collect::<Vec<_>>(),
+                expected.map(|code| (code, Some(1))).as_slice()
+            );
+        }
+    }
 }

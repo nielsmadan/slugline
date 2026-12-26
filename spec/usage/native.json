@@ -65,7 +65,7 @@
       {"type":"compaction","id":"compaction-event","tokensBefore":444,"usage":{"input":-1,"output":2},"summary":"TRANSCRIPT_CANARY"},
       "malformed TRANSCRIPT_CANARY"
     ],
-    "pi/project/2026-12-20T23-59-00.000Z_55555555-5555-4555-8555-555555555555.jsonl": "{\"type\":\"session\",\"id\":\"torn-session\"}\n{\"type\":\"message\",\"private\":\"TRANSCRIPT_CANARY\"}",
+    "pi/project/2026-12-20T23-59-00.000Z_55555555-5555-4555-8555-555555555555.jsonl": "{\"type\":\"session\",\"id\":\"torn-session\"}\n{\"type\":\"message\",\"private\":\"TRANSCRIPT_CANARY",
     "pi/project/2026-12-21T00-04-00.000Z_77777777-7777-4777-8777-777777777777.jsonl": [
       {"type":"session","version":3,"id":"pi-fork","parentSession":"/synthetic/pi/2026-12-20T23-58-00.000Z_44444444-4444-4444-8444-444444444444.jsonl"},
       {"type":"message","id":"fork-event","timestamp":"2026-12-21T00:04:00Z","message":{"role":"assistant","usage":{"input":2,"output":1}}}
@@ -121,7 +121,7 @@
       {"agent":"antigravity","root":"{home}/antigravity","complete":false,"diagnostics":[{"code":"missing_usage","record_line":3,"record_timestamp_ms":1797811200000}]},
       {"agent":"claude","root":"{home}/claude","complete":false,"diagnostics":[{"code":"missing_usage","record_line":4,"record_timestamp_ms":null},{"code":"missing_usage","record_line":5,"record_timestamp_ms":null},{"code":"invalid_usage","record_line":6,"record_timestamp_ms":null}]},
       {"agent":"codex","root":"{home}/codex","complete":true,"diagnostics":[]},
-      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":8,"record_timestamp_ms":null},{"code":"malformed_record","record_line":9,"record_timestamp_ms":null},{"code":"incomplete_record","record_line":2,"record_timestamp_ms":null}]},
+      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":8,"record_timestamp_ms":null},{"code":"malformed_record","record_line":9,"record_timestamp_ms":null}]},
       {"agent":"opencode","complete":false,"diagnostics":[{"code":"unsupported_harness","source":null,"record_line":null,"record_timestamp_ms":null}]}
     ]
   },

@@ -219,6 +219,8 @@ enum Access {
     OpenDirectory,
     Discover,
     OpenContent,
+    #[cfg(test)]
+    FileOpened,
 }
 
 type Observe<'a> = dyn FnMut(Access, &Path) + 'a;
