@@ -76,4 +76,9 @@ just check-package
 
 `just check` runs both Rust checks (formatting, Clippy pedantic/nursery, all tests, rustdoc) and
 Python checks (`maturin develop`, Ruff, strict mypy, `mypy.stubtest`, native Clippy, pytest).
-`just check-secrets` needs `gitleaks`.
+`just check-secrets` needs Betterleaks 2.0.3. It scans tracked files and non-ignored untracked
+files in the working tree offline, suppressing findings in its output. Run
+`python3 rust/scripts/check_secrets.py staged` to scan the index or replace `staged` with
+`history` to scan reachable Git history and notes. History scanning fails if Betterleaks
+reports content skipped by its 128 MiB Git blob limit. Run the synthetic scanner tests with
+`just -f rust/Justfile check-secret-scanner`; they require Betterleaks.

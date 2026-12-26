@@ -12,7 +12,8 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 - `just check`: runs `rust` checks (fmt, Clippy `-D warnings`, all tests with fixtures required,
   rustdoc) and `python` checks (`maturin develop --locked`, Ruff format/lint, strict mypy,
   `mypy.stubtest`, native Clippy `-D warnings`, pytest with fixtures required).
-- `just check-secrets`: gitleaks scan of the whole repository.
+- `just check-secrets`: Betterleaks scan of tracked files and non-ignored untracked files in the
+  working tree.
 - `just check-package`: packages and verifies both the Rust crate and Python wheel.
 - `just release <rust|python> --dry-run` previews a release; `just release all --dry-run` previews
   both, and without `--dry-run` confirms once, then releases each package with changes, rust first.

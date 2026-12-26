@@ -22,6 +22,9 @@ lock:
 check-secrets:
     python3 scripts/check_secrets.py worktree
 
+check-secret-scanner:
+    python3 -m unittest discover -s scripts -p test_secret_scan.py
+
 check-package:
     cargo package --list
     python3 scripts/package_qa.py
