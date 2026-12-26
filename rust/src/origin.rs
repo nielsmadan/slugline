@@ -265,6 +265,9 @@ fn block_at<'a>(text: &'a str, start: usize, pairs: &Pairs) -> Option<Block<'a>>
 type Pairs = Vec<HashMap<usize, usize>>;
 
 fn pairs(text: &str) -> Pairs {
+    if !text.contains('<') {
+        return TAGS.iter().map(|_| HashMap::new()).collect();
+    }
     TAGS.iter()
         .map(|&(name, _)| {
             let open = format!("<{name}>");
