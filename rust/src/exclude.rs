@@ -183,6 +183,10 @@ impl Exclusions {
         self.sessions.is_empty() && self.paths.is_empty()
     }
 
+    pub(crate) fn has_session_ids(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
     /// Whether the list names this session, or the Devin session whose rows hold it.
     pub fn lists(&self, key: &SessionKey) -> bool {
         self.sessions.contains(key)
@@ -405,16 +409,11 @@ pub struct ExclusionMatches {
     pub left_out: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "reader integration follows the matcher")
-)]
 pub(crate) struct Guard<'a> {
     matcher: ExclusionMatcher<'a>,
     met: RefCell<ExclusionMatches>,
 }
 
-#[expect(dead_code, reason = "reader integration follows the matcher")]
 impl<'a> Guard<'a> {
     pub(crate) fn new(ctx: &'a DiscoveryContext) -> Result<Self> {
         let cwd = if ctx.exclusions().is_empty() {
@@ -479,6 +478,19 @@ impl<'a> Guard<'a> {
             .fold(false, |hidden, path| self.hides(path) | hidden)
     }
 
+    // Archive format detection opens files before it knows which reader owns them.
+    pub(crate) fn hides_archive(&self, path: &Path) -> bool {
+        if self.exclusions().is_empty() {
+            return false;
+        }
+        let chat = path.with_extension("");
+        let hidden = self.hides(path) | self.hides(&path.with_extension("settings.json"));
+        hidden
+            | (chat.is_dir()
+                && (self.hides(&chat.join("meta.json"))
+                    | self.hides_any(&sqlite::dependencies(&chat.join("store.db")))))
+    }
+
     pub(crate) fn lists(&self, key: &SessionKey) -> bool {
         !self.exclusions().sessions.is_empty() && self.record(self.matcher.naming(key))
     }
@@ -491,6 +503,7 @@ impl<'a> Guard<'a> {
             })
     }
 
+    #[expect(dead_code, reason = "SQLite reader integration follows")]
     pub(crate) fn lists_subagent_of(&self, devin: &str) -> bool {
         self.exclusions()
             .sessions
@@ -503,6 +516,7 @@ impl<'a> Guard<'a> {
         self.record(self.matcher.matching(key, dependencies))
     }
 
+    #[expect(dead_code, reason = "SQLite reader integration follows")]
     pub(crate) fn ids(&self, agent: Agent) -> String {
         let ids: Vec<_> = self
             .exclusions()

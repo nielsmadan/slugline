@@ -124,6 +124,11 @@ pub(crate) fn scan(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static OPENED:std::cell::RefCell<Vec<std::path::PathBuf>>=const{std::cell::RefCell::new(Vec::new())};
+}
+
 pub(crate) fn open_regular(path: &Path) -> Result<File> {
     let metadata = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
     if !metadata.is_file() {
@@ -131,6 +136,8 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
             "transcript must be a regular file".into(),
         ));
     }
+    #[cfg(test)]
+    OPENED.with_borrow_mut(|paths| paths.push(path.to_owned()));
     File::open(path).map_err(|e| io(path, e))
 }
 

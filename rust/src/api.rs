@@ -231,13 +231,24 @@ fn changing(raw: &RawSession) -> Diagnostic {
 ///
 /// `complete` is false when that agent's discovery was incomplete, so a missing session may exist.
 pub fn find_session(ctx: &DiscoveryContext, key: &SessionKey) -> Result<SessionLookup> {
-    let discovery = discover_agent(ctx, key.agent)?;
-    Ok(SessionLookup {
+    if ctx.exclusions().lists(key) {
+        return locate_session(ctx, key);
+    }
+    Ok(lookup(discover_agent(ctx, key.agent)?, key))
+}
+
+/// Searches likely sources first, falling back to discovery for renamed transcripts.
+pub fn locate_session(ctx: &DiscoveryContext, key: &SessionKey) -> Result<SessionLookup> {
+    Ok(lookup(source(ctx, key.agent)?.locate(ctx, key)?, key))
+}
+
+fn lookup(discovery: Discovery, key: &SessionKey) -> SessionLookup {
+    SessionLookup {
         complete: discovery.complete_agents.contains(&key.agent),
         raw: discovery.sessions.into_iter().find(|raw| raw.key == *key),
         diagnostics: discovery.diagnostics,
         advisories: discovery.advisories,
-    })
+    }
 }
 
 /// Finds and fully parses one session.
@@ -313,6 +324,28 @@ pub fn read_from_offset(
     seed: Option<&Session>,
     now_ms: Timestamp,
 ) -> Result<TailRead> {
+    tail(None, agent, path, cursor, seed, now_ms)
+}
+
+/// Like [`read_from_offset`], applying the supplied context's exclusions and clock.
+pub fn read_from_offset_in(
+    ctx: &DiscoveryContext,
+    agent: Agent,
+    path: &Path,
+    cursor: &TailCursor,
+    seed: Option<&Session>,
+) -> Result<TailRead> {
+    tail(Some(ctx), agent, path, cursor, seed, ctx.now_ms)
+}
+
+fn tail(
+    ctx: Option<&DiscoveryContext>,
+    agent: Agent,
+    path: &Path,
+    cursor: &TailCursor,
+    seed: Option<&Session>,
+    now_ms: Timestamp,
+) -> Result<TailRead> {
     let options = ParseOptions {
         start_offset: cursor.offset,
         start_line: cursor.line,
@@ -328,29 +361,32 @@ pub fn read_from_offset(
         window: Vec::new(),
     };
     let mut entries = Vec::new();
+    let mut emit = |entry| {
+        entries.push(entry);
+        Ok(())
+    };
     let parsed = if agent == Agent::Antigravity {
+        if ctx.is_some_and(|ctx| !ctx.exclusions().is_empty()) {
+            return Err(Error::InvalidArgument(
+                "Antigravity tail does not implement exclusions".into(),
+            ));
+        }
         sources::antigravity::parse_file_from_offset(
             path,
             &options,
             now_ms,
             Some(&mut check),
-            &mut |entry| {
-                entries.push(entry);
-                Ok(())
-            },
+            &mut emit,
         )?
-    } else {
-        jsonl::parse_file_from_offset(
-            agent,
+    } else if let Some(ctx) = ctx {
+        jsonl::FileReader::for_tail(agent, ctx).parse_offset(
             path,
             &options,
-            now_ms,
             Some(&mut check),
-            &mut |entry| {
-                entries.push(entry);
-                Ok(())
-            },
+            &mut emit,
         )?
+    } else {
+        jsonl::parse_file_from_offset(agent, path, &options, now_ms, Some(&mut check), &mut emit)?
     };
     let (Some(offset), Some(line), Some(file_identity)) =
         (parsed.consumed, parsed.lines, parsed.file_identity)
