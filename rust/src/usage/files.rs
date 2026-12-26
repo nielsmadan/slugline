@@ -11,6 +11,8 @@ use rustix::{
 };
 use std::{
     fs::File,
+    io::{self, Read},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
@@ -236,6 +238,24 @@ fn open_file(
     Ok((File::from(fd), stat))
 }
 
+fn sample_prefix(file: &File, size: u64) -> io::Result<Vec<u8>> {
+    const SAMPLE_BYTES: u64 = 4096;
+    let head = size.min(SAMPLE_BYTES) as usize;
+    let tail = (size - head as u64).min(SAMPLE_BYTES) as usize;
+    let mut sample = vec![0; head + tail];
+    let (first, last) = sample.split_at_mut(head);
+    file.read_exact_at(first, 0)?;
+    file.read_exact_at(last, size - tail as u64)?;
+    Ok(sample)
+}
+
+const fn same_timestamps(before: &Stat, after: &Stat) -> bool {
+    before.st_mtime == after.st_mtime
+        && before.st_mtime_nsec == after.st_mtime_nsec
+        && before.st_ctime == after.st_ctime
+        && before.st_ctime_nsec == after.st_ctime_nsec
+}
+
 struct Walk<'a, 'observer> {
     agent: Agent,
     coverage: &'a mut UsageCoverage,
@@ -314,34 +334,42 @@ impl Walk<'_, '_> {
             Ok(opened) => opened,
             Err(code) => return self.note(code, path),
         };
+        let Ok(size) = u64::try_from(before.st_size) else {
+            return self.note(UsageCode::SourceUnavailable, path);
+        };
+        let sample = match sample_prefix(&file, size) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return self.note(UsageCode::SourceChanged, path);
+            }
+            Err(_) => return self.note(UsageCode::SourceUnavailable, path),
+        };
+        #[cfg(test)]
+        (self.observe)(Access::FileOpened, path);
+        let diagnostics_before = self.coverage.diagnostics.len();
         let observations = records::read(
-            &file,
+            (&file).take(size),
             self.agent,
             path,
             subagent_dir,
             session_id,
             self.coverage,
         );
-        let unchanged = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|after| {
+        let retained = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|after| {
             same_inode(&before, &after)
                 && after.st_nlink == 1
-                && (
-                    before.st_size,
-                    before.st_mtime,
-                    before.st_mtime_nsec,
-                    before.st_ctime,
-                    before.st_ctime_nsec,
-                ) == (
-                    after.st_size,
-                    after.st_mtime,
-                    after.st_mtime_nsec,
-                    after.st_ctime,
-                    after.st_ctime_nsec,
-                )
+                && match after.st_size.cmp(&before.st_size) {
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => same_timestamps(&before, &after),
+                    std::cmp::Ordering::Greater => {
+                        sample_prefix(&file, size).is_ok_and(|current| current == sample)
+                    }
+                }
         });
-        if unchanged {
+        if retained {
             self.facts.extend(observations);
         } else {
+            self.coverage.diagnostics.truncate(diagnostics_before);
             self.note(UsageCode::SourceChanged, path);
         }
     }

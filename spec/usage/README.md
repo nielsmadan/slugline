@@ -67,8 +67,8 @@ unsupported. These four agents report `UNSUPPORTED_HARNESS` without opening any 
 
 `complete` is true only when all requested sources have complete coverage for the supported scope.
 A coverage row with diagnostics is incomplete even if it yielded some facts. Unsupported sources,
-invalid counters, malformed or unfinished records, missing identity, unsafe paths and observed file
-changes are explicit. Diagnostics contain codes, paths, line numbers and an optional
+invalid counters, malformed records, oversized lines, missing identity, unsafe paths and observed
+file changes are explicit. Diagnostics contain codes, paths, line numbers and an optional
 `record_timestamp_ms` (Unix milliseconds, with the same meaning as `UsageFact.record_timestamp_ms`),
 never transcript text or raw parser errors. `record_timestamp_ms` is set only when the gap is
 confined to that one record and the record's own timestamp parses; a consumer can read a timed
@@ -84,6 +84,13 @@ no recognized count reports `INVALID_USAGE`; valid counts in a partially malform
 Both codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
 from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,
 summaries, or prices.
+
+For each JSONL file, the reader uses its size at opening and processes only newline-terminated
+records within that prefix. An unfinished final line is ignored. Growth alone adds no diagnostic.
+The reader discards a file with `SOURCE_CHANGED` if its name no longer refers to the same
+single-link inode, its size shrank, its timestamps changed at the same size, or its opening
+prefix samples differ after growth. The samples cover the first and last 4 KiB of the opening
+prefix. A rewrite between those samples can escape detection when accompanied by growth.
 
 ## Exclusion list
 

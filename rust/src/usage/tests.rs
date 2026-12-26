@@ -6,7 +6,8 @@ use crate::{Agent, Error};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
@@ -38,6 +39,110 @@ fn probe(sources: &[UsageSource]) -> (UsageRead, Vec<(Access, PathBuf)>) {
         access.push((action, path.to_path_buf()));
     });
     (result, access)
+}
+
+fn read_live_rollout(tail: &str, change: impl FnOnce(&Path)) -> UsageRead {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let rollout = file(
+        &home,
+        format!("codex/sessions/2026/12/20/{ROLLOUT}"),
+        &format!("{CONTENT}{tail}"),
+    );
+    let sources = [source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )];
+    let mut change = Some(change);
+    read(&sources, &Exclusions::default(), &mut |event, path| {
+        if event == Access::FileOpened && path == rollout {
+            change.take().unwrap()(path);
+        }
+    })
+}
+
+fn append(path: &Path, text: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+fn assert_retained_usage(result: &UsageRead) {
+    assert!(result.complete, "{:?}", result.coverage[0].diagnostics);
+    assert_eq!(result.facts.len(), 1);
+    assert_eq!(result.facts[0].counts.input_tokens, Some(4));
+}
+
+fn assert_source_changed(result: &UsageRead) {
+    assert!(result.facts.is_empty());
+    assert!(!result.complete);
+    assert_eq!(
+        result.coverage[0]
+            .diagnostics
+            .iter()
+            .map(|note| note.code)
+            .collect::<Vec<_>>(),
+        [UsageCode::SourceChanged]
+    );
+}
+
+#[test]
+fn usage_keeps_only_the_opening_prefix_when_a_rollout_grows() {
+    let (_, event) = CONTENT.split_once('\n').unwrap();
+    let (partial, rest) = event.split_at(event.len() - 3);
+    let result = read_live_rollout(partial, |path| {
+        append(path, rest);
+        append(path, event);
+    });
+    assert_retained_usage(&result);
+}
+
+#[test]
+fn usage_ignores_an_unfinished_final_line() {
+    let result = read_live_rollout("{\"type\":\"event_msg\"", |_| {});
+    assert_retained_usage(&result);
+}
+
+#[test]
+fn usage_discards_a_rollout_shortened_after_opening() {
+    let result = read_live_rollout("{}\n", |path| {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(CONTENT.len() as u64)
+            .unwrap();
+    });
+    assert_source_changed(&result);
+}
+
+#[test]
+fn usage_discards_a_rollout_replaced_after_opening() {
+    let result = read_live_rollout("", |path| {
+        let replacement = path.with_extension("replacement");
+        fs::write(&replacement, format!("{CONTENT}{{}}\n")).unwrap();
+        fs::rename(replacement, path).unwrap();
+    });
+    assert_source_changed(&result);
+}
+
+#[test]
+fn usage_discards_a_rollout_rewritten_in_place_while_growing() {
+    let result = read_live_rollout("", |path| {
+        let changed = CONTENT.replace("\"input_tokens\":4", "\"input_tokens\":9");
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .write_all(format!("{changed}{{}}\n").as_bytes())
+            .unwrap();
+    });
+    assert_source_changed(&result);
 }
 
 #[test]
@@ -121,7 +226,8 @@ fn denied_homes_have_no_filesystem_access_even_with_valid_rollouts_and_sidecars(
                 home.join("approved/sessions/2026/12/20")
             ),
             (Access::Discover, home.join("approved/sessions/2026/12/20")),
-            (Access::OpenContent, live),
+            (Access::OpenContent, live.clone()),
+            (Access::FileOpened, live),
         ]
     );
     let codes: Vec<_> = result
@@ -251,7 +357,7 @@ fn an_apfs_data_volume_alias_cannot_hide_a_refused_root() {
         let (positive, events) = probe(&[fixture]);
         assert!(positive.complete);
         assert_eq!(positive.facts[0].session.id, "native-thread");
-        assert_eq!(events.last().unwrap().0, Access::OpenContent);
+        assert_eq!(events.last().unwrap().0, Access::FileOpened);
     }
     assert_conflict(&root, &alias);
     assert_conflict(&alias, &root);
