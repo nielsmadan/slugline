@@ -486,15 +486,15 @@ impl<'a> Policy<'a> {
         if self.guard.hides(&logs) || !check_directories(self.root, &logs).unwrap_or_default() {
             return false;
         }
-        fs::read_dir(logs).is_ok_and(|mut entries| {
-            entries.any(|entry| {
-                let Ok(entry) = entry else { return false };
+        fs::read_dir(logs).is_ok_and(|entries| {
+            entries.flatten().fold(false, |found, entry| {
                 let name = entry.file_name();
                 let bytes = name.as_encoded_bytes();
-                bytes.starts_with(b"transcript")
+                (bytes.starts_with(b"transcript")
                     && bytes.ends_with(b".jsonl")
                     && !self.guard.hides(&entry.path())
-                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_type().is_ok_and(|kind| kind.is_file()))
+                    | found
             })
         })
     }
@@ -558,7 +558,11 @@ impl<'a> Policy<'a> {
                 if native || self.has_export(&path) {
                     diagnostics.push(unavailable(
                         &path,
-                        "Antigravity native conversation name is not a valid session id",
+                        if native {
+                            "Antigravity native conversation name is not a valid session id"
+                        } else {
+                            "Antigravity conversation directory name is not a valid session id"
+                        },
                     ));
                 }
                 continue;

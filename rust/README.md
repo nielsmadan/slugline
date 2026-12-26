@@ -93,14 +93,15 @@ takes its own list and applies its own matching and coverage rules.
 - An ID matches literally and case-sensitively anywhere in a file or directory name below any
   store directory or archive. The agent prefix scopes exact session and database matches.
 - List absolute paths to cover a file or directory and its descendants. Existing symlinks resolve
-  on both sides. A missing path is allowed. Either Codex rollout path covers both `.jsonl` and
+  on both sides. A listed symlink covers its own path and the target it had when the list was
+  loaded. A missing path is allowed. Either Codex rollout path covers both `.jsonl` and
   `.jsonl.zst`.
 - List both key and path to keep a renamed transcript closed. An unlisted filename can require a
   header read to identify the session. List moved files, hard links, copies, forks and child
   threads separately when their names lack the listed ID.
 - A listed companion can hide the session even when the file is absent. Examples include Droid
   settings, Cursor chat metadata and Antigravity annotations or either export. Shared archive
-  probes check possible Droid and Cursor companions before identifying the format.
+  probes check possible Droid, Cursor and Antigravity companions before identifying the format.
 - Listing a database or any of its `-wal`, `-shm` or `-journal` paths prevents its snapshot.
   An unlisted shared database can be copied in full to a private directory. Queries filter
   excluded session payloads before loading or hashing them. Shared Codex titles and Antigravity
@@ -113,9 +114,9 @@ returns no transcript and carries the lookup advisory. A blocked `read_raw`, `So
 or `read_from_offset_in` returns `Error::Excluded` with the matching entries.
 
 `Source::inventory` returns `discovery` and `matches` of type `ExclusionMatches` for that operation.
-Pass `None` for the key to scan the agent or `Some(&key)` to target a lookup. A fallback scan
-can return other sessions too. Select the exact key. `matches.entries` holds the deduplicated
-matches, `left_out` signals an omission and `folders` signals a skipped directory.
+Pass `None` for the key to scan the agent or `Some(&key)` to return only that session.
+`matches.entries` holds the deduplicated matches, `left_out` signals an omission and `folders`
+signals a skipped directory.
 Use `Exclusions::union` and `without` to report unmatched entries for stores actually visited.
 A skipped folder can contain further matches.
 

@@ -790,11 +790,16 @@ fn invalid_brain_directories_need_a_visible_export_to_affect_inventory() {
 
     let export = logs.join("transcript_backup.jsonl");
     write(&export, STEP);
+    fs::set_permissions(&export, fs::Permissions::from_mode(0o000)).unwrap();
     let found = source.discover(&ctx).unwrap();
     assert_eq!(found.diagnostics.len(), 1);
     assert_eq!(found.diagnostics[0].source.as_deref(), helper.to_str());
+    assert_eq!(
+        found.diagnostics[0].message,
+        "Antigravity conversation directory name is not a valid session id"
+    );
     assert!(!found.complete_agents.contains(&AGENT));
-    for path in [export, logs] {
+    for path in [export.clone(), logs.clone()] {
         let protected = exclude(&ctx, [path]);
         let inventory = source_for(&protected, AGENT)
             .unwrap()
@@ -804,6 +809,17 @@ fn invalid_brain_directories_need_a_visible_export_to_affect_inventory() {
         assert!(inventory.discovery.complete_agents.contains(&AGENT));
         assert_eq!(inventory.discovery.diagnostics, []);
     }
+
+    let full = logs.join("transcript_full.jsonl");
+    write(&full, STEP);
+    write(&logs.join("transcript.jsonl"), STEP);
+    let partial = exclude(&ctx, [export, full]);
+    let inventory = source_for(&partial, AGENT)
+        .unwrap()
+        .inventory(&partial, None, None)
+        .unwrap();
+    assert_eq!(&inventory.matches.entries, partial.exclusions());
+    assert_eq!(inventory.discovery.diagnostics, found.diagnostics);
 }
 
 #[test]
