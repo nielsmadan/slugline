@@ -1,8 +1,12 @@
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 use slugline::{
     Agent, DiscoveryContext, Error, Exclusions, SessionKey, TailCursor, read_from_offset,
     read_from_offset_in, read_raw, resolve_roots,
-    sources::{Discovery, ParseOptions, ParsedSession, RawSession, Source, source_for},
+    sources::{
+        AppendObserver, AppendState, Discovery, ParseOptions, ParsedSession, PrefixCheck,
+        RawSession, Source, source_for,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1043,6 +1047,85 @@ fn damaged_optional_versions_leave_valid_steps_readable() {
         let source = source_for(&ctx, AGENT).unwrap();
         let found = source.locate(&ctx, &key("child")).unwrap();
         assert_eq!(parse(source.as_ref(), find(&found, "child")).malformed, 3);
+    }
+}
+
+#[test]
+fn export_coverage_requires_a_full_read_even_with_a_verified_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, db) = fixture(dir.path());
+    let ctx = DiscoveryContext::new(index.roots, 0);
+    let path = log(&ctx.roots.antigravity_data);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let clipped = STEP.replace('}', r#","truncated_fields":["content"]}"#);
+    for (record, count, diagnostic) in [
+        (
+            clipped.as_str(),
+            1,
+            "1 Antigravity transcript records have clipped content",
+        ),
+        (
+            STEP,
+            2,
+            "Antigravity transcript covers 1 of 2 recorded steps",
+        ),
+    ] {
+        db.execute(
+            "UPDATE conversation_summaries SET step_count=?1 WHERE conversation_id='child'",
+            [count],
+        )
+        .unwrap();
+        write(&path, record);
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        let raw = find(&found, "child");
+        let mut observer = AppendObserver::default();
+        let parsed = source
+            .parse(
+                raw,
+                &ParseOptions::default(),
+                Some(&mut observer),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert!(!parsed.complete);
+        assert_eq!(parsed.diagnostics[0].code, "unsupported_transcript");
+        assert_eq!(parsed.diagnostics[0].message, diagnostic);
+        assert_eq!(observer.finish(&parsed), None);
+
+        let identity = parsed.file_identity.unwrap();
+        let digest =
+            Sha256::digest(record.as_bytes())
+                .iter()
+                .fold(String::new(), |mut out, byte| {
+                    use std::fmt::Write as _;
+                    write!(out, "{byte:02x}").unwrap();
+                    out
+                });
+        let saved = AppendState {
+            consumed: parsed.consumed.unwrap(),
+            chunks: vec![digest],
+            spot_checked: false,
+            lines: parsed.lines.unwrap(),
+            entries: parsed.boundary_entries.unwrap(),
+            malformed: parsed.malformed,
+            dev: identity.dev,
+            ino: identity.ino,
+            others: parsed.companions.unwrap(),
+            session: parsed.boundary_session.unwrap(),
+        };
+        let mut observer = AppendObserver::resume(&saved, PrefixCheck::Whole);
+        let result = source.parse(raw, &saved.options(), Some(&mut observer), &mut |_| {
+            panic!("unexpected entry")
+        });
+        assert!(matches!(result, Err(Error::ResumeRejected)), "{result:?}");
+
+        let next = STEP
+            .replace("index\":0", "index\":1")
+            .replace("visible prompt", "later");
+        write(&path, &format!("{record}{next}"));
+        let cursor = TailCursor::from_offset(saved.consumed);
+        let tail = read_from_offset_in(&ctx, AGENT, &path, &cursor, Some(&saved.session)).unwrap();
+        assert_eq!(tail.entries[0].text, "later");
     }
 }
 

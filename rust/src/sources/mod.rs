@@ -1,6 +1,7 @@
 //! Readers for each agent's native session store.
 
 pub mod antigravity;
+mod append;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -13,6 +14,7 @@ pub mod sqlite;
 mod state;
 pub(crate) mod value;
 
+pub use append::{AppendObserver, AppendState, PREFIX_CHUNK, PrefixCheck};
 pub use state::*;
 
 use crate::{

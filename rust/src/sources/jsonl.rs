@@ -103,6 +103,7 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool, guard: &Guard<'_>) -> 
 
 #[derive(Default)]
 struct Header {
+    line: Option<u64>,
     id: Option<String>,
     parent: Option<String>,
     cwd: Option<PathBuf>,
@@ -195,8 +196,12 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
 
 fn header(agent: Agent, path: &Path, file: &File) -> Result<Header> {
     let mut header = Header::default();
-    scan_file(path, file, false, &mut |_, record| {
-        Ok(header_record(agent, path, &mut header, record))
+    scan_file(path, file, false, &mut |line, record| {
+        let more = header_record(agent, path, &mut header, record);
+        if !more {
+            header.line = Some(line);
+        }
+        Ok(more)
     })?;
     if agent == Agent::Claude && in_subagents_dir(path) {
         header.origin = Some(EntryOrigin::Subagent);
@@ -335,6 +340,15 @@ pub(crate) fn validate(options: &ParseOptions, path: &Path) -> Result<()> {
     {
         return Err(Error::InvalidArgument(
             "resume counters and seed session require a nonzero start offset".into(),
+        ));
+    }
+    if options.start_line > options.start_offset
+        || options.start_index > options.start_offset
+        || options.start_malformed > options.start_line
+    {
+        return Err(rejected(
+            options,
+            Error::InvalidArgument("resume counters exceed the prefix".into()),
         ));
     }
     if options.start_offset > 0 && compressed(path) {
@@ -762,6 +776,7 @@ impl FileReader {
         let offset = options.start_offset;
         let mut file = open_regular(path)?;
         let h = header(self.agent, path, &file)?;
+        let header_line = h.line;
         let key = SessionKey {
             agent: self.agent,
             id: h
@@ -781,7 +796,10 @@ impl FileReader {
         };
         let companions = self.companions(raw)?;
         if options.guard.as_ref().is_some_and(|guard| {
-            guard.key != key || guard.identity != identity || guard.companions != companions
+            guard.key != key
+                || guard.identity != identity
+                || guard.companions != companions
+                || (offset > 0 && header_line.is_some_and(|line| line > options.start_line))
         }) {
             return Err(Error::ResumeRejected);
         }
@@ -804,7 +822,8 @@ impl FileReader {
         }
         if !zst && let Some(observer) = observer.as_deref_mut() {
             observer
-                .verify_prefix(&mut file, offset)
+                .verify_options(raw, options)
+                .and_then(|()| observer.verify_prefix(&mut file, offset))
                 .map_err(|error| match error {
                     Error::ResumeRejected | Error::Callback(_) => error,
                     _ if offset > 0 || options.guard.is_some() => Error::ResumeRejected,
@@ -879,7 +898,9 @@ impl FileReader {
             (None, None)
         } else {
             let (session, entries) = boundary.unwrap_or_else(|| (session.clone(), index));
-            (Some(session), Some(entries))
+            let reusable =
+                state.consumed == 0 || header_line.is_none_or(|line| line <= state.lines);
+            (reusable.then_some(session), Some(entries))
         };
         let mut diagnostics: Vec<_> = settings.into_iter().collect();
         let mut recheck = state.recheck;

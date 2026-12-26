@@ -135,6 +135,11 @@ impl Default for ParseOptions {
 
 /// Hooks into a single parse pass over an uncompressed transcript.
 pub trait ParseObserver {
+    /// Check that the supplied source and options match the observer before prefix verification.
+    fn verify_options(&self, _raw: &RawSession, _options: &ParseOptions) -> Result<()> {
+        Ok(())
+    }
+
     /// Called once on the open transcript before reading from `consumed`. An error aborts the
     /// parse: [`crate::Error::Callback`] is returned unchanged, and any other error is reported as
     /// [`crate::Error::ResumeRejected`] when resuming (a nonzero offset or a guard).
@@ -151,6 +156,8 @@ pub trait ParseObserver {
 /// cannot resume. `malformed` counts terminated malformed lines; `torn` reports a nonblank
 /// unterminated final line. `boundary_session` and `boundary_entries` are the session and entry
 /// count at `consumed`, before any native title lookup.
+/// An unterminated header after a nonzero boundary leaves `boundary_session` unset because
+/// its metadata can change the origin of earlier entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedSession {
     pub session: Session,

@@ -682,7 +682,8 @@ impl Antigravity {
         }
         if let Some(observer) = observer.as_deref_mut() {
             observer
-                .verify_prefix(&mut file, offset)
+                .verify_options(raw, options)
+                .and_then(|()| observer.verify_prefix(&mut file, offset))
                 .map_err(|error| match error {
                     Error::ResumeRejected | Error::Callback(_) => error,
                     _ if offset > 0 || options.guard.is_some() => Error::ResumeRejected,
