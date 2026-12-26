@@ -442,12 +442,14 @@ impl<'a> ExclusionMatcher<'a> {
             .into_iter()
             .chain(sqlite::dependencies(&chat.join("store.db")))
         {
-            matched.extend(&self.hiding(&companion));
+            matched.extend(&self.matching_path(&companion));
         }
         matched
     }
 
-    fn hiding(&self, path: &Path) -> Exclusions {
+    /// The entries that cover `path` itself. Companion files and session IDs that are not part of a
+    /// file or folder name under a store directory are not checked; use `matching` when the key is known.
+    pub fn matching_path(&self, path: &Path) -> Exclusions {
         let mut matched = Exclusions::empty();
         if self.exclusions.is_empty() {
             return matched;
@@ -523,7 +525,7 @@ impl<'a> ExclusionMatcher<'a> {
         }
         let mut matched = self.naming(key);
         for path in dependencies {
-            matched.extend(&self.hiding(path));
+            matched.extend(&self.matching_path(path));
         }
         let source = dependencies.first();
         if let Some(path) = source.filter(|path| self.within(path, self.archive.as_ref())) {
@@ -533,7 +535,7 @@ impl<'a> ExclusionMatcher<'a> {
             matched.extend(&self.listed_companions(&key.id));
             if source.is_none_or(|path| self.within(path, self.antigravity.as_ref())) {
                 for path in self.antigravity_companions(&key.id) {
-                    matched.extend(&self.hiding(&path));
+                    matched.extend(&self.matching_path(&path));
                 }
             }
         }
@@ -629,7 +631,7 @@ impl<'a> Guard<'a> {
     }
 
     pub(crate) fn hides(&self, path: &Path) -> bool {
-        if self.record(self.matcher.hiding(path)) {
+        if self.record(self.matcher.matching_path(path)) {
             self.met.borrow_mut().folders |= self.matcher.cwd.join(path).is_dir();
             return true;
         }

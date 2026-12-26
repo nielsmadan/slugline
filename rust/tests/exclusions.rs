@@ -378,6 +378,37 @@ fn stored_exclusions_keep_a_retargeted_spelling_and_the_original_target() {
 }
 
 #[test]
+fn a_path_alone_matches_ids_folders_twins_and_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let sessions = ctx.roots.codex_sessions.clone();
+    write(&sessions.join("held/one.jsonl"), CODEX);
+    let alias = dir.path().join("alias");
+    symlink(&sessions, &alias).unwrap();
+    let id = BTreeSet::from([key(Agent::Codex, "secret")]);
+    let paths = [sessions.join("held"), sessions.join("two.jsonl")];
+    let list = Exclusions::new(id, paths).unwrap();
+    let matcher = list.matcher(&ctx.roots, dir.path());
+    for path in [
+        sessions.join("rollout-secret.jsonl"),
+        sessions.join("held/one.jsonl"),
+        sessions.join("two.jsonl.zst"),
+        alias.join("held/one.jsonl"),
+    ] {
+        assert!(
+            !matcher.matching_path(&path).is_empty(),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(
+        matcher
+            .matching_path(&sessions.join("visible.jsonl"))
+            .is_empty()
+    );
+}
+
+#[test]
 fn locate_avoids_damaged_siblings_and_falls_back_for_renamed_files() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

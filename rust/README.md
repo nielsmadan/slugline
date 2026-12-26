@@ -143,7 +143,10 @@ returns hashes keyed by source.
 
 Reuse complete results with their diagnostics only when the reader version, policy, source and
 fingerprint still match. Build an `ExclusionMatcher` with the roots and working directory using
-`Exclusions::matcher`. Call `matching` on saved keys and dependencies before serving cached data.
+`Exclusions::matcher`. Call `matching` on saved keys and dependencies before serving cached data. For a saved path with no
+key, such as a diagnostic's source, use both `matching_path`, which checks the path itself, and
+`Exclusions::mentioned_in`, which finds a listed ID in text such as a database source's
+`#session=` suffix.
 Rediscover if `Source::drifted` or `ParsedSession::recheck` signals a change. Stage callback output
 until the parse succeeds.
 
