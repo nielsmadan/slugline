@@ -5,7 +5,7 @@ use super::{
 use crate::{Agent, Error};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::symlink,
@@ -1433,6 +1433,223 @@ fn claude_usage_parent_and_root_session() {
                 Some(session_key(Agent::Claude, "root-side")),
             ),
         ]
+    );
+}
+
+const WORKFLOW_PARENT: &str = "11111111-1111-4111-8111-111111111111";
+
+fn workflow_assistant(agent: Option<&str>, event: &str, tokens: u64) -> String {
+    let mut record = serde_json::json!({
+        "type": "assistant",
+        "sessionId": WORKFLOW_PARENT,
+        "message": {"id": event, "usage": {"input_tokens": tokens}},
+    });
+    if let Some(agent) = agent {
+        record["agentId"] = agent.into();
+    }
+    format!("{record}\n")
+}
+
+fn assert_workflow_identity(relative: &str, agent: &str, event: &str, tokens: u64) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join(".claude/projects/-fixture");
+    let workflows = project.join(WORKFLOW_PARENT).join("subagents/workflows");
+    let inputs = [source(
+        Agent::Claude,
+        &home,
+        ".claude/projects",
+        UsageAdmission::Exclusive,
+    )];
+    let workflow = file(
+        &workflows,
+        relative,
+        &workflow_assistant(Some(agent), event, tokens),
+    );
+    let journal = file(&workflows, "run-1/journal.jsonl", "synthetic journal");
+    let workflow_result = serde_json::json!({
+        "type": "user",
+        "sessionId": WORKFLOW_PARENT,
+        "message": {"content": [{"type": "tool_result", "content": event}]},
+        "toolUseResult": {"agentId": agent, "totalTokens": tokens},
+    });
+    let parent = file(
+        &project,
+        format!("{WORKFLOW_PARENT}.jsonl"),
+        &format!(
+            "{}{workflow_result}\n",
+            workflow_assistant(None, "msg-parent", 10)
+        ),
+    );
+    let (result, access) = probe(&inputs);
+    assert!(result.complete, "{:?}", result.coverage[0].diagnostics);
+    assert_eq!(result.coverage[0].diagnostics.len(), 0);
+    let facts: Vec<_> = result
+        .facts
+        .iter()
+        .map(|fact| {
+            (
+                fact.source.as_path(),
+                fact.native_event_id.as_deref(),
+                fact.counts.input_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            (workflow.as_path(), Some(event), Some(tokens)),
+            (parent.as_path(), Some("msg-parent"), Some(10)),
+        ]
+    );
+    assert!(!access.contains(&(Access::OpenContent, journal)));
+
+    let roots = crate::resolve_roots(&home, &BTreeMap::new()).unwrap();
+    let ctx = crate::DiscoveryContext::new(roots, 0);
+    let discovered = crate::discover_agent(&ctx, Agent::Claude).unwrap();
+    let key = session_key(Agent::Claude, agent);
+    let transcript = discovered
+        .sessions
+        .iter()
+        .find(|raw| raw.key == key)
+        .unwrap();
+    assert_eq!(transcript.dependencies, std::slice::from_ref(&workflow));
+    let parent_key = session_key(Agent::Claude, WORKFLOW_PARENT);
+    assert_eq!(
+        lineage(&result),
+        [
+            (
+                transcript.key.clone(),
+                Some(parent_key.clone()),
+                Some(parent_key.clone())
+            ),
+            (parent_key, None, None),
+        ]
+    );
+}
+
+#[test]
+fn claude_workflow_usage_keeps_agent_identity_and_lineage_in_a_run() {
+    assert_workflow_identity("run-1/agent-a123.jsonl", "a123", "msg-run", 20);
+}
+
+#[test]
+fn claude_workflow_usage_keeps_agent_identity_and_lineage_for_a_step() {
+    assert_workflow_identity("step.jsonl", "step-worker", "msg-step", 30);
+}
+
+#[test]
+fn claude_workflow_usage_does_not_open_an_excluded_parent_or_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("claude/-fixture");
+    let session_dir = project.join(WORKFLOW_PARENT);
+    let workflows = session_dir.join("subagents/workflows");
+    let parent = file(
+        &project,
+        format!("{WORKFLOW_PARENT}.jsonl"),
+        &workflow_assistant(None, "msg-parent", 1),
+    );
+    let run_agent = file(
+        &workflows,
+        "run-1/agent-a123.jsonl",
+        &workflow_assistant(Some("a123"), "msg-run", 2),
+    );
+    let step = file(
+        &workflows,
+        "step.jsonl",
+        &workflow_assistant(Some("step-worker"), "msg-step", 3),
+    );
+    let inputs = [source(
+        Agent::Claude,
+        &home,
+        "claude",
+        UsageAdmission::Exclusive,
+    )];
+    let (_, admitted) = probe(&inputs);
+    assert!(admitted.contains(&(Access::OpenContent, run_agent.clone())));
+    assert!(admitted.contains(&(Access::OpenContent, step.clone())));
+
+    for (sessions, paths, skipped) in [
+        (
+            vec![format!("claude:{WORKFLOW_PARENT}")],
+            vec![],
+            vec![session_dir.as_path(), parent.as_path()],
+        ),
+        (
+            vec![],
+            vec![run_agent.as_path(), step.as_path()],
+            vec![run_agent.as_path(), step.as_path()],
+        ),
+    ] {
+        let list = file(
+            &home,
+            "exclude.json",
+            &serde_json::json!({"version": 1, "sessions": sessions, "paths": paths}).to_string(),
+        );
+        let output = read_excluding(&inputs, &list, &mut |event, path| {
+            assert!(
+                skipped.iter().all(|skip| !path.starts_with(skip)),
+                "{event:?}: {path:?}"
+            );
+        })
+        .unwrap();
+        let diagnostics: Vec<_> = output.coverage[0]
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.source.as_deref().unwrap()))
+            .collect();
+        let expected: Vec<_> = skipped
+            .into_iter()
+            .map(|path| (UsageCode::Excluded, path))
+            .collect();
+        assert_eq!(diagnostics, expected);
+        assert!(!output.complete);
+    }
+}
+
+#[test]
+fn claude_workflow_usage_reports_unknown_jsonl_without_opening_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let subagents = home
+        .join("claude/-fixture")
+        .join(WORKFLOW_PARENT)
+        .join("subagents");
+    let unknown = [
+        file(&subagents, "new-layout/nested/transcript.jsonl", "invalid"),
+        file(
+            &subagents,
+            "workflows/run-1/nested/agent-a123.jsonl",
+            "invalid",
+        ),
+        file(&subagents, "workflows/run-1/unknown.jsonl", "invalid"),
+        file(&subagents, "workflows/unknown.jsonl", "invalid"),
+    ];
+    let inputs = [source(
+        Agent::Claude,
+        &home,
+        "claude",
+        UsageAdmission::Exclusive,
+    )];
+    let (result, access) = probe(&inputs);
+    assert!(!result.complete);
+    let diagnostics: Vec<_> = result.coverage[0]
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code, diagnostic.source.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        unknown
+            .iter()
+            .map(|path| (UsageCode::UnsupportedFormat, path.as_path()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        access
+            .iter()
+            .all(|(event, _)| *event != Access::OpenContent)
     );
 }
 

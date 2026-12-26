@@ -94,6 +94,36 @@ def test_native_usage_fixture(tmp_path: Path) -> None:
     assert [fact.counts.input_tokens for fact in cumulative] == [120, 150, 8, 10, 25, 120]
 
 
+@pytest.mark.parametrize("relative", ["run-1/agent-a123.jsonl", "step.jsonl"])
+def test_claude_workflow_usage(tmp_path: Path, relative: str) -> None:
+    root = tmp_path.resolve()
+    parent_id = "11111111-1111-4111-8111-111111111111"
+    workflows = f"-fixture/{parent_id}/subagents/workflows"
+    _write_files(
+        root,
+        {
+            f"{workflows}/{relative}": [
+                {
+                    "type": "assistant",
+                    "agentId": "a123",
+                    "sessionId": parent_id,
+                    "message": {"id": "msg-step", "usage": {"input_tokens": 20}},
+                }
+            ],
+            f"{workflows}/run-1/journal.jsonl": [{"type": "workflow_started"}],
+        },
+    )
+    result = read_usage([UsageSource(Agent.CLAUDE, root, UsageAdmission.EXCLUSIVE)])
+    (fact,) = result.facts
+    assert result.complete
+    assert result.coverage[0].diagnostics == ()
+    assert fact.source == root / workflows / relative
+    assert fact.session == SessionKey(Agent.CLAUDE, "a123")
+    assert fact.parent == fact.root_session == SessionKey(Agent.CLAUDE, parent_id)
+    assert fact.native_event_id == "msg-step"
+    assert fact.counts.input_tokens == 20
+
+
 @contextmanager
 def _unopenable(paths: list[Path]) -> Iterator[None]:
     modes = {path: path.stat().st_mode for path in paths}
