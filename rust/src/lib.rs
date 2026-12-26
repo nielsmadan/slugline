@@ -2,6 +2,7 @@
 
 mod api;
 mod error;
+mod exclude;
 mod hex;
 mod model;
 pub(crate) mod origin;
@@ -15,9 +16,10 @@ pub use api::{
     read_session,
 };
 pub use error::{Error, Result};
+pub use exclude::{ExclusionMatcher, ExclusionMatches, Exclusions};
 pub use model::{
     Agent, Diagnostic, DiscoveryContext, Entry, EntryOrigin, Kind, Roots, SCHEMA_VERSION,
     Searchable, Session, SessionKey, Timestamp, TitleOrigin,
 };
 pub use roots::resolve_roots;
-pub use sources::{Discovery, FileIdentity, RawSession};
+pub use sources::{Discovery, FileIdentity, Inventory, RawSession};

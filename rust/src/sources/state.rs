@@ -36,6 +36,33 @@ pub struct Discovery {
     pub complete_agents: BTreeSet<Agent>,
 }
 
+/// Discovery with a separate report of the entries that matched in this operation.
+#[derive(Debug, Default)]
+pub struct Inventory {
+    pub discovery: Discovery,
+    pub matches: crate::ExclusionMatches,
+}
+
+impl Inventory {
+    pub fn into_discovery(mut self, agent: Agent) -> Discovery {
+        if self.matches.left_out {
+            let advisory = Diagnostic {
+                agent: Some(agent),
+                source: None,
+                code: "sessions_excluded".into(),
+                message: format!(
+                    "Sessions or files on the exclusion list were left out: {}",
+                    self.matches.entries.entries().join(", ")
+                ),
+            };
+            if !self.discovery.advisories.contains(&advisory) {
+                self.discovery.advisories.push(advisory);
+            }
+        }
+        self.discovery
+    }
+}
+
 /// A session a caller already knows, keyed by its source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownSource {

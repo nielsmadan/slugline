@@ -3,6 +3,8 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("session or dependency is on the exclusion list")]
+    Excluded(crate::Exclusions),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("append resume state no longer matches the source")]

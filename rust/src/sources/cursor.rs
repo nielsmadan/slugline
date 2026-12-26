@@ -187,7 +187,7 @@ fn archived_transcript(path: &Path, lookup: Option<&dyn DiscoveryLookup>) -> boo
     unchanged || matches!(archive_kind(path), Ok(ArchiveKind::Agent(Agent::Cursor)))
 }
 
-fn parent(path: &Path) -> Option<String> {
+pub(crate) fn parent(path: &Path) -> Option<String> {
     (path.parent()?.file_name()? == "subagents")
         .then(|| {
             path.parent()?

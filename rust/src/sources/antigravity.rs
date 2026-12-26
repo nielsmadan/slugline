@@ -15,7 +15,7 @@ use super::{
         scan::{Scan, modified_ms, open_regular, recent, scan},
         validate,
     },
-    sqlite,
+    sqlite, valid_id,
     value::{diagnostic, fingerprint, io},
 };
 use crate::{
@@ -785,13 +785,6 @@ fn list_live_dirs(brain: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<PathBu
     }
     live_dirs.sort();
     live_dirs
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 struct Live<'a> {

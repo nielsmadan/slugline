@@ -42,7 +42,7 @@ fn stamp(meta: &fs::Metadata) -> [i128; 7] {
     ]
 }
 
-fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(Some(m)),
         Ok(_) => Err(Error::InvalidArgument(
