@@ -69,7 +69,10 @@ diagnostic as affecting only that record. It is `None` everywhere else: source- 
 diagnostics, malformed or incomplete records, diagnostics that discard the whole file (such as
 `UNSUPPORTED_FORMAT` from a second session ID or an unknown Pi version), and any other diagnostic
 whose effect reaches beyond the record. An assistant record with absent or null `usage` reports
-`MISSING_USAGE` and emits no fact. A present non-null value of the wrong shape, invalid bucket, or
+`MISSING_USAGE` and emits no fact. An Antigravity `PLANNER_RESPONSE` record with none of
+`input_tokens`, `output_tokens` and `cache_read_tokens`, and also no `step_index`, `created_at` or
+`model`, is passed over without a fact or diagnostic; if any of `step_index`, `created_at` or
+`model` is present (non-null), it reports `MISSING_USAGE`. A present non-null value of the wrong shape, invalid bucket, or
 no recognized count reports `INVALID_USAGE`; valid counts in a partially malformed object are kept.
 Both codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
 from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,

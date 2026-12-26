@@ -222,6 +222,12 @@ impl Reader<'_> {
             _ => return,
         };
         if !has_tokens {
+            if record["step_index"].is_null()
+                && record["created_at"].is_null()
+                && record["model"].is_null()
+            {
+                return;
+            }
             self.note(
                 UsageCode::MissingUsage,
                 Some(line),
