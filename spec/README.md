@@ -26,6 +26,12 @@ Results serialize as JSON with snake_case field names and enum values. `schema_v
 Every discovery, listing, lookup and read reports its diagnostics and whether it is complete; an
 incomplete result never looks like a complete one.
 
+With Rust transcript exclusions, discovery and lookup report deliberate omissions through the
+`sessions_excluded` advisory. Completeness covers the selected scope. When discovery omits the
+requested session, `read_session` returns no transcript and carries the lookup advisory.
+A blocked `read_raw`, `Source::parse` or `read_from_offset_in` returns `Error::Excluded`.
+See the [matching rules](../rust/README.md#exclusions).
+
 ### Entry origins
 
 `origin` says who produced an entry:
@@ -56,6 +62,10 @@ that subtype, and Codex `agent_*` event text (such as `agent_reasoning`) is `ass
 Antigravity `USER_INPUT` extracts `<USER_REQUEST>` as user text (splitting standard wrappers inside
 it) and emits `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` blocks as automated `meta`
 `system` entries while preserving any text outside those tags.
+The metadata entries carry the inner text with subtypes `additional_metadata` and
+`user_settings_change`. A bare native prompt keeps literal Antigravity tags typed by the user.
+The standard wrapper rules still apply. Antigravity planner tool calls in a single response
+merge into one `tool_call` entry.
 `automated` is true for every `system`, `peer` and `subagent` entry and for command output, and for
 every entry of a subagent or non-interactive session.
 
@@ -77,8 +87,9 @@ invalid argument. A native database that cannot be read falls back to the export
 for a recheck only when the database could not be copied or its metadata could not be read, not when
 it is not a regular file, not a database or has no `steps` table.
 
-Without a native database the exported transcript is read, and a record with `truncated_fields` or a
-number of distinct steps different from the summary's `step_count` makes the read incomplete.
+In the default mode, without a native database the reader uses the exported transcript. A record
+with `truncated_fields` or a number of distinct steps different from the summary's `step_count`
+makes the read incomplete.
 Discovery reports a conversation file whose name is not a session id, and a legacy
 `conversations/<id>.pb` or a non-regular `conversations/<id>.db` with no readable export, so the
 store is not reported complete; when an export exists, the read reports the non-regular database.
@@ -89,6 +100,24 @@ metadata row), then the native trajectory metadata, then an exact conversation-I
 conversation's. Mapping problems make the read incomplete only when the working directory falls back
 to the mappings: malformed `history.jsonl` lines are skipped and counted, an incomplete last line
 asks for a recheck, and an unreadable, oversized or malformed file is reported.
+
+#### Antigravity indexing in Rust
+
+`DiscoveryContext::with_indexing` adds summary-only conversations to discovery. The source for a
+live conversation is the first available native database, legacy `.pb` file, export or summary row
+in that order. The reader fingerprints local files and resolved metadata separately. A change to
+an unrelated summary can leave the conversation's fingerprint intact.
+
+Native steps still determine membership. A legacy `.pb` can identify the source while the entries
+come from the exports. For a live legacy conversation, the reader
+combines `transcript_full.jsonl` and `transcript.jsonl` by step index. An agreeing complete record
+can supply a clipped step. A duplicate in one log, conflicting versions, unresolved clipping,
+missing step count or incomplete coverage makes the read incomplete. In the merged exports,
+steps with an index at or above the summary's `step_count` are dropped and reported as incomplete
+coverage.
+
+Indexing reads each conversation whole. `AppendObserver::finish` returns `None` for every
+Antigravity conversation, including exports. A standalone byte tail still follows one export file.
 
 ## Fixture format
 

@@ -2,3 +2,164 @@
 
 Stateless, read-only parsers for local coding-agent session stores. See the
 [repository README](https://github.com/nielsmadan/slugline#readme) for the design and checks.
+
+[Read and index a session](#read-and-index-a-session) · [Exclusions](#exclusions) ·
+[Cache reuse](#cache-reuse) · [Append checkpoints](#append-checkpoints)
+
+## Read and index a session
+
+This example uses `slugline` and `tempfile`. It looks up a Pi session in a synthetic home, then
+uses the same exclusion list to discover and parse it for indexing. The second parse resumes
+from the first checkpoint.
+
+```rust
+use slugline::sources::{
+    AppendObserver, AppendState, ParseOptions, ParsedSession, PrefixCheck, Source, source_for,
+};
+use slugline::{
+    DiscoveryContext, Entry, Exclusions, RawSession, Result, SessionKey, locate_session,
+    read_raw, resolve_roots,
+};
+use std::collections::BTreeMap;
+
+fn capture(
+    source: &dyn Source,
+    raw: &RawSession,
+    previous: Option<&AppendState>,
+    check: PrefixCheck,
+    emit: &mut dyn FnMut(Entry) -> Result<()>,
+) -> Result<(ParsedSession, Option<AppendState>)> {
+    let options = previous.map_or_else(ParseOptions::default, AppendState::options);
+    let mut observer = previous.map_or_else(AppendObserver::default, |state| {
+        AppendObserver::resume(state, check)
+    });
+    let parsed = source.parse(raw, &options, Some(&mut observer), emit)?;
+    let next = observer.finish(&parsed);
+    Ok((parsed, next))
+}
+
+fn main() -> Result<()> {
+    let home = tempfile::tempdir().unwrap();
+    let roots = resolve_roots(home.path(), &BTreeMap::new())?;
+    std::fs::create_dir_all(&roots.pi_sessions).unwrap();
+    let path = roots.pi_sessions.join("session.jsonl");
+    std::fs::write(&path, "{\"type\":\"session\",\"id\":\"example\"}\n").unwrap();
+    let list = home.path().join("list.json");
+    std::fs::write(&list, r#"{"version":1,"sessions":["codex:hidden"],"paths":[]}"#).unwrap();
+
+    let ctx = DiscoveryContext::new(roots, 1_800_000_000_000)
+        .with_exclusions(Exclusions::load(&list)?);
+    let key: SessionKey = "pi:example".parse()?;
+    let found = locate_session(&ctx, &key)?;
+    if let Some(raw) = &found.raw {
+        let transcript = read_raw(&ctx, raw)?;
+        assert_eq!(transcript.session.key, key);
+    }
+
+    let ctx = ctx.with_indexing();
+    let source = source_for(&ctx, key.agent).unwrap();
+    let inventory = source.inventory(&ctx, None, Some(&key))?;
+    let raw = inventory.discovery.sessions.iter().find(|raw| raw.key == key).unwrap();
+    let (first, state) = capture(source.as_ref(), raw, None, PrefixCheck::Whole, &mut |_| Ok(()))?;
+    let (again, next) = capture(
+        source.as_ref(), raw, state.as_ref(), PrefixCheck::Ends, &mut |_| Ok(()),
+    )?;
+    assert_eq!(first, again);
+    assert_eq!(state, next);
+    Ok(())
+}
+```
+
+Use `discover` for all agents or `discover_agent` for one. `locate_session` returns the exact key
+when found. It tries likely files first and can inspect other headers for a renamed transcript.
+Check `complete`, diagnostics and advisories before treating an absent key as missing.
+
+Construct `DiscoveryContext` with `new` and build readers from that context. Rebuild the reader
+when the policy changes. `Devin::new` and `Opencode::new` now clone the context. Call them outside
+`const` contexts.
+
+## Exclusions
+
+`Exclusions::load` reads a strict JSON object with exactly three keys. Set `version` to 1 and
+provide `sessions` and `paths` arrays. Use `Exclusions::parse` for JSON bytes or
+`Exclusions::new` for session keys and paths. Attach the list with `with_exclusions` before
+discovery. Use `read_from_offset_in` for a byte tail under that policy.
+The [native usage API](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list)
+takes its own list and applies its own matching and coverage rules.
+
+- Use full `agent:id` keys. IDs contain ASCII letters, digits, `-` and `_`. A Devin child uses
+  `devin:parent/agent`. Listing the parent covers its children. Listing a child leaves the main
+  chain and visible siblings available.
+- An ID matches literally and case-sensitively anywhere in a file or directory name below any
+  store directory or archive. The agent prefix scopes exact session and database matches.
+- List absolute paths to cover a file or directory and its descendants. Existing symlinks resolve
+  on both sides. A missing path is allowed. Either Codex rollout path covers both `.jsonl` and
+  `.jsonl.zst`.
+- List both key and path to keep a renamed transcript closed. An unlisted filename can require a
+  header read to identify the session. List moved files, hard links, copies, forks and child
+  threads separately when their names lack the listed ID.
+- A listed companion can hide the session even when the file is absent. Examples include Droid
+  settings, Cursor chat metadata and Antigravity annotations or either export. Shared archive
+  probes check possible Droid and Cursor companions before identifying the format.
+- Listing a database or any of its `-wal`, `-shm` or `-journal` paths prevents its snapshot.
+  An unlisted shared database can be copied in full to a private directory. Queries filter
+  excluded session payloads before loading or hashing them. Shared Codex titles and Antigravity
+  history can be read and filtered by ID. Listing a shared metadata file removes that source
+  of metadata from the read.
+
+High-level discovery and lookup add a `sessions_excluded` advisory for intentional omissions.
+Completeness covers the selected scope. When discovery omits the requested session, `read_session`
+returns no transcript and carries the lookup advisory. A blocked `read_raw`, `Source::parse`
+or `read_from_offset_in` returns `Error::Excluded` with the matching entries.
+
+`Source::inventory` returns `discovery` and `matches` of type `ExclusionMatches` for that operation.
+Pass `None` for the key to scan the agent or `Some(&key)` to target a lookup. A fallback scan
+can return other sessions too. Select the exact key. `matches.entries` holds the deduplicated
+matches, `left_out` signals an omission and `folders` signals a skipped directory.
+Use `Exclusions::union` and `without` to report unmatched entries for stores actually visited.
+A skipped folder can contain further matches.
+
+## Cache reuse
+
+Use `with_indexing` to index whole Antigravity conversations, including summary-only inventory
+and reconciliation of both legacy exports. See the
+[conversation rules](https://github.com/nielsmadan/slugline/blob/main/spec/README.md#antigravity-conversations).
+Use `source_for_in` or `registry_in` with a private `0700` staging directory for SQLite snapshots.
+Sessions can share a snapshot. Keep the directory until the last handle is dropped.
+
+Pass a `DiscoveryLookup` to `inventory` or `discover_with` to supply a `KnownSource` by source
+name. Keep its key, dependency paths and fingerprint together. Devin and OpenCode can skip
+attaching a snapshot when `reuse_snapshot` accepts a candidate. Request batch verification with
+`wants_content_verify` and compare the cached hash in `verify_content`. `Source::content_hashes`
+returns hashes keyed by source.
+
+Reuse complete results with their diagnostics only when the reader version, policy, source and
+fingerprint still match. Build an `ExclusionMatcher` with the roots and working directory using
+`Exclusions::matcher`. Call `matching` on saved keys and dependencies before serving cached data.
+Rediscover if `Source::drifted` or `ParsedSession::recheck` signals a change. Stage callback output
+until the parse succeeds.
+
+## Append checkpoints
+
+Use `AppendObserver` for uncompressed Claude, Codex, Droid and Pi JSONL. Persist `AppendState`
+with the indexed entries in trusted storage. Its `options()` restores counters, the session seed
+and a `ResumeGuard`. Pair it with `AppendObserver::resume` from the same state. A zero-byte
+checkpoint starts a fresh parse.
+
+`PrefixCheck::Whole` verifies every consumed byte. `Ends` checks the first 1 MiB chunk and
+every chunk overlapping the last MiB. A middle edit can escape that check. `spot_checked` stays
+true after any skipped bytes until a successful whole check. `checked_bytes` reports the number
+of prefix bytes a check will read.
+
+`finish` saves the session and counters through the last newline, before native title lookup.
+The default parse can emit an unterminated final record. Keep entries with indices below
+`state.entries` and replace any provisional suffix when resuming.
+
+With a missing header the reader can use the filename as the ID. A header that first appears
+after a nonempty checkpoint can change earlier origins. Resume then returns `Error::ResumeRejected`
+before emission. An unterminated header after a nonempty prefix prevents a checkpoint. On
+rejection, rediscover and rebuild the session from the start.
+
+When `finish` returns `None`, use a whole read next time. This includes compressed transcripts,
+Cursor, Devin, OpenCode and all Antigravity conversations. Antigravity export tails still work
+with `TailCursor` for a single file.

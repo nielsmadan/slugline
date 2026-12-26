@@ -4,6 +4,8 @@ Slugline is a stateless, read-only library (Rust core with Python bindings) that
 parses the local session stores of coding agents (Antigravity, Claude Code, Codex, Cursor, Devin,
 Droid, OpenCode, Pi) into one versioned model.
 
+Slimetrail still ships its own session readers pending migration to Slugline.
+
 ## Layout
 
 - `rust/`: the `slugline` Rust crate.
@@ -12,9 +14,9 @@ Droid, OpenCode, Pi) into one versioned model.
 
 ## Design
 
-- Stateless: no index, persistent cache or resume state lives in the library; callers keep their own.
-  The only memo is a Codex reader's parsed `session_index.jsonl`, reused while the file's
-  fingerprint is unchanged and dropped with the reader.
+- Callers own their index, persistent cache and resume state. Readers can reuse parsed Codex
+  titles and Antigravity indexing metadata while the source fingerprints match. Those in-memory
+  caches expire with the reader.
 - Versioned model: `SCHEMA_VERSION` is 1. Entries carry a fine-grained `EntryOrigin` and the
   backward-compatible `automated` flag.
 - Never silently incomplete: every discovery, list, lookup and read reports diagnostics and
@@ -34,15 +36,27 @@ Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time,
 - `read_raw`: the full transcript of a discovered session.
 - `read_from_offset`: the complete lines appended to an Antigravity, Claude, Codex, Droid or Pi
   transcript since a `TailCursor`, and the cursor to resume from. Pass the previous read's session
-  as the seed. The cursor records the file's identity and a digest of the bytes before its offset,
-  so a replaced or rewritten transcript fails with `ResumeRejected` instead of returning the wrong
-  entries; read it again from an initial `TailCursor`.
+  as the seed. The returned cursor records the file identity and a digest of up to 4096 bytes
+  immediately before the offset. At a nonzero offset, a change to either rejects the resume with
+  `ResumeRejected`. Read the transcript again from an initial `TailCursor`.
   An Antigravity conversation with a native database is read in full by `read_raw` and has no next
   offset; a tail read of its exported transcript sees only that file.
 
-In Rust, the lower-level `sources` module exposes each agent's reader and the hooks callers use to
-keep their own caches. See [`python/README.md`](python/README.md) for Python usage and
-[`spec/README.md`](spec/README.md) for the JSON model and conformance fixtures.
+In Rust, `locate_session` tries likely sources for one key first and can fall back to discovery
+for renamed files. To exclude transcripts, load the version 1 JSON format shown below with
+`Exclusions::load` or `Exclusions::parse` and attach it with `DiscoveryContext::with_exclusions`
+before constructing readers. Use `read_from_offset_in` to apply the same policy to byte tails.
+
+High-level discovery and lookup report deliberate omissions as a `sessions_excluded` advisory.
+Completeness applies to the selected scope. When discovery omits the requested session,
+`read_session` returns no transcript and carries the lookup advisory. A blocked `read_raw` or
+`read_from_offset_in` returns `Error::Excluded`.
+The `sources` module exposes structured matches, streaming parsing and caller-owned checkpoints. Use
+`with_indexing` to index whole Antigravity conversations. See the [Rust guide](rust/README.md)
+for an example, matching rules and cache handling.
+
+See [`python/README.md`](python/README.md) for Python usage and [`spec/README.md`](spec/README.md)
+for the JSON model and conformance fixtures.
 
 For native token observations, use the separate `slugline.usage.read_usage` Python API or
 `slugline::usage::read_usage` in Rust. It requires explicit source admission before discovery and
@@ -63,8 +77,8 @@ and the read is incomplete; a missing or invalid list raises before any store is
 
 The list matches names and paths, never contents, so forks, copies and other lineage are yours to
 list. Listing a Codex root session leaves its child threads readable: their files carry the child's
-id, and a child can hold its parent's text, so list the children too. The list applies to the usage
-read only: discovery and transcript reads ignore it. See [the exclusion list
+id, and a child can hold its parent's text, so list the children too. Passing the list to a usage
+call applies it only to that call. See [the exclusion list
 contract](spec/usage/README.md#exclusion-list) for the exact rules and limits.
 
 ## Checks
