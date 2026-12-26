@@ -240,6 +240,9 @@ pub fn find_session(ctx: &DiscoveryContext, key: &SessionKey) -> Result<SessionL
 }
 
 /// Searches likely sources first, falling back to discovery for renamed transcripts.
+///
+/// A match among files named after the session ends the search, so a renamed copy that
+/// [`find_session`] would prefer can go unnoticed.
 pub fn locate_session(ctx: &DiscoveryContext, key: &SessionKey) -> Result<SessionLookup> {
     Ok(lookup(source(ctx, key.agent)?.locate(ctx, key)?, key))
 }

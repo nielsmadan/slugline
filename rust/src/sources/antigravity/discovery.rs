@@ -155,8 +155,29 @@ impl<'a> Policy<'a> {
             || self.hidden(id)
     }
 
-    pub(super) fn skip_archive(&self, path: &Path) -> bool {
-        self.guard.hides_archive(path) | self.skip(&session_id_from_path(path))
+    pub(super) fn lenient(&self) -> bool {
+        !self.strict && self.guard.exclusions().is_empty()
+    }
+
+    fn listed(&self, id: &str) -> bool {
+        self.guard.lists_id(AGENT, id) | self.guard.lists_companion(id)
+    }
+
+    fn hidden_source(&self, id: &str, path: &Path) -> bool {
+        if self.guard.in_antigravity_store(path) {
+            self.hidden(id)
+        } else {
+            self.listed(id)
+        }
+    }
+
+    pub(super) fn skip_file(&self, path: &Path) -> bool {
+        let id = session_id_from_path(path);
+        self.guard.hides_archive(path)
+            | (self
+                .wanted
+                .is_some_and(|key| key.id != id || key.agent != AGENT)
+                || self.hidden_source(&id, path))
     }
 
     fn summary_database(&self) -> Option<PathBuf> {
@@ -218,12 +239,12 @@ impl<'a> Policy<'a> {
     pub(super) fn checked(&self, raw: &RawSession) -> Result<Dependencies> {
         let id = &raw.key.id;
         let source = Path::new(&raw.source);
-        let hidden = self.hidden(id) | self.guard.hides(source);
+        let hidden = self.hidden_source(id, source) | self.guard.hides(source);
         self.guard.check_raw(raw)?;
         if hidden {
             return Err(self.guard.excluded());
         }
-        let guarded = self.strict || !self.guard.exclusions().is_empty();
+        let guarded = !self.lenient();
         if raw.key.agent != AGENT || (guarded && !valid_id(id)) {
             return Err(changed());
         }
@@ -231,13 +252,15 @@ impl<'a> Policy<'a> {
         if let [path] = raw.dependencies.as_slice()
             && (archived || (!guarded && !source.starts_with(self.root)))
         {
-            if self.skip_archive(path) {
+            if self.skip_file(path) {
                 return Err(self.guard.excluded());
             }
             if raw.snapshot.is_some() || path != source || session_id_from_path(path) != *id {
                 return Err(changed());
             }
-            self.check_offset(path, id)?;
+            if guarded {
+                self.check_offset(path, id)?;
+            }
             return Ok(Dependencies::standalone(path));
         }
         if self.root.as_os_str().is_empty() || !check_regular_dir(self.root).unwrap_or_default() {
@@ -481,22 +504,33 @@ impl<'a> Policy<'a> {
         ))
     }
 
-    fn has_export(&self, conversation: &Path) -> bool {
-        let logs = conversation.join(".system_generated/logs");
-        if self.guard.hides(&logs) || !check_directories(self.root, &logs).unwrap_or_default() {
-            return false;
+    fn has_export(&self, conversation: &Path) -> std::io::Result<bool> {
+        let generated = conversation.join(".system_generated");
+        let logs = generated.join("logs");
+        if self.guard.hides(&logs) {
+            return Ok(false);
         }
-        fs::read_dir(logs).is_ok_and(|entries| {
-            entries.flatten().fold(false, |found, entry| {
-                let name = entry.file_name();
-                let bytes = name.as_encoded_bytes();
-                (bytes.starts_with(b"transcript")
-                    && bytes.ends_with(b".jsonl")
-                    && !self.guard.hides(&entry.path())
-                    && entry.file_type().is_ok_and(|kind| kind.is_file()))
-                    | found
-            })
-        })
+        for dir in [&generated, &logs] {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        let mut found = false;
+        for entry in fs::read_dir(logs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(b"transcript")
+                && bytes.ends_with(b".jsonl")
+                && !self.guard.hides(&entry.path())
+            {
+                found |= entry.file_type()?.is_file();
+            }
+        }
+        Ok(found)
     }
 
     fn ids(&self, dir: &Path, native: bool, diagnostics: &mut Vec<Diagnostic>) -> BTreeSet<String> {
@@ -552,19 +586,19 @@ impl<'a> Policy<'a> {
                     }
                 }
             }
-            let Some(id) = id.filter(|id| {
-                valid_id(id) || (!native && !self.strict && self.guard.exclusions().is_empty())
-            }) else {
-                if native || self.has_export(&path) {
-                    diagnostics.push(unavailable(
-                        &path,
-                        if native {
-                            "Antigravity native conversation name is not a valid session id"
-                        } else {
-                            "Antigravity conversation directory name is not a valid session id"
-                        },
-                    ));
-                }
+            let Some(id) = id.filter(|id| valid_id(id) || (!native && self.lenient())) else {
+                let problem = if native {
+                    Some("Antigravity native conversation name is not a valid session id")
+                } else {
+                    match self.has_export(&path) {
+                        Ok(true) => Some(
+                            "Antigravity conversation directory name is not a valid session id",
+                        ),
+                        Ok(false) => None,
+                        Err(_) => Some("Antigravity transcript directory could not be read"),
+                    }
+                };
+                diagnostics.extend(problem.map(|message| unavailable(&path, message)));
                 continue;
             };
             ids.insert(id.to_owned());
@@ -769,15 +803,17 @@ impl<'a> Policy<'a> {
 
     pub(super) fn discover(&self, lookup: Option<&dyn DiscoveryLookup>) -> Result<Discovery> {
         let mut discovery = Discovery::default();
-        if self.wanted.is_some_and(|key| {
-            ((!self.guard.exclusions().is_empty() || self.strict) && !valid_id(&key.id))
-                || self.skip(&key.id)
-        }) {
-            discovery.complete_agents.insert(AGENT);
-            return Ok(discovery);
+        let mut live = true;
+        if let Some(key) = self.wanted {
+            live = !self.skip(&key.id);
+            if key.agent != AGENT || (!self.lenient() && !valid_id(&key.id)) || self.listed(&key.id)
+            {
+                discovery.complete_agents.insert(AGENT);
+                return Ok(discovery);
+            }
         }
         let mut chosen = BTreeMap::new();
-        if !self.guard.hides(self.root) {
+        if live && !self.guard.hides(self.root) {
             if self.root.as_os_str().is_empty() || !check_regular_dir(self.root).unwrap_or_default()
             {
                 if self.strict {

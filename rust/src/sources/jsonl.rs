@@ -15,7 +15,6 @@ use crate::{
 use scan::{Scan, decoded, leading, modified_ms, open_regular, recent, scan, scan_file};
 use serde_json::Value;
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{BufReader, Seek, SeekFrom},
@@ -289,18 +288,13 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn outranked_by(&self, live: bool, modified: i128, path: &Path) -> bool {
-        (live, modified, Reverse(path))
-            > (
-                self.live,
-                self.modified,
-                Reverse(Path::new(&self.raw.source)),
-            )
+    fn beats(&self, other: &Self) -> bool {
+        match (self.live, self.modified).cmp(&(other.live, other.modified)) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => self.raw.source < other.raw.source,
+            std::cmp::Ordering::Less => false,
+        }
     }
-}
-
-fn modified_ns(m: &fs::Metadata) -> i128 {
-    i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec())
 }
 
 fn record_id(record: &Value, line: u64) -> String {
@@ -474,7 +468,7 @@ impl FileReader {
         lookup: Option<&dyn DiscoveryLookup>,
     ) -> std::result::Result<Option<Candidate>, Diagnostic> {
         let unreadable = || self.unavailable(path, "Session metadata could not be read");
-        if guard.hides_if_archived(path, self.shared.as_deref()) {
+        if guard.hides_if_archived(path) {
             return Ok(None);
         }
         if path.to_str().is_none() && !guard.exclusions().is_empty() {
@@ -517,7 +511,10 @@ impl FileReader {
                 },
             };
             let m = fs::metadata(path).map_err(|e| io(path, e))?;
-            Ok((key, modified_ns(&m)))
+            Ok((
+                key,
+                i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+            ))
         };
         let (key, modified) = identify().map_err(|_| unreadable())?;
         if guard.lists(&key) {
@@ -581,6 +578,9 @@ impl FileReader {
                 .partition::<Vec<_>, _>(|path| {
                     path.file_name()
                         .is_some_and(|name| name.to_string_lossy().contains(&key.id))
+                        || lookup
+                            .and_then(|lookup| lookup.known(&path.to_string_lossy()))
+                            .is_some_and(|known| known.key == *key)
                 })
                 .into()
         } else {
@@ -588,28 +588,22 @@ impl FileReader {
         };
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
         for group in groups {
-            let named_live = key
-                .and_then(|key| chosen.get(&key.id))
-                .is_some_and(|best| best.live);
             for path in group {
-                if let Some(best) = key.and_then(|key| chosen.get(&key.id))
-                    && fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        !best.outranked_by(!self.archived(&path), modified_ns(&meta), &path)
-                    })
-                {
-                    continue;
-                }
                 match self.candidate(&path, &guard, marks.as_ref(), lookup) {
                     Ok(Some(candidate)) if key.is_none_or(|key| key == &candidate.raw.key) => {
-                        if chosen.get(&candidate.raw.key.id).is_none_or(|old| {
-                            old.outranked_by(candidate.live, candidate.modified, &path)
-                        }) {
+                        if chosen
+                            .get(&candidate.raw.key.id)
+                            .is_none_or(|old| candidate.beats(old))
+                        {
                             chosen.insert(candidate.raw.key.id.clone(), candidate);
                         }
                     }
-                    Err(diagnostic) if !named_live => diagnostics.push(diagnostic),
-                    _ => {}
+                    Ok(_) => {}
+                    Err(diagnostic) => diagnostics.push(diagnostic),
                 }
+            }
+            if key.is_none_or(|key| chosen.contains_key(&key.id)) {
+                break;
             }
         }
         let complete_agents = if diagnostics.is_empty() {
@@ -647,7 +641,7 @@ impl FileReader {
             ));
         }
         let hidden = guard.hides_any(&self.dependencies(path))
-            | guard.hides_if_archived(path, self.shared.as_deref())
+            | guard.hides_if_archived(path)
             | guard.lists_id(self.agent, &fallback_id(self.agent, path))
             | options
                 .guard
@@ -1600,6 +1594,61 @@ mod guarded_tests {
         let found = reader.inventory(&ctx, None, Some(&wrong)).unwrap();
         assert!(found.discovery.sessions.is_empty());
         assert_eq!(scan::OPENED.take(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn targeted_lookup_opens_named_and_known_candidates_only() {
+        struct Known(PathBuf, KnownSource);
+        impl DiscoveryLookup for Known {
+            fn known(&self, source: &str) -> Option<KnownSource> {
+                (Path::new(source) == self.0).then(|| self.1.clone())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0);
+        let named = ctx.roots.pi_sessions.join("target.jsonl");
+        let renamed = named.with_file_name("renamed.jsonl");
+        let other = named.with_file_name("other.jsonl");
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        let start = std::time::SystemTime::now();
+        for (age, (path, id)) in
+            (1..).zip([(&named, "target"), (&renamed, "target"), (&other, "other")])
+        {
+            fs::write(path, format!(r#"{{"type":"session","id":"{id}"}}"#)).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(start + std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        let key: SessionKey = "pi:target".parse().unwrap();
+        let reader = FileReader::new(Agent::Pi, &ctx);
+        let locate = |lookup: Option<&dyn DiscoveryLookup>| {
+            let found = reader.inventory(&ctx, lookup, Some(&key)).unwrap();
+            (
+                found.discovery.sessions[0].source.clone(),
+                scan::OPENED.take(),
+            )
+        };
+        assert_eq!(
+            locate(None),
+            (named.to_string_lossy().into(), vec![named.clone()])
+        );
+        let stale = KnownSource {
+            key: key.clone(),
+            dependencies: vec![renamed.clone()],
+            fingerprint: fingerprint(std::slice::from_ref(&other)).unwrap(),
+        };
+        assert_eq!(
+            locate(Some(&Known(renamed.clone(), stale))),
+            (
+                renamed.to_string_lossy().into(),
+                vec![renamed.clone(), named.clone()]
+            )
+        );
+        fs::remove_file(&named).unwrap();
+        assert_eq!(
+            locate(None),
+            (renamed.to_string_lossy().into(), vec![other, renamed])
+        );
     }
 
     #[test]

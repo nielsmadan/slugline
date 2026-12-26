@@ -6,7 +6,7 @@ use slugline::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
 };
 
@@ -176,19 +176,132 @@ fn stale_raw_is_reidentified_before_callbacks_and_tail() {
 }
 
 #[test]
-fn renamed_live_session_beats_a_named_archive_in_both_searches() {
+fn locate_prefers_a_named_archive_to_a_renamed_live_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let path = ctx.roots.codex_sessions.join("renamed.jsonl");
     write(&path, CODEX);
-    write(
-        &ctx.roots.archive.as_ref().unwrap().join("visible.jsonl"),
-        CODEX,
-    );
+    let archived = ctx.roots.archive.as_ref().unwrap().join("visible.jsonl");
+    write(&archived, CODEX);
+    let target = key(Agent::Codex, "visible");
+    for (found, expected) in [
+        (find_session(&ctx, &target), path),
+        (locate_session(&ctx, &target), archived),
+    ] {
+        assert_eq!(
+            found.unwrap().raw.unwrap().source,
+            expected.to_string_lossy()
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_named_candidate_makes_both_searches_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = ctx.roots.codex_sessions.join("visible.jsonl");
+    write(&path, CODEX);
+    let blocked = path.with_file_name("copy-visible.jsonl");
+    write(&blocked, CODEX);
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let target = key(Agent::Codex, "visible");
     for found in [find_session(&ctx, &target), locate_session(&ctx, &target)] {
-        assert_eq!(found.unwrap().raw.unwrap().source, path.to_string_lossy());
+        let found = found.unwrap();
+        assert!(!found.complete);
+        assert_eq!(found.diagnostics.len(), 1);
+        assert_eq!(found.diagnostics[0].source.as_deref(), blocked.to_str());
+        assert_eq!(found.raw.unwrap().source, path.to_string_lossy());
     }
+}
+
+#[test]
+fn a_listed_antigravity_folder_keeps_every_agents_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let archive = ctx.roots.archive.as_ref().unwrap();
+    for (name, text) in [
+        ("codex", CODEX),
+        (
+            "claude",
+            r#"{"type":"user","sessionId":"claude","message":{"role":"user","content":"hi"}}"#,
+        ),
+        ("pi", r#"{"type":"session","id":"pi"}"#),
+        ("droid", r#"{"type":"session_start","id":"droid"}"#),
+        ("cursor", r#"{"role":"user","message":{"content":[]}}"#),
+        (
+            "antigravity",
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}"#,
+        ),
+    ] {
+        write(&archive.join(name).with_extension("jsonl"), text);
+    }
+    let agents = [
+        Agent::Antigravity,
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Cursor,
+        Agent::Droid,
+        Agent::Pi,
+    ];
+    for folder in ["", "brain", "conversations", "annotations"] {
+        let folder = ctx.roots.antigravity_data.join(folder);
+        write(&folder.join("placeholder"), "");
+        let list = Exclusions::new(BTreeSet::new(), [folder]).unwrap();
+        let held = ctx.clone().with_exclusions(list.clone());
+        for agent in agents {
+            let plain = discover_agent(&ctx, agent).unwrap();
+            let found = discover_agent(&held, agent).unwrap();
+            assert_eq!(found.sessions.len(), 1);
+            let raw = &found.sessions[0];
+            assert_eq!(raw.source, plain.sessions[0].source);
+            assert!(
+                list.matching(&ctx.roots, dir.path(), &raw.key, &raw.dependencies)
+                    .is_empty()
+            );
+            let located = locate_session(&held, &raw.key).unwrap().raw.unwrap();
+            assert_eq!(located.source, raw.source);
+            read_raw(&held, raw).unwrap();
+        }
+    }
+    let companion = ctx.roots.antigravity_data.join("annotations/claude.pbtxt");
+    let list = Exclusions::new(BTreeSet::new(), [companion]).unwrap();
+    let raw = discover_agent(&ctx, Agent::Claude)
+        .unwrap()
+        .sessions
+        .remove(0);
+    let held = ctx.clone().with_exclusions(list.clone());
+    assert!(
+        discover_agent(&held, Agent::Claude)
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(
+        list.matching(&ctx.roots, dir.path(), &raw.key, &raw.dependencies),
+        list
+    );
+}
+
+#[test]
+fn a_listed_symlink_keeps_its_own_path_through_list_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let list_of = |name: &str| {
+        let link = root.join(format!("{name}-link"));
+        symlink(root.join(format!("{name}-target")), &link).unwrap();
+        fs::create_dir(root.join(format!("{name}-target"))).unwrap();
+        Exclusions::new(BTreeSet::new(), [link]).unwrap()
+    };
+    let (first, second) = (list_of("first"), list_of("second"));
+    assert!(first.mentioned_in(&format!("could not read {}/first-link/x", root.display())));
+    assert_eq!(first.clone().union(second.clone()).without(&first), second);
+    let mut stored = serde_json::to_value(&first).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Exclusions>(stored.clone()).unwrap(),
+        first
+    );
+    stored["paths"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<Exclusions>(stored).is_err());
 }
 
 #[test]

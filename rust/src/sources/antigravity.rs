@@ -152,7 +152,7 @@ fn walk_archive(policy: &Policy, root: &Path, files: &mut Vec<PathBuf>) -> Resul
             let entry = entry.map_err(|e| io(&dir, e))?;
             let path = entry.path();
             if policy.guard.hides(&path)
-                | (path.extension().is_some_and(|ext| ext == "jsonl") && policy.skip_archive(&path))
+                | (path.extension().is_some_and(|ext| ext == "jsonl") && policy.skip_file(&path))
             {
                 continue;
             }
@@ -817,10 +817,10 @@ fn discover_archived(
     }
     for path in archived_files {
         let id = session_id_from_path(&path);
-        if policy.skip(&id) {
+        if policy.skip_file(&path) {
             continue;
         }
-        if !valid_id(&id) || path.to_str().is_none() {
+        if !policy.lenient() && (!valid_id(&id) || path.to_str().is_none()) {
             if path.starts_with(archive.join("antigravity"))
                 || matches!(
                     archive_kind(&path),
@@ -982,7 +982,7 @@ pub(crate) fn parse_file_from_offset(
     let policy = Policy::new(&reader, ctx, None)?;
     let id = session_id_from_path(path);
     policy.check_options(options)?;
-    if policy.skip_archive(path) {
+    if policy.skip_file(path) {
         return Err(policy.guard.excluded());
     }
     if ctx.indexing || !ctx.exclusions().is_empty() {

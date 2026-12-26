@@ -3204,6 +3204,34 @@ fn devin_keeps_visible_chains_and_refreshes_when_visibility_changes() {
 }
 
 #[test]
+fn devin_fingerprint_follows_the_visible_nodes_when_totals_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let db = devin_store(&ctx);
+    devin_session(&db, "main", "prompt");
+    for id in 2..=5 {
+        let chat = message("user", "subagent_task", "child");
+        node(&db, "main", id, None, &chat, &json!({}));
+    }
+    db.execute_batch(
+        "INSERT INTO subagent_heads VALUES('main','hidden',4,1786356250);
+         INSERT INTO subagent_heads VALUES('main','second',2,1786356250);
+         INSERT INTO subagent_heads VALUES('main','third',5,1786356250);",
+    )
+    .unwrap();
+    let held = excluding(&ctx, &["devin:main/hidden"], &[]);
+    let source = source_for(&held, Agent::Devin).unwrap();
+    let before = discover(source.as_ref(), &held);
+    db.execute_batch("UPDATE subagent_heads SET chain_node_id=3 WHERE agent_id='second'")
+        .unwrap();
+    let after = discover(source.as_ref(), &held);
+    assert_ne!(
+        find(&before, "main").fingerprint,
+        find(&after, "main").fingerprint
+    );
+}
+
+#[test]
 fn opencode_filters_before_projection_and_legacy_migration_checks() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

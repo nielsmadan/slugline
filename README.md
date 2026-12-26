@@ -42,10 +42,11 @@ Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time,
   An Antigravity conversation with a native database is read in full by `read_raw` and has no next
   offset; a tail read of its exported transcript sees only that file.
 
-In Rust, `locate_session` tries likely sources for one key first and can fall back to discovery
-for renamed files. To exclude transcripts, load the version 1 JSON format shown below with
-`Exclusions::load` or `Exclusions::parse` and attach it with `DiscoveryContext::with_exclusions`
-before constructing readers. Use `read_from_offset_in` to apply the same policy to byte tails.
+In Rust, `locate_session` reads the files named after the session first and falls back to every file
+only when none of them holds it. To exclude transcripts, load the version 1 JSON format shown below
+with `Exclusions::load` or `Exclusions::parse` and attach it with
+`DiscoveryContext::with_exclusions` before constructing readers. Use `read_from_offset_in` to apply
+the same policy to byte tails.
 
 High-level discovery and lookup report deliberate omissions as a `sessions_excluded` advisory.
 Completeness applies to the selected scope. When discovery omits the requested session,

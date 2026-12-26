@@ -71,7 +71,11 @@ fn main() -> Result<()> {
 ```
 
 Use `discover` for all agents or `discover_agent` for one. `locate_session` returns the exact key
-when found. It tries likely files first and can inspect other headers for a renamed transcript.
+when found. For JSONL agents it reads the files whose names contain the ID and picks among those,
+a live file before an archived one. It reads every header only when none of them is the session.
+A copy under another name can therefore go unnoticed: `find_session` can return a newer or live
+renamed file where `locate_session` returns the named one. `Source::inventory` with a key also
+tries the files that the supplied `DiscoveryLookup` already knows as that session.
 Check `complete`, diagnostics and advisories before treating an absent key as missing.
 
 Construct `DiscoveryContext` with `new` and build readers from that context. Rebuild the reader
@@ -97,11 +101,14 @@ takes its own list and applies its own matching and coverage rules.
   loaded. A missing path is allowed. Either Codex rollout path covers both `.jsonl` and
   `.jsonl.zst`.
 - List both key and path to keep a renamed transcript closed. An unlisted filename can require a
-  header read to identify the session. List moved files, hard links, copies, forks and child
-  threads separately when their names lack the listed ID.
+  header read to identify the session. With only the ID listed, a file whose name lacks it is read
+  again each time the file changes, such as when it grows. List moved files, hard links, copies,
+  forks and child threads separately when their names lack the listed ID.
 - A listed companion can hide the session even when the file is absent. Examples include Droid
   settings, Cursor chat metadata and Antigravity annotations or either export. Shared archive
   probes check possible Droid, Cursor and Antigravity companions before identifying the format.
+  A listed folder of the Antigravity store covers its live conversations. An archived copy stays
+  available unless the list names the copy, its ID or one of its companion files.
 - Listing a database or any of its `-wal`, `-shm` or `-journal` paths prevents its snapshot.
   An unlisted shared database can be copied in full to a private directory. Queries filter
   excluded session payloads before loading or hashing them. Shared Codex titles and Antigravity

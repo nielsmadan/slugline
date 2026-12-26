@@ -109,7 +109,8 @@ in that order. The reader fingerprints local files and resolved metadata separat
 an unrelated summary can leave the conversation's fingerprint intact.
 
 An invalid session ID under `brain/` makes the inventory incomplete only when its
-`.system_generated/logs/` directory holds a visible regular `transcript*.jsonl` file.
+`.system_generated/logs/` directory holds a visible regular `transcript*.jsonl` file or cannot be
+read.
 
 Native steps still determine membership. A legacy `.pb` can identify the source while the entries
 come from the exports. For a live legacy conversation, the reader

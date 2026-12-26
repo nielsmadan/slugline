@@ -823,6 +823,48 @@ fn invalid_brain_directories_need_a_visible_export_to_affect_inventory() {
 }
 
 #[test]
+fn an_unreadable_logs_folder_of_an_invalid_id_is_lost_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _db) = fixture(dir.path());
+    let team = ctx.roots.antigravity_data.join("brain/team.one");
+    let logs = team.join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+    for folder in [&logs, logs.parent().unwrap()] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = source.discover(&ctx).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!found.complete_agents.contains(&AGENT));
+        assert_eq!(found.diagnostics.len(), 1);
+        assert_eq!(found.diagnostics[0].source.as_deref(), team.to_str());
+        assert_eq!(found.diagnostics[0].code, "source_unavailable");
+    }
+}
+
+#[test]
+fn default_discovery_lists_archived_exports_with_dotted_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = DiscoveryContext::new(resolve_roots(dir.path(), &BTreeMap::new()).unwrap(), 0);
+    fs::create_dir_all(ctx.roots.antigravity_data.join("brain")).unwrap();
+    let archive = ctx.roots.archive.as_ref().unwrap();
+    write(&archive.join("chat.2026.jsonl"), STEP);
+    write(&archive.join("antigravity/team.one.jsonl"), STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    assert_eq!(found.diagnostics, []);
+    assert!(found.complete_agents.contains(&AGENT));
+    assert_eq!(found.sessions.len(), 2);
+    for id in ["chat.2026", "team.one"] {
+        let raw = find(&found, id);
+        let located = source.locate(&ctx, &key(id)).unwrap();
+        assert_eq!(find(&located, id).source, raw.source);
+        let read = read_raw(&ctx, raw).unwrap();
+        assert_eq!(read.entries[0].text, "visible prompt");
+        assert!(read.complete);
+    }
+}
+
+#[test]
 fn invalid_store_ids_fail_before_archive_probing_and_guarded_offsets() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, _db) = fixture(dir.path());
@@ -864,9 +906,6 @@ fn invalid_store_ids_fail_before_archive_probing_and_guarded_offsets() {
             .session
             .archived
     );
-    let plain = DiscoveryContext::new(ctx.roots.clone(), 0);
-    let unguarded = source_for(&plain, AGENT).unwrap().discover(&plain).unwrap();
-    assert_eq!(unguarded.diagnostics, inventory.diagnostics);
     assert_eq!(source.locate(&guarded, &key("ok")).unwrap().diagnostics, []);
     let store = root.join("brain/bad id/.system_generated/logs/transcript_full.jsonl");
     write(&store, STEP);

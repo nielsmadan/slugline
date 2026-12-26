@@ -96,6 +96,14 @@ fn unchanged(captured: &Captured) -> Result<bool> {
     Ok(path == captured.stamp && handle == captured.stamp)
 }
 
+#[cfg(test)]
+type Hook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_COPY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
 fn copy_captured(source: &Path, handle: Option<&File>, target: &Path, length: u64) -> Result<()> {
     let count = if let Some(file) = handle {
         let mut output = File::create_new(target).map_err(|e| io(target, e))?;
@@ -177,6 +185,10 @@ fn attempt(
         && guard.hides_any(&destinations)
     {
         return Err(guard.excluded());
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_COPY.take() {
+        hook();
     }
     for (source, target) in captured.iter().zip(&destinations).take(2) {
         if let (Some(file), Some(meta)) = (&source.file, source.stamp) {
@@ -664,6 +676,37 @@ mod tests {
         copy_captured(&path, captured.file.as_ref(), &target, 8).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"original");
         assert!(unchanged(&captured).is_err());
+    }
+
+    #[test]
+    fn a_guarded_snapshot_copies_the_captured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let hidden = dir.path().join("hidden.db");
+        let staging = dir.path().join("staging");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&hidden, b"replaced").unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [hidden.clone()]).unwrap());
+        let guard = Guard::new(&ctx).unwrap();
+        let replaced = path.clone();
+        BEFORE_COPY.set(Some(Box::new(move || {
+            fs::remove_file(&replaced).unwrap();
+            symlink(hidden, replaced).unwrap();
+        })));
+        let mut copies = Vec::new();
+        let result = snapshot_with(&path, Some(&staging), Some(&guard), &mut || {
+            let folder = fs::read_dir(&staging).unwrap().next().unwrap().unwrap();
+            copies.push(fs::read(folder.path().join("snapshot.db")).unwrap());
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Excluded(_))));
+        assert_eq!(copies, [b"original"]);
     }
 
     #[test]

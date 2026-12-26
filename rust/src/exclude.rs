@@ -296,12 +296,30 @@ fn twin(path: &Path) -> Option<PathBuf> {
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
     aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
-    antigravity: PathBuf,
-    archive: Option<PathBuf>,
+    antigravity: Option<Store>,
+    archive: Option<Store>,
     cwd: PathBuf,
     roots: BTreeSet<PathBuf>,
     chats: PathBuf,
     folders: RefCell<BTreeMap<PathBuf, PathBuf>>,
+}
+
+struct Store {
+    path: PathBuf,
+    resolved: PathBuf,
+}
+
+impl Store {
+    fn new(root: &Path, cwd: &Path) -> Option<Self> {
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        let path = cwd.join(root);
+        Some(Self {
+            resolved: resolved(&path),
+            path,
+        })
+    }
 }
 
 fn resolved(path: &Path) -> PathBuf {
@@ -313,7 +331,7 @@ impl<'a> ExclusionMatcher<'a> {
         let mut matcher = Self {
             exclusions,
             aliases: BTreeMap::new(),
-            antigravity: PathBuf::new(),
+            antigravity: None,
             archive: None,
             cwd: cwd.into(),
             roots: BTreeSet::new(),
@@ -324,8 +342,11 @@ impl<'a> ExclusionMatcher<'a> {
             matcher.aliases.entry(alias).or_default().push(target);
         }
         if !exclusions.is_empty() {
-            matcher.antigravity.clone_from(&roots.antigravity_data);
-            matcher.archive = roots.archive.as_ref().map(|root| resolved(&cwd.join(root)));
+            matcher.antigravity = Store::new(&roots.antigravity_data, cwd);
+            matcher.archive = roots
+                .archive
+                .as_ref()
+                .and_then(|root| Store::new(root, cwd));
         }
         if !exclusions.sessions.is_empty() {
             matcher.roots = [
@@ -363,18 +384,75 @@ impl<'a> ExclusionMatcher<'a> {
         directory.join(name)
     }
 
+    fn spellings(&self, path: &Path) -> Vec<PathBuf> {
+        let absolute = self.cwd.join(path);
+        let parent_resolved = self.with_resolved_parent(&absolute);
+        let canonical = fs::canonicalize(&absolute).ok();
+        [absolute, parent_resolved]
+            .into_iter()
+            .chain(canonical)
+            .collect()
+    }
+
+    fn match_path(&self, path: &Path, matched: &mut Exclusions) {
+        if self.exclusions.paths.contains(path) {
+            matched.paths.insert(path.to_owned());
+        }
+        if let Some(targets) = self.aliases.get(path) {
+            matched
+                .paths
+                .extend(targets.iter().map(|target| target.to_path_buf()));
+        }
+    }
+
+    fn within(&self, path: &Path, store: Option<&Store>) -> bool {
+        store.is_some_and(|store| {
+            let absolute = self.cwd.join(path);
+            absolute.starts_with(&store.path)
+                || self
+                    .with_resolved_parent(&absolute)
+                    .starts_with(&store.resolved)
+        })
+    }
+
+    fn antigravity_companions(&self, id: &str) -> Vec<PathBuf> {
+        self.antigravity
+            .as_ref()
+            .filter(|_| valid_id(id))
+            .map_or_else(Vec::new, |store| antigravity::local_paths(&store.path, id))
+    }
+
+    // A listed Antigravity folder covers the live store, not archived copies outside it.
+    fn listed_companions(&self, id: &str) -> Exclusions {
+        let mut matched = Exclusions::empty();
+        for path in self.antigravity_companions(id) {
+            for spelling in &self.spellings(&path) {
+                self.match_path(spelling, &mut matched);
+            }
+        }
+        self.restore_aliases(&mut matched);
+        matched
+    }
+
+    // Archive format detection opens files before it knows which reader owns them.
+    fn archive_companions(&self, path: &Path) -> Exclusions {
+        let chat = path.with_extension("");
+        let mut matched = self.listed_companions(&antigravity::session_id_from_path(path));
+        for companion in [path.with_extension("settings.json"), chat.join("meta.json")]
+            .into_iter()
+            .chain(sqlite::dependencies(&chat.join("store.db")))
+        {
+            matched.extend(&self.hiding(&companion));
+        }
+        matched
+    }
+
     fn hiding(&self, path: &Path) -> Exclusions {
         let mut matched = Exclusions::empty();
         if self.exclusions.is_empty() {
             return matched;
         }
-        let absolute = self.cwd.join(path);
-        let parent_resolved = self.with_resolved_parent(&absolute);
-        let canonical = fs::canonicalize(&absolute).ok();
-        for candidate in [&absolute, &parent_resolved]
-            .into_iter()
-            .chain(canonical.as_ref())
-        {
+        for candidate in &self.spellings(path) {
             for suffix in self
                 .roots
                 .iter()
@@ -394,14 +472,7 @@ impl<'a> ExclusionMatcher<'a> {
             if !self.exclusions.paths.is_empty() {
                 let other = twin(candidate);
                 for path in candidate.ancestors().chain(other.as_deref()) {
-                    if self.exclusions.paths.contains(path) {
-                        matched.paths.insert(path.to_owned());
-                    }
-                    if let Some(targets) = self.aliases.get(path) {
-                        matched
-                            .paths
-                            .extend(targets.iter().map(|target| target.to_path_buf()));
-                    }
+                    self.match_path(path, &mut matched);
                 }
             }
         }
@@ -454,9 +525,16 @@ impl<'a> ExclusionMatcher<'a> {
         for path in dependencies {
             matched.extend(&self.hiding(path));
         }
-        if key.agent == Agent::Antigravity && valid_id(&key.id) {
-            for path in antigravity::local_paths(&self.antigravity, &key.id) {
-                matched.extend(&self.hiding(&path));
+        let source = dependencies.first();
+        if let Some(path) = source.filter(|path| self.within(path, self.archive.as_ref())) {
+            matched.extend(&self.archive_companions(path));
+        }
+        if key.agent == Agent::Antigravity {
+            matched.extend(&self.listed_companions(&key.id));
+            if source.is_none_or(|path| self.within(path, self.antigravity.as_ref())) {
+                for path in self.antigravity_companions(&key.id) {
+                    matched.extend(&self.hiding(&path));
+                }
             }
         }
         if key.agent == Agent::Cursor && !self.exclusions.paths.is_empty() {
@@ -564,32 +642,23 @@ impl<'a> Guard<'a> {
             .fold(false, |hidden, path| self.hides(path) | hidden)
     }
 
-    pub(crate) fn hides_if_archived(&self, path: &Path, archive: Option<&Path>) -> bool {
-        !self.exclusions().is_empty()
-            && archive.is_some_and(|root| {
-                path.starts_with(root)
-                    || self.matcher.archive.as_ref().is_some_and(|archive| {
-                        self.matcher
-                            .with_resolved_parent(&self.matcher.cwd.join(path))
-                            .starts_with(archive)
-                    })
-            })
-            && self.hides_archive(path)
+    pub(crate) fn hides_if_archived(&self, path: &Path) -> bool {
+        self.matcher.within(path, self.matcher.archive.as_ref()) && self.hides_archive(path)
     }
 
-    // Archive format detection opens files before it knows which reader owns them.
+    pub(crate) fn in_antigravity_store(&self, path: &Path) -> bool {
+        self.matcher.within(path, self.matcher.antigravity.as_ref())
+    }
+
+    pub(crate) fn lists_companion(&self, id: &str) -> bool {
+        self.record(self.matcher.listed_companions(id))
+    }
+
     pub(crate) fn hides_archive(&self, path: &Path) -> bool {
         if self.exclusions().is_empty() {
             return false;
         }
-        let chat = path.with_extension("");
-        let id = antigravity::session_id_from_path(path);
-        self.hides(path)
-            | (valid_id(&id)
-                && self.hides_any(&antigravity::local_paths(&self.matcher.antigravity, &id)))
-            | self.hides(&path.with_extension("settings.json"))
-            | self.hides(&chat.join("meta.json"))
-            | self.hides_any(&sqlite::dependencies(&chat.join("store.db")))
+        self.hides(path) | self.record(self.matcher.archive_companions(path))
     }
 
     pub(crate) fn lists(&self, key: &SessionKey) -> bool {
