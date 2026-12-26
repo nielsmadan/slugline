@@ -127,8 +127,9 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn note(&mut self, code: UsageCode, line: Option<u64>) {
-        self.coverage.note(code, Some(self.path), line);
+    fn note(&mut self, code: UsageCode, line: Option<u64>, record_timestamp_ms: Option<Timestamp>) {
+        self.coverage
+            .note(code, Some(self.path), line, record_timestamp_ms);
     }
 
     fn identity(&mut self, id: Option<&str>, line: u64) {
@@ -141,34 +142,34 @@ impl Reader<'_> {
                 self.session_id.get_or_insert_with(|| id.to_owned());
             } else {
                 self.discard_file = true;
-                self.note(UsageCode::UnsupportedFormat, Some(line));
+                self.note(UsageCode::UnsupportedFormat, Some(line), None);
             }
         }
     }
 
     fn emit(&mut self, observation: Observation<'_>, envelope_time: &Value, line: u64) {
+        let record_timestamp_ms = timestamp(envelope_time, false);
         if observation.usage.is_null() {
-            self.note(UsageCode::MissingUsage, Some(line));
+            self.note(UsageCode::MissingUsage, Some(line), record_timestamp_ms);
             return;
         }
         let (counts, valid) = UsageCounts::parse(self.agent, observation.usage);
         let empty = counts == UsageCounts::default();
         if !valid || empty {
-            self.note(UsageCode::InvalidUsage, Some(line));
+            self.note(UsageCode::InvalidUsage, Some(line), record_timestamp_ms);
         }
         if empty {
             return;
         }
         let Some(id) = self.session_id.clone() else {
-            self.note(UsageCode::MissingSessionId, Some(line));
+            self.note(UsageCode::MissingSessionId, Some(line), record_timestamp_ms);
             return;
         };
         let timestamp_ms = timestamp(observation.timestamp, observation.numeric_time);
-        let record_timestamp_ms = timestamp(envelope_time, false);
         if timestamp_ms.is_none() && !observation.timestamp.is_null()
             || record_timestamp_ms.is_none() && !envelope_time.is_null()
         {
-            self.note(UsageCode::InvalidTimestamp, Some(line));
+            self.note(UsageCode::InvalidTimestamp, Some(line), record_timestamp_ms);
         }
         let cumulative = observation.field == UsageField::CodexTotalTokenUsage;
         self.facts.push(UsageFact {
@@ -219,7 +220,11 @@ impl Reader<'_> {
             _ => return,
         };
         if !has_tokens {
-            self.note(UsageCode::MissingUsage, Some(line));
+            self.note(
+                UsageCode::MissingUsage,
+                Some(line),
+                timestamp(&record["created_at"], false),
+            );
             return;
         }
         let step_id = record["step_index"].as_u64().map(|step| step.to_string());
@@ -253,7 +258,11 @@ impl Reader<'_> {
         }
         let message = &record["message"];
         if child && !self.claude_subagent && text(&record[key]).is_none() {
-            self.note(UsageCode::MissingSessionId, Some(line));
+            self.note(
+                UsageCode::MissingSessionId,
+                Some(line),
+                timestamp(&record["timestamp"], false),
+            );
             return;
         }
         self.emit(
@@ -323,7 +332,11 @@ impl Reader<'_> {
                     }
                 }
                 if !found {
-                    self.note(UsageCode::InvalidUsage, Some(line));
+                    self.note(
+                        UsageCode::InvalidUsage,
+                        Some(line),
+                        timestamp(&record["timestamp"], false),
+                    );
                 }
             }
             _ => (),
@@ -335,7 +348,7 @@ impl Reader<'_> {
         if kind == Some("session") {
             if !record["version"].is_null() && !matches!(record["version"].as_u64(), Some(1..=3)) {
                 self.discard_file = true;
-                self.note(UsageCode::UnsupportedFormat, Some(line));
+                self.note(UsageCode::UnsupportedFormat, Some(line), None);
                 return;
             }
             self.identity(text(&record["id"]), line);
@@ -409,11 +422,11 @@ impl Reader<'_> {
                 Ok(0) => break,
                 Ok(size) if size as u64 <= MAX_RECORD_BYTES && buffer.ends_with(b"\n") => (),
                 Ok(_) => {
-                    self.note(UsageCode::IncompleteRecord, Some(line));
+                    self.note(UsageCode::IncompleteRecord, Some(line), None);
                     break;
                 }
                 Err(_) => {
-                    self.note(UsageCode::SourceUnavailable, Some(line));
+                    self.note(UsageCode::SourceUnavailable, Some(line), None);
                     break;
                 }
             }
@@ -423,7 +436,7 @@ impl Reader<'_> {
             let record = match serde_json::from_slice::<Value>(&buffer) {
                 Ok(value) if value.is_object() => value,
                 _ => {
-                    self.note(UsageCode::MalformedRecord, Some(line));
+                    self.note(UsageCode::MalformedRecord, Some(line), None);
                     self.meta = Meta::default();
                     continue;
                 }
@@ -440,7 +453,7 @@ impl Reader<'_> {
             }
         }
         if self.session_id.is_none() {
-            self.note(UsageCode::MissingSessionId, None);
+            self.note(UsageCode::MissingSessionId, None, None);
         }
         self.facts
     }

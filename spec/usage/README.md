@@ -61,11 +61,17 @@ unsupported. These four agents report `UNSUPPORTED_HARNESS` without opening any 
 `complete` is true only when all requested sources have complete coverage for the supported scope.
 A coverage row with diagnostics is incomplete even if it yielded some facts. Unsupported sources,
 invalid counters, malformed or unfinished records, missing identity, unsafe paths and observed file
-changes are explicit. Diagnostics contain codes, paths and line numbers, never transcript text or
-raw parser errors. An assistant record with absent or null `usage` reports `MISSING_USAGE` and
-emits no fact. A present non-null value of the wrong shape, invalid bucket, or no recognized
-count reports `INVALID_USAGE`; valid counts in a partially malformed object are kept. Both
-codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
+changes are explicit. Diagnostics contain codes, paths, line numbers and an optional
+`record_timestamp_ms` (Unix milliseconds, with the same meaning as `UsageFact.record_timestamp_ms`),
+never transcript text or raw parser errors. `record_timestamp_ms` is set only when the gap is
+confined to that one record and the record's own timestamp parses; a consumer can read a timed
+diagnostic as affecting only that record. It is `None` everywhere else: source- or file-level
+diagnostics, malformed or incomplete records, diagnostics that discard the whole file (such as
+`UNSUPPORTED_FORMAT` from a second session ID or an unknown Pi version), and any other diagnostic
+whose effect reaches beyond the record. An assistant record with absent or null `usage` reports
+`MISSING_USAGE` and emits no fact. A present non-null value of the wrong shape, invalid bucket, or
+no recognized count reports `INVALID_USAGE`; valid counts in a partially malformed object are kept.
+Both codes make the source incomplete. A missing bucket in a recognized object is `None`, distinct
 from a native zero. Facts carry selected metadata, not titles, prompts, tool payloads, results,
 summaries, or prices.
 

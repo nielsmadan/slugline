@@ -925,3 +925,75 @@ fn a_root_and_a_listed_folder_on_either_side_of_the_data_volume_match() {
         assert_eq!(skipped(&result), [&spelled], "{}", listed.display());
     }
 }
+
+#[test]
+fn diagnostic_record_timestamps_match_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+
+    let claude_timed = root.join("claude/proj/11111111-1111-4111-8111-111111111111.jsonl");
+    fs::create_dir_all(claude_timed.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_timed,
+        concat!(
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"id\":\"m1\"}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"message\":{\"id\":\"m2\"}}\n",
+        ),
+    )
+    .unwrap();
+
+    let claude_discarded =
+        root.join("claude-discard/proj/22222222-2222-4222-8222-222222222222.jsonl");
+    fs::create_dir_all(claude_discarded.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_discarded,
+        concat!(
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"s2\",\"timestamp\":\"2026-12-21T00:01:00Z\",\"message\":{\"usage\":{\"input_tokens\":6}}}\n",
+        ),
+    )
+    .unwrap();
+
+    let pi_discarded = root.join(
+        "pi-discard/proj/2026-12-21T00-00-00.000Z_33333333-3333-4333-8333-333333333333.jsonl",
+    );
+    fs::create_dir_all(pi_discarded.parent().unwrap()).unwrap();
+    fs::write(
+        &pi_discarded,
+        "{\"type\":\"session\",\"version\":99,\"id\":\"p1\",\"timestamp\":\"2026-12-21T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    let result = super::read_usage(&[
+        source(Agent::Claude, &root, "claude", UsageAdmission::Exclusive),
+        source(
+            Agent::Claude,
+            &root,
+            "claude-discard",
+            UsageAdmission::Exclusive,
+        ),
+        source(Agent::Pi, &root, "pi-discard", UsageAdmission::Exclusive),
+    ]);
+    assert!(result.facts.is_empty());
+
+    let timed_diags = &result.coverage[0].diagnostics;
+    assert_eq!(timed_diags.len(), 2);
+    assert_eq!(timed_diags[0].code, UsageCode::MissingUsage);
+    assert_eq!(timed_diags[0].record_line, Some(1));
+    assert_eq!(timed_diags[0].record_timestamp_ms, Some(1_797_811_200_000));
+    assert_eq!(timed_diags[1].code, UsageCode::MissingUsage);
+    assert_eq!(timed_diags[1].record_line, Some(2));
+    assert_eq!(timed_diags[1].record_timestamp_ms, None);
+
+    let claude_discard_diags = &result.coverage[1].diagnostics;
+    assert_eq!(claude_discard_diags.len(), 1);
+    assert_eq!(claude_discard_diags[0].code, UsageCode::UnsupportedFormat);
+    assert_eq!(claude_discard_diags[0].record_line, Some(2));
+    assert_eq!(claude_discard_diags[0].record_timestamp_ms, None);
+
+    let pi_discard_diags = &result.coverage[2].diagnostics;
+    assert_eq!(pi_discard_diags.len(), 1);
+    assert_eq!(pi_discard_diags[0].code, UsageCode::UnsupportedFormat);
+    assert_eq!(pi_discard_diags[0].record_line, Some(1));
+    assert_eq!(pi_discard_diags[0].record_timestamp_ms, None);
+}

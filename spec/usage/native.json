@@ -84,20 +84,20 @@
       {"native_field":"pi_compaction_usage","timestamp_ms":null,"model":null,"provider":null,"counts":{"input_tokens":null,"output_tokens":2,"total_tokens":null}}
     ],
     "coverage": [
-      {"agent":"antigravity","root":"{home}/antigravity","complete":false,"diagnostics":[{"code":"missing_usage","record_line":3}]},
-      {"agent":"claude","root":"{home}/claude","complete":false,"diagnostics":[{"code":"missing_usage","record_line":4},{"code":"missing_usage","record_line":5},{"code":"invalid_usage","record_line":6}]},
+      {"agent":"antigravity","root":"{home}/antigravity","complete":false,"diagnostics":[{"code":"missing_usage","record_line":3,"record_timestamp_ms":1797811200000}]},
+      {"agent":"claude","root":"{home}/claude","complete":false,"diagnostics":[{"code":"missing_usage","record_line":4,"record_timestamp_ms":null},{"code":"missing_usage","record_line":5,"record_timestamp_ms":null},{"code":"invalid_usage","record_line":6,"record_timestamp_ms":null}]},
       {"agent":"codex","root":"{home}/codex","complete":true,"diagnostics":[]},
-      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":8},{"code":"malformed_record","record_line":9},{"code":"incomplete_record","record_line":2}]},
-      {"agent":"opencode","complete":false,"diagnostics":[{"code":"unsupported_harness","source":null,"record_line":null}]}
+      {"agent":"pi","root":"{home}/pi","complete":false,"diagnostics":[{"code":"invalid_usage","record_line":8,"record_timestamp_ms":null},{"code":"malformed_record","record_line":9,"record_timestamp_ms":null},{"code":"incomplete_record","record_line":2,"record_timestamp_ms":null}]},
+      {"agent":"opencode","complete":false,"diagnostics":[{"code":"unsupported_harness","source":null,"record_line":null,"record_timestamp_ms":null}]}
     ]
   },
   "expect_refused": {
     "complete": false,
     "facts": [],
     "coverage": [
-      {"agent":"claude","root":"{home}/claude","complete":false,"diagnostics":[{"code":"conflicting_admission","source":null,"record_line":null}]},
-      {"agent":"claude","complete":false,"diagnostics":[{"code":"mixed_or_unknown","source":null,"record_line":null}]},
-      {"agent":"codex","complete":false,"diagnostics":[{"code":"excluded","source":null,"record_line":null}]}
+      {"agent":"claude","root":"{home}/claude","complete":false,"diagnostics":[{"code":"conflicting_admission","source":null,"record_line":null,"record_timestamp_ms":null}]},
+      {"agent":"claude","complete":false,"diagnostics":[{"code":"mixed_or_unknown","source":null,"record_line":null,"record_timestamp_ms":null}]},
+      {"agent":"codex","complete":false,"diagnostics":[{"code":"excluded","source":null,"record_line":null,"record_timestamp_ms":null}]}
     ]
   }
 }
