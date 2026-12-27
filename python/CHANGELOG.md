@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 - 2026-12-27
+
+### Features
+
+- Match a saved path against the exclusion list (#17)
+
+### Fixes
+
+- Read transcripts with plain messages faster (#18)
+- Reuse cached sessions while other session IDs are excluded (#19)
+- Keep usage from growing session files (#20)
+- Include Claude workflow agents in usage reads
+- Recover Antigravity conversation ancestry (#22)
+
 ## 0.4.0 - 2026-12-26
 
 ### Features
