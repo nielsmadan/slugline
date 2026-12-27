@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Coverage diagnostics: missing stores, a malformed transcript that discovery accepts but parsing reports, malformed Droid settings, an OpenCode 1.x store and a legacy Cursor text transcript, and tail reads of an old transcript with a torn final line.",
+  "description": "Coverage diagnostics: absent stores, a malformed transcript that discovery accepts but parsing reports, malformed Droid settings, an OpenCode 1.x store and a legacy Cursor text transcript, and tail reads of an old transcript with a torn final line.",
   "now_ms": 1786360200000,
   "mtime_ms": 1786356600000,
   "files": {
@@ -19,7 +19,7 @@
   },
   "cases": [
     {
-      "name": "discovery reports every missing or unsupported store",
+      "name": "discovery reports unsupported stores and counts absent stores as empty",
       "op": "discover",
       "expect": {
         "sessions": [
@@ -40,52 +40,26 @@
         ],
         "diagnostics": [
           {
-            "agent": "antigravity",
-            "source": "{home}/.gemini/antigravity-cli/brain",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
-          },
-          {
-            "agent": "codex",
-            "source": "{home}/.codex/sessions",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
-          },
-          {
-            "agent": "cursor",
-            "source": "{home}/.cursor/chats",
-            "code": "metadata_unavailable",
-            "message": "Cursor chat metadata could not be enumerated"
-          },
-          {
             "agent": "cursor",
             "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/legacy/legacy.txt",
             "code": "unsupported_transcript",
             "message": "Legacy Cursor text transcripts are unsupported"
           },
           {
-            "agent": "devin",
-            "source": "{home}/.local/share/devin/cli/sessions.db",
-            "code": "source_unavailable",
-            "message": "Devin sessions database could not be read consistently or has an unsupported schema"
-          },
-          {
             "agent": "opencode",
             "source": "{home}/.local/share/opencode/opencode.db",
             "code": "unsupported_legacy_store",
             "message": "OpenCode 1.x storage is unsupported; start OpenCode 2 once to migrate it"
-          },
-          {
-            "agent": "pi",
-            "source": "{home}/.pi/agent/sessions",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
           }
         ],
         "advisories": [],
         "complete_agents": [
+          "antigravity",
           "claude",
-          "droid"
+          "codex",
+          "devin",
+          "droid",
+          "pi"
         ]
       }
     },
@@ -130,46 +104,16 @@
         ],
         "diagnostics": [
           {
-            "agent": "antigravity",
-            "source": "{home}/.gemini/antigravity-cli/brain",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
-          },
-          {
-            "agent": "codex",
-            "source": "{home}/.codex/sessions",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
-          },
-          {
-            "agent": "cursor",
-            "source": "{home}/.cursor/chats",
-            "code": "metadata_unavailable",
-            "message": "Cursor chat metadata could not be enumerated"
-          },
-          {
             "agent": "cursor",
             "source": "{home}/.cursor/projects/fixture-project/agent-transcripts/legacy/legacy.txt",
             "code": "unsupported_transcript",
             "message": "Legacy Cursor text transcripts are unsupported"
           },
           {
-            "agent": "devin",
-            "source": "{home}/.local/share/devin/cli/sessions.db",
-            "code": "source_unavailable",
-            "message": "Devin sessions database could not be read consistently or has an unsupported schema"
-          },
-          {
             "agent": "opencode",
             "source": "{home}/.local/share/opencode/opencode.db",
             "code": "unsupported_legacy_store",
             "message": "OpenCode 1.x storage is unsupported; start OpenCode 2 once to migrate it"
-          },
-          {
-            "agent": "pi",
-            "source": "{home}/.pi/agent/sessions",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
           },
           {
             "agent": "claude",
@@ -185,7 +129,12 @@
           }
         ],
         "advisories": [],
-        "complete_agents": []
+        "complete_agents": [
+          "antigravity",
+          "codex",
+          "devin",
+          "pi"
+        ]
       }
     },
     {
@@ -252,21 +201,14 @@
       }
     },
     {
-      "name": "a missing session is not authoritative when discovery is incomplete",
+      "name": "a missing session is authoritative when its store is absent",
       "op": "read_session",
       "key": "codex:absent",
       "expect": {
         "transcript": null,
-        "diagnostics": [
-          {
-            "agent": "codex",
-            "source": "{home}/.codex/sessions",
-            "code": "source_unavailable",
-            "message": "Required session store could not be enumerated"
-          }
-        ],
+        "diagnostics": [],
         "advisories": [],
-        "complete": false
+        "complete": true
       }
     },
     {

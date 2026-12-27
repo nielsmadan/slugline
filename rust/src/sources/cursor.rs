@@ -199,10 +199,16 @@ fn walk(root: &Path, guard: &Guard<'_>, found: &mut Walked) -> Result<()> {
     if guard.hides(root) {
         return Ok(());
     }
-    let meta = fs::symlink_metadata(root).map_err(|source| Error::Io {
-        path: root.into(),
-        source,
-    })?;
+    let meta = match fs::symlink_metadata(root.components().as_path()) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(Error::Io {
+                path: root.into(),
+                source,
+            });
+        }
+    };
     if !meta.is_dir() {
         return Err(Error::InvalidArgument(
             "Cursor root is not a regular directory".into(),
@@ -538,9 +544,6 @@ impl Source for Cursor {
         let metadata = chats.metadata();
         let mut archived = Walked::default();
         if let Some(archive) = &self.bound.roots.archive
-            && !guard.hides(archive)
-            && !fs::symlink_metadata(archive)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             && walk(archive, &guard, &mut archived).is_err()
         {
             diagnostics.push(diagnostic(

@@ -480,14 +480,14 @@ fn pi_renames_and_nested_subagent_sessions_are_included() {
 }
 
 #[test]
-fn missing_required_store_is_incomplete_and_symlinks_are_not_followed() {
+fn missing_store_is_complete_and_symlinks_are_not_followed() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let source = source_for(&ctx, Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
-    assert_eq!(d.diagnostics[0].code, "source_unavailable");
-    assert!(d.complete_agents.is_empty());
+    assert_eq!(d.diagnostics, []);
+    assert_eq!(d.complete_agents, [Agent::Pi].into());
     fs::create_dir_all(&ctx.roots.pi_sessions).unwrap();
     let outside = dir.path().join("outside");
     write(&outside.join("session.jsonl"), &fixture(Agent::Pi));

@@ -29,6 +29,8 @@ Slimetrail still ships its own session readers pending migration to Slugline.
 Build a `DiscoveryContext` from `resolve_roots(home, env)` and the current time, then call:
 
 - `discover` / `discover_agent`: the sessions found, with diagnostics and `complete_agents`.
+  An absent store contributes no sessions or diagnostic. An unreadable or invalid store makes its
+  agent incomplete.
 - `list_sessions`: every session's metadata, sorted by key. A session that cannot be read
   completely removes its agent from `complete_agents`.
 - `find_session` / `read_session`: one session by `agent:id`, discovering only that agent. A missing

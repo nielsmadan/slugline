@@ -362,6 +362,9 @@ fn discovery(
     target: Option<&str>,
 ) -> Result<Vec<RawSession>> {
     let path = &ctx.roots.devin_sessions_db;
+    if sqlite::regular(path.components().as_path())?.is_none() {
+        return Ok(Vec::new());
+    }
     let dependencies = sqlite::dependencies(path);
     let (snapshot, _) = sqlite::guarded_snapshot(path, staging, guard)?;
     let connection = sqlite::open(&snapshot)?;

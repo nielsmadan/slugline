@@ -2,14 +2,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use slugline::{
     Agent, DiscoveryContext, EntryOrigin, Error, SessionKey, TAIL_CHECK_BYTES, TailCursor,
-    TitleOrigin, discover, discover_agent, find_session, list_sessions, read_from_offset, read_raw,
-    read_session, resolve_roots,
+    TitleOrigin, discover, discover_agent, find_session, list_sessions, locate_session,
+    read_from_offset, read_raw, read_session, resolve_roots,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -105,31 +105,152 @@ fn codes(diagnostics: &[slugline::Diagnostic]) -> Vec<(Option<Agent>, &str)> {
 }
 
 #[test]
-fn discover_merges_agents_and_reports_missing_stores() {
+fn missing_stores_are_empty_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for ctx in [&ctx, &ctx.clone().with_indexing()] {
+        let list = list_sessions(ctx).unwrap();
+        assert_eq!(list.complete_agents, Agent::ALL.into());
+        assert_eq!(list.sessions, []);
+        assert_eq!(list.diagnostics, []);
+        for agent in Agent::ALL {
+            let found = discover_agent(ctx, agent).unwrap();
+            assert_eq!(found.complete_agents, [agent].into());
+            assert!(found.sessions.is_empty());
+            assert_eq!(found.diagnostics, []);
+            let located = locate_session(ctx, &key(agent, "absent")).unwrap();
+            assert!(located.complete, "{agent}: {:?}", located.diagnostics);
+            assert!(located.raw.is_none());
+            assert_eq!(located.diagnostics, []);
+        }
+    }
+}
+
+#[test]
+fn invalid_or_unreadable_stores_are_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let roots = &ctx.roots;
+    for (agent, path, database) in [
+        (Agent::Antigravity, &roots.antigravity_data, false),
+        (Agent::Claude, &roots.claude_projects, false),
+        (Agent::Codex, &roots.codex_sessions, false),
+        (Agent::Cursor, &roots.cursor_projects, false),
+        (Agent::Devin, &roots.devin_sessions_db, true),
+        (Agent::Droid, &roots.droid_sessions, false),
+        (Agent::Opencode, &roots.opencode_db, true),
+        (Agent::Pi, &roots.pi_sessions, false),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let check = || {
+            let expected = [(Some(agent), "source_unavailable")];
+            let found = discover_agent(&ctx, agent).unwrap();
+            assert!(found.complete_agents.is_empty(), "{agent}");
+            assert!(codes(&found.diagnostics).starts_with(&expected));
+            let located = locate_session(&ctx, &key(agent, "absent")).unwrap();
+            assert!(!located.complete, "{agent}");
+            assert!(codes(&located.diagnostics).starts_with(&expected));
+            let list = list_sessions(&ctx).unwrap();
+            assert!(!list.complete_agents.contains(&agent), "{agent}");
+            assert_eq!(list.diagnostics, found.diagnostics);
+        };
+        symlink(dir.path().join("absent"), path).unwrap();
+        check();
+        fs::remove_file(path).unwrap();
+        if database {
+            fs::create_dir(path).unwrap();
+            check();
+            fs::remove_dir(path).unwrap();
+            fs::write(path, "").unwrap();
+        } else {
+            fs::write(path, "").unwrap();
+            check();
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        check();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        if database {
+            fs::remove_file(path).unwrap();
+        } else {
+            fs::remove_dir(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn trailing_components_do_not_hide_dangling_store_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let pi = &ctx.roots.pi_sessions;
+    let opencode = &ctx.roots.opencode_db;
+    for path in [pi, opencode] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(dir.path().join("absent"), path).unwrap();
+    }
+    for suffix in ["", "."] {
+        let mut ctx = ctx.clone();
+        ctx.roots.pi_sessions = pi.join(suffix);
+        ctx.roots.opencode_db = opencode.join(suffix);
+        for agent in [Agent::Pi, Agent::Opencode] {
+            let found = discover_agent(&ctx, agent).unwrap();
+            assert_eq!(
+                codes(&found.diagnostics),
+                [(Some(agent), "source_unavailable")]
+            );
+            assert!(found.complete_agents.is_empty());
+        }
+    }
+}
+
+#[test]
+fn stores_are_checked_independently_and_respect_exclusions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let live = codex(&ctx, "x1");
+    let archive_root = &ctx.roots.codex_archived_sessions;
+    fs::create_dir(archive_root).unwrap();
+    let archived = archive_root.join(live.file_name().unwrap());
+    fs::rename(live, &archived).unwrap();
+    fs::remove_dir_all(&ctx.roots.codex_sessions).unwrap();
+
+    let check_archive = |ctx: &DiscoveryContext| {
+        let found = discover_agent(ctx, Agent::Codex).unwrap();
+        assert_eq!(found.complete_agents, [Agent::Codex].into());
+        assert_eq!(found.diagnostics, []);
+        assert_eq!(found.sessions[0].source, archived.to_string_lossy());
+        let list = list_sessions(ctx).unwrap();
+        assert!(list.sessions[0].archived);
+    };
+    check_archive(&ctx);
+
+    fs::write(&ctx.roots.codex_sessions, "").unwrap();
+    let found = discover_agent(&ctx, Agent::Codex).unwrap();
+    assert_eq!(found.sessions[0].source, archived.to_string_lossy());
+    assert_eq!(
+        codes(&found.diagnostics),
+        [(Some(Agent::Codex), "source_unavailable")]
+    );
+    let exclusions =
+        slugline::Exclusions::new(BTreeSet::new(), [ctx.roots.codex_sessions.clone()]).unwrap();
+    check_archive(&ctx.with_exclusions(exclusions));
+}
+
+#[test]
+fn discover_merges_agents_with_missing_stores() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     claude(&ctx, "c1", &[claude_record("c1", "u1", "user", "Hi")]);
     pi(&ctx, "p1");
     let all = discover(&ctx).unwrap();
-    assert_eq!(all.complete_agents, [Agent::Claude, Agent::Pi].into());
+    assert_eq!(all.complete_agents, Agent::ALL.into());
     let keys: BTreeSet<_> = all.sessions.iter().map(|raw| raw.key.clone()).collect();
     assert_eq!(
         keys,
         [key(Agent::Claude, "c1"), key(Agent::Pi, "p1")].into()
     );
-    let failing: BTreeSet<_> = all.diagnostics.iter().filter_map(|d| d.agent).collect();
-    assert_eq!(
-        failing,
-        [
-            Agent::Antigravity,
-            Agent::Codex,
-            Agent::Cursor,
-            Agent::Devin,
-            Agent::Droid,
-            Agent::Opencode
-        ]
-        .into()
-    );
+    assert_eq!(all.diagnostics, []);
     let one = discover_agent(&ctx, Agent::Pi).unwrap();
     assert_eq!(one.complete_agents, [Agent::Pi].into());
     assert_eq!(one.sessions.len(), 1);
@@ -146,10 +267,7 @@ fn list_sessions_parses_every_agent_and_sorts_by_key() {
     codex(&ctx, "x1");
     let list = list_sessions(&ctx).unwrap();
     assert_eq!(list.schema_version, slugline::SCHEMA_VERSION);
-    assert_eq!(
-        list.complete_agents,
-        [Agent::Claude, Agent::Codex, Agent::Pi].into()
-    );
+    assert_eq!(list.complete_agents, Agent::ALL.into());
     assert_eq!(
         list.sessions
             .iter()
@@ -162,11 +280,7 @@ fn list_sessions_parses_every_agent_and_sorts_by_key() {
             ("pi:p1".to_owned(), "Pi prompt"),
         ]
     );
-    assert!(
-        list.diagnostics
-            .iter()
-            .all(|d| !matches!(d.agent, Some(Agent::Claude | Agent::Codex | Agent::Pi)))
-    );
+    assert_eq!(list.diagnostics, []);
 }
 
 #[test]

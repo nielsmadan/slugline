@@ -110,7 +110,7 @@ fn malformed_records(path: &Path, message: &str) -> Diagnostic {
 }
 
 fn check_regular_dir(path: &Path) -> std::result::Result<bool, Diagnostic> {
-    match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(path.components().as_path()) {
         Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => Err(unavailable(
             path,
@@ -896,7 +896,7 @@ fn discover_archived(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut archived_files = Vec::new();
-    let failed = match fs::symlink_metadata(archive) {
+    let failed = match fs::symlink_metadata(archive.components().as_path()) {
         Ok(meta) if meta.is_dir() => walk_archive(policy, archive, &mut archived_files).is_err(),
         Ok(_) => true,
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,

@@ -351,6 +351,7 @@ enum Inventory {
         migration_pending: bool,
     },
     Legacy,
+    Empty,
 }
 
 fn migration_pending(
@@ -406,6 +407,20 @@ fn inventory(
     target: Option<&str>,
 ) -> Result<Inventory> {
     let path = &ctx.roots.opencode_db;
+    if sqlite::regular(path.components().as_path())?.is_none() {
+        let legacy = &ctx.roots.opencode_legacy_storage;
+        if guard.hides(legacy) {
+            return Ok(Inventory::Empty);
+        }
+        return match std::fs::symlink_metadata(legacy.components().as_path()) {
+            Ok(metadata) if metadata.is_dir() => Ok(Inventory::Legacy),
+            Ok(_) => Err(crate::Error::InvalidArgument(
+                "OpenCode legacy store is not a regular directory".into(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Inventory::Empty),
+            Err(e) => Err(super::value::io(legacy, e)),
+        };
+    }
     let dependencies = sqlite::dependencies(path);
     let (snapshot, _) = sqlite::guarded_snapshot(path, staging, guard)?;
     let connection = sqlite::open(&snapshot)?;
@@ -761,37 +776,19 @@ impl Source for Opencode {
                     )],
                     ..Discovery::default()
                 },
-                Err(crate::Error::Excluded(_)) => Discovery {
+                Ok(Inventory::Empty) | Err(crate::Error::Excluded(_)) => Discovery {
                     complete_agents: BTreeSet::from([Agent::Opencode]),
                     ..Discovery::default()
                 },
-                Err(_)
-                    if !ctx.roots.opencode_db.exists()
-                        && guard.hides(&ctx.roots.opencode_legacy_storage) =>
-                {
-                    Discovery {
-                        complete_agents: BTreeSet::from([Agent::Opencode]),
-                        ..Discovery::default()
-                    }
-                }
-                Err(_) => {
-                    let (code, message) = if !ctx.roots.opencode_db.exists()
-                        && ctx.roots.opencode_legacy_storage.exists()
-                    {
-                        ("unsupported_legacy_store", LEGACY_MESSAGE)
-                    } else {
-                        ("source_unavailable", UNAVAILABLE_MESSAGE)
-                    };
-                    Discovery {
-                        diagnostics: vec![diagnostic(
-                            Agent::Opencode,
-                            &ctx.roots.opencode_db,
-                            code,
-                            message,
-                        )],
-                        ..Discovery::default()
-                    }
-                }
+                Err(_) => Discovery {
+                    diagnostics: vec![diagnostic(
+                        Agent::Opencode,
+                        &ctx.roots.opencode_db,
+                        "source_unavailable",
+                        UNAVAILABLE_MESSAGE,
+                    )],
+                    ..Discovery::default()
+                },
             }
         };
         Ok(super::Inventory {
