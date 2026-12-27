@@ -175,6 +175,16 @@ Every case has a unique `name` and an `op`:
 | `read_session` | `key` (`agent:id`) | The `SessionRead`: `{transcript, diagnostics, advisories, complete}`; `transcript` is `null` when the session was not found, else `{schema_version, session, entries, diagnostics, complete, recheck, next_offset}`. |
 | `tail_read` | `agent`, `path`, `steps` | Each step's `TailRead`: `{schema_version, session, entries, next_cursor, file_identity, diagnostics, complete, recheck}`. |
 
+During discovery, listing and lookup, a not-found error for a transcript store root or store
+database means that store contributes no sessions or diagnostic. This applies independently to
+live stores and archives. A store path that is a dangling symlink or has the wrong type, and
+other errors accessing or enumerating a store, still produce a diagnostic. The same applies
+to failures accessing required transcripts or metadata below an existing store. If an agent's
+stores are all absent, it appears in `complete_agents` and a lookup returns no session with
+`complete: true`. Any other visible store for the agent can still supply sessions or diagnostics.
+A visible OpenCode legacy store still produces `unsupported_legacy_store` when the current
+database is absent.
+
 `list_sessions` parses every discovered session; a session that fails to parse, parses incompletely
 or reports `recheck` removes its agent from `complete_agents` and adds a diagnostic (`code`
 `source_unavailable` or `session_changing` for those without their own). `read_session` discovers

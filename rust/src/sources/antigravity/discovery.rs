@@ -1058,24 +1058,16 @@ impl<'a> Policy<'a> {
         }
         let mut chosen = BTreeMap::new();
         if live && !self.guard.hides(self.root) {
-            if self.root.as_os_str().is_empty() || !check_regular_dir(self.root).unwrap_or_default()
-            {
-                if self.strict {
-                    discovery.diagnostics.push(unavailable(
-                        self.root,
-                        "Antigravity store is missing or unreadable",
-                    ));
-                } else if self.root.as_os_str().is_empty() {
-                    discovery
-                        .diagnostics
-                        .push(unavailable(self.root, STORE_ENUMERATION));
-                } else {
-                    discovery
-                        .diagnostics
-                        .push(unavailable(&self.root.join("brain"), STORE_ENUMERATION));
-                }
+            if self.root.as_os_str().is_empty() {
+                discovery
+                    .diagnostics
+                    .push(unavailable(self.root, STORE_ENUMERATION));
             } else {
-                self.live(lookup, &mut discovery, &mut chosen)?;
+                match check_regular_dir(self.root) {
+                    Ok(true) => self.live(lookup, &mut discovery, &mut chosen)?,
+                    Ok(false) => {}
+                    Err(diag) => discovery.diagnostics.push(diag),
+                }
             }
         }
         if let Some(archive) = self.archive

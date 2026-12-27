@@ -78,7 +78,11 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool, guard: &Guard<'_>) -> 
     if guard.hides(root) {
         return Ok(());
     }
-    let metadata = fs::symlink_metadata(root).map_err(|e| io(root, e))?;
+    let metadata = match fs::symlink_metadata(root.components().as_path()) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(root, e)),
+    };
     if metadata.file_type().is_symlink() {
         return Err(Error::InvalidArgument("source root is a symlink".into()));
     }
@@ -415,15 +419,7 @@ impl FileReader {
                 .push(self.unavailable(root, "Required session store could not be enumerated"));
         }
         for archive in &self.archives {
-            if guard.hides(archive) {
-                continue;
-            }
-            let failed = match fs::symlink_metadata(archive) {
-                Ok(metadata) if metadata.is_dir() => walk(archive, &mut files, zst, guard).is_err(),
-                Ok(_) => true,
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            };
-            if failed {
+            if walk(archive, &mut files, zst, guard).is_err() {
                 diagnostics.push(self.unavailable(archive, "Archive could not be enumerated"));
             }
         }
