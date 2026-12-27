@@ -190,7 +190,11 @@ impl List {
 }
 
 impl Exclusions {
-    fn covers_name(&self, name: &str) -> bool {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.paths.is_empty()
+    }
+
+    pub(super) fn covers_name(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
         self.ids.iter().any(|id| name.contains(id))
     }

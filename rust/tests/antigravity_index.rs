@@ -1,11 +1,11 @@
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use slugline::{
-    Agent, DiscoveryContext, Error, Exclusions, SessionKey, TailCursor, read_from_offset,
-    read_from_offset_in, read_raw, resolve_roots,
+    Agent, DiscoveryContext, Error, Exclusions, SessionKey, TailCursor, list_sessions,
+    locate_session, read_from_offset, read_from_offset_in, read_raw, read_session, resolve_roots,
     sources::{
-        AppendObserver, AppendState, Discovery, ParseOptions, ParsedSession, PrefixCheck,
-        RawSession, Source, source_for,
+        AppendObserver, AppendState, Discovery, DiscoveryLookup, KnownSource, ParseOptions,
+        ParsedSession, PrefixCheck, RawSession, Source, source_for, source_for_in,
     },
 };
 use std::{
@@ -74,10 +74,441 @@ fn native(root: &Path, id: &str) {
         .unwrap();
 }
 
+fn trajectory(root: &Path, id: &str, data: &[u8]) {
+    native(root, id);
+    let db = Connection::open(root.join("conversations").join(format!("{id}.db"))).unwrap();
+    db.execute_batch("CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES ('other', X'80'), ('main', ?1)",
+        [data],
+    )
+    .unwrap();
+}
+
+fn native_context(home: &Path) -> DiscoveryContext {
+    let ctx = DiscoveryContext::new(resolve_roots(home, &BTreeMap::new()).unwrap(), 0);
+    fs::create_dir_all(ctx.roots.antigravity_data.join("brain")).unwrap();
+    ctx
+}
+
 fn parse(source: &dyn Source, raw: &RawSession) -> ParsedSession {
     source
         .parse(raw, &ParseOptions::default(), None, &mut |_| Ok(()))
         .unwrap()
+}
+
+#[test]
+fn native_parent_fills_the_index_gap_in_every_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    trajectory(root, "top", b"\x2a\x03top\x32\x03top");
+    trajectory(root, "middle", b"\x2a\x03top\x32\x03top");
+    trajectory(root, "leaf", b"\x2a\x03top\x32\x06middle");
+    trajectory(root, "indexed", b"\x2a\x03top\x32\x06middle");
+    Connection::open(root.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT, workspace_uris TEXT);
+             INSERT INTO conversation_summaries VALUES
+                ('top', '', NULL), ('middle', NULL, NULL),
+                ('leaf', '', '[\"file:///project\"]'), ('indexed', 'top', NULL);",
+        )
+        .unwrap();
+    for ctx in [ctx.clone(), ctx.with_indexing()] {
+        let reader = source_for(&ctx, AGENT).unwrap();
+        let found = reader.discover(&ctx).unwrap();
+        let listed = list_sessions(&ctx).unwrap();
+        for (id, parent) in [
+            ("top", None),
+            ("middle", Some(key("top"))),
+            ("leaf", Some(key("middle"))),
+            ("indexed", Some(key("top"))),
+        ] {
+            let raw = find(&found, id);
+            let located = locate_session(&ctx, &key(id)).unwrap().raw.unwrap();
+            assert_eq!(raw.fingerprint, located.fingerprint);
+            let parsed = parse(reader.as_ref(), raw);
+            assert!(parsed.complete);
+            assert_eq!(parsed.session.parent, parent);
+            let direct = read_raw(&ctx, &located).unwrap();
+            assert_eq!(direct.session, parsed.session);
+            assert_eq!(direct.entries[0].automated, parent.is_some());
+            assert!(listed.sessions.contains(&parsed.session));
+            assert_eq!(
+                read_session(&ctx, &key(id))
+                    .unwrap()
+                    .transcript
+                    .unwrap()
+                    .session,
+                parsed.session
+            );
+        }
+    }
+}
+
+#[test]
+fn a_listed_ancestor_hides_blob_descendants_before_emission() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "top");
+    trajectory(root, "middle", b"\x2a\x03top\x32\x03top");
+    trajectory(root, "leaf", b"\x32\x06middle");
+    trajectory(root, "orphan", b"\x2a\x03top\x32\x07missing");
+    trajectory(root, "sibling", b"\x32\x03top");
+    native(root, "visible");
+    Connection::open(root.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT);
+             INSERT INTO conversation_summaries VALUES ('top'), ('middle'), ('leaf'), ('orphan'), ('sibling'), ('visible');",
+        )
+        .unwrap();
+    let export = root.join("brain/leaf/.system_generated/logs/transcript.jsonl");
+    write(&export, STEP);
+    write(
+        &ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join("antigravity/leaf.jsonl"),
+        STEP,
+    );
+    for ctx in [ctx.clone(), ctx.with_indexing()] {
+        let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+        for (ancestor, ids) in [
+            ("top", &["leaf", "middle", "orphan", "sibling"][..]),
+            ("middle", &["leaf"][..]),
+        ] {
+            let guarded = ctx
+                .clone()
+                .with_exclusions(Exclusions::new(BTreeSet::from([key(ancestor)]), []).unwrap());
+            let reader = source_for(&guarded, AGENT).unwrap();
+            let inventory = reader.inventory(&guarded, None, None).unwrap();
+            assert_eq!(&inventory.matches.entries, guarded.exclusions());
+            assert!(inventory.matches.left_out);
+            assert_eq!(inventory.discovery.diagnostics, []);
+            assert_eq!(find(&inventory.discovery, "visible").key, key("visible"));
+            for id in ids {
+                assert!(
+                    inventory
+                        .discovery
+                        .sessions
+                        .iter()
+                        .all(|raw| raw.key != key(id))
+                );
+                let located = locate_session(&guarded, &key(id)).unwrap();
+                assert!(located.complete);
+                assert!(located.raw.is_none());
+                assert_eq!(located.advisories[0].code, "sessions_excluded");
+                assert!(
+                    read_session(&guarded, &key(id))
+                        .unwrap()
+                        .transcript
+                        .is_none()
+                );
+                let raw = find(&found, id);
+                assert!(reader.drifted(raw));
+                assert!(matches!(
+                    reader.parse(raw, &ParseOptions::default(), None, &mut |_| panic!(
+                        "excluded entry"
+                    )),
+                    Err(Error::Excluded(_))
+                ));
+            }
+            assert!(matches!(
+                read_from_offset_in(&guarded, AGENT, &export, &TailCursor::default(), None),
+                Err(Error::Excluded(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn an_export_can_inherit_a_parent_from_a_database_without_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    write(&log(root), STEP);
+    trajectory(root, "child", b"\x32\x06parent");
+    Connection::open(root.join("conversations/child.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE steps")
+        .unwrap();
+    let read = child_transcript(&ctx);
+    assert_eq!(read.session.parent, Some(key("parent")));
+    assert!(read.entries[0].automated);
+    assert_eq!(read.entries[0].text, "visible prompt");
+    assert_eq!(read.diagnostics[0].code, "source_unavailable");
+}
+
+#[test]
+fn invalid_native_ids_and_bad_metadata_have_distinct_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    trajectory(root, "self", b"\x2a\x04self\x32\x04self");
+    trajectory(root, "empty", b"\x2a\x00\x32\x00");
+    trajectory(root, "invalid", b"\x2a\x03../\x32\x03a/b");
+    trajectory(root, "broken", b"\x32\x06short");
+    let reader = source_for(&ctx, AGENT).unwrap();
+    let found = reader.discover(&ctx).unwrap();
+    for id in ["self", "empty", "invalid"] {
+        let parsed = read_raw(&ctx, find(&found, id)).unwrap();
+        assert!(parsed.complete);
+        assert_eq!(parsed.session.parent, None);
+        assert!(!parsed.entries[0].automated);
+    }
+    let raw = find(&found, "broken");
+    let parsed = read_raw(&ctx, raw).unwrap();
+    assert_eq!(parsed.entries[0].text, "native prompt");
+    assert_eq!(parsed.session.parent, None);
+    assert_eq!(parsed.diagnostics[0].code, "malformed_metadata");
+    assert!(!parsed.complete);
+    let guarded = ctx.with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    let reader = source_for(&guarded, AGENT).unwrap();
+    let found = reader.discover(&guarded).unwrap();
+    assert!(!found.complete_agents.contains(&AGENT));
+    assert_eq!(found.diagnostics[0].code, "malformed_metadata");
+    let parsed = read_raw(&guarded, raw).unwrap();
+    assert!(!parsed.complete);
+    assert_eq!(parsed.entries, []);
+}
+
+#[test]
+fn cached_discovery_rechecks_changed_ancestors_even_with_known_children() {
+    struct Known(BTreeMap<String, KnownSource>);
+    impl DiscoveryLookup for Known {
+        fn known(&self, source: &str) -> Option<KnownSource> {
+            self.0.get(source).cloned()
+        }
+    }
+
+    for indexing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = native_context(dir.path())
+            .with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+        let ctx = if indexing { ctx.with_indexing() } else { ctx };
+        let root = &ctx.roots.antigravity_data;
+        trajectory(root, "middle", b"");
+        trajectory(root, "leaf", b"\x32\x06middle");
+        let index = Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('leaf', NULL), ('middle', NULL);",
+            )
+            .unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let reader = source_for_in(&ctx, AGENT, &staging).unwrap();
+        let first = reader.discover(&ctx).unwrap();
+        let lookup = Known(
+            first
+                .sessions
+                .iter()
+                .map(|raw| {
+                    (
+                        raw.source.clone(),
+                        KnownSource {
+                            key: raw.key.clone(),
+                            dependencies: raw.dependencies.clone(),
+                            fingerprint: raw.fingerprint.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let expected = find(&first, "leaf").fingerprint.clone();
+        drop(first);
+        fs::remove_dir(&staging).unwrap();
+        let repeated = reader.discover_with(&ctx, Some(&lookup)).unwrap();
+        assert_eq!(repeated.diagnostics, []);
+        assert_eq!(find(&repeated, "leaf").fingerprint, expected);
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let middle = Connection::open(root.join("conversations/middle.db")).unwrap();
+        middle
+            .execute(
+                "UPDATE trajectory_metadata_blob SET data=X'3203746f70' WHERE id='main'",
+                [],
+            )
+            .unwrap();
+        let changed = reader.discover_with(&ctx, Some(&lookup)).unwrap();
+        assert_eq!(changed.sessions.len(), 0);
+        assert!(changed.complete_agents.contains(&AGENT));
+        assert_eq!(changed.advisories[0].code, "sessions_excluded");
+        assert!(reader.drifted(find(&repeated, "leaf")));
+        assert!(matches!(
+            read_raw(&ctx, find(&repeated, "leaf")),
+            Err(Error::Excluded(_))
+        ));
+        middle
+            .execute(
+                "UPDATE trajectory_metadata_blob SET data=X'' WHERE id='main'",
+                [],
+            )
+            .unwrap();
+        let restored = reader.discover_with(&ctx, Some(&lookup)).unwrap();
+        assert_eq!(restored.sessions.len(), 2);
+        index
+            .execute(
+                "UPDATE conversation_summaries SET parent_conversation_id='top' WHERE conversation_id='middle'",
+                [],
+            )
+            .unwrap();
+        let changed = reader.discover_with(&ctx, Some(&lookup)).unwrap();
+        assert_eq!(changed.sessions.len(), 0);
+        assert!(changed.complete_agents.contains(&AGENT));
+    }
+}
+
+#[test]
+fn parent_only_rows_and_invalid_primary_links_are_checked_before_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    native(root, "visible");
+    Connection::open(root.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+             INSERT INTO conversation_summaries VALUES ('child', 'child'), ('visible', 'bad/id'), ('padded', ' other ');
+             CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);
+             INSERT INTO conversation_parents VALUES ('child', 'missing'), ('missing', 'top'), ('padded', 'top');",
+        )
+        .unwrap();
+    for ctx in [ctx.clone(), ctx.with_indexing()] {
+        assert_eq!(child_transcript(&ctx).session.parent, Some(key("missing")));
+        let visible = read_session(&ctx, &key("visible"))
+            .unwrap()
+            .transcript
+            .unwrap();
+        assert_eq!(visible.session.parent, None);
+        assert!(!visible.entries[0].automated);
+        let guarded =
+            ctx.with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+        let reader = source_for(&guarded, AGENT).unwrap();
+        let found = reader.discover(&guarded).unwrap();
+        assert_eq!(found.sessions.len(), 1);
+        assert_eq!(found.sessions[0].key, key("visible"));
+        assert_eq!(
+            reader
+                .locate(&guarded, &key("child"))
+                .unwrap()
+                .sessions
+                .len(),
+            0
+        );
+    }
+}
+
+#[test]
+fn unreadable_parent_index_blocks_guarded_emission() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    let index = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+             INSERT INTO conversation_summaries VALUES ('child', X'ff');",
+        )
+        .unwrap();
+    let guarded = ctx
+        .clone()
+        .with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    for sql in [
+        "UPDATE conversation_summaries SET parent_conversation_id=X'ff'",
+        "UPDATE conversation_summaries SET parent_conversation_id=NULL;
+         CREATE TABLE conversation_parents(conversation_id TEXT);",
+        "DROP TABLE conversation_parents;
+         CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);
+         INSERT INTO conversation_parents VALUES ('child', X'ff');",
+        "UPDATE conversation_parents SET conversation_id=CAST('child' AS BLOB), parent_id='top';",
+    ] {
+        index.execute_batch(sql).unwrap();
+        let reader = source_for(&guarded, AGENT).unwrap();
+        let found = reader.discover(&guarded).unwrap();
+        assert!(!found.complete_agents.contains(&AGENT));
+        assert_eq!(found.diagnostics[0].code, "malformed_metadata");
+        let target = locate_session(&guarded, &key("child")).unwrap();
+        assert!(!target.complete);
+        assert_eq!(target.diagnostics[0].code, "malformed_metadata");
+        let parsed = read_raw(&guarded, find(&found, "child")).unwrap();
+        assert!(!parsed.complete);
+        assert_eq!(parsed.entries, []);
+    }
+}
+
+#[test]
+fn guarded_inventory_distinguishes_id_case_and_checks_a_supplemental_only_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path())
+        .with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "first");
+    native(root, "second");
+    let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT COLLATE NOCASE, parent_conversation_id TEXT);
+         INSERT INTO conversation_summaries VALUES ('first', 'mid'), ('second', 'MID');
+         CREATE TABLE conversation_parents(Conversation_ID TEXT, parent_id TEXT);
+         INSERT INTO conversation_parents VALUES ('mid', 'top'), ('MID', 'top');",
+    )
+    .unwrap();
+    for ctx in [&ctx, &ctx.clone().with_indexing()] {
+        let reader = source_for(ctx, AGENT).unwrap();
+        let found = reader.discover(ctx).unwrap();
+        assert!(found.complete_agents.contains(&AGENT));
+        assert!(found.sessions.is_empty());
+        for id in ["first", "second"] {
+            let target = locate_session(ctx, &key(id)).unwrap();
+            assert!(target.complete);
+            assert!(target.raw.is_none());
+        }
+    }
+    db.execute_batch(
+        "DROP TABLE conversation_parents;
+         CREATE TABLE conversation_parents(parent_id TEXT);
+         UPDATE conversation_summaries SET parent_conversation_id='top';",
+    )
+    .unwrap();
+    let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    assert!(found.complete_agents.contains(&AGENT));
+    assert!(found.sessions.is_empty());
+    db.execute_batch(
+        "DROP TABLE conversation_summaries;
+         DROP TABLE conversation_parents;
+         CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);
+         INSERT INTO conversation_parents VALUES ('first', 'mid'), ('second', 'MID'), ('mid','top'), ('MID','top');",
+    )
+    .unwrap();
+    let found = source_for(&ctx, AGENT).unwrap().discover(&ctx).unwrap();
+    assert!(found.complete_agents.contains(&AGENT));
+    assert!(found.sessions.is_empty());
+}
+
+#[test]
+fn an_oversized_trajectory_cannot_supply_a_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path());
+    let mut blob = vec![0x42, 0x80, 0x80, 0x80, 0x08];
+    blob.resize(blob.len() + 16 * 1024 * 1024, 0);
+    blob.extend(b"\x32\x03top");
+    trajectory(&ctx.roots.antigravity_data, "child", &blob);
+    let read = child_transcript(&ctx);
+    assert_eq!(read.diagnostics[0].code, "malformed_metadata");
+    assert_eq!(read.entries[0].text, "native prompt");
+    let guarded = ctx.with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    let result = child_transcript(&guarded);
+    assert!(!result.complete);
+    assert_eq!(result.entries, []);
 }
 
 #[test]
@@ -367,6 +798,47 @@ fn guarded_catalog_rechecks_a_previously_hidden_ancestor() {
         parse(source.as_ref(), current).session.cwd.as_deref(),
         Some(Path::new("/inherited"))
     );
+}
+
+#[test]
+fn guarded_parse_rechecks_an_ancestor_whose_companion_became_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = native_context(dir.path()).with_indexing();
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT, workspace_uris TEXT);
+         INSERT INTO conversation_summaries VALUES ('child','middle','[\"file:///project\"]'), ('middle','missing',NULL);
+         CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);
+         INSERT INTO conversation_parents VALUES ('missing','top');",
+    )
+    .unwrap();
+    let private = dir.path().join("private");
+    write(&private, "");
+    let alias = root.join("annotations/missing.pbtxt");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    let ctx = ctx
+        .with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), [private.clone()]).unwrap());
+    for sql in [
+        "",
+        "CREATE TABLE conversations_fts(conversation_id TEXT PRIMARY KEY, chunk_index INTEGER) WITHOUT ROWID;",
+    ] {
+        db.execute_batch(sql).unwrap();
+        symlink(&private, &alias).unwrap();
+        let reader = source_for(&ctx, AGENT).unwrap();
+        let first = reader.discover(&ctx).unwrap();
+        let child = find(&first, "child");
+        fs::remove_file(&alias).unwrap();
+        assert!(reader.drifted(child));
+        assert!(matches!(
+            reader.parse(child, &ParseOptions::default(), None, &mut |_| panic!(
+                "excluded entry"
+            )),
+            Err(Error::Excluded(_))
+        ));
+        assert!(reader.discover(&ctx).unwrap().sessions.is_empty());
+    }
 }
 
 #[test]

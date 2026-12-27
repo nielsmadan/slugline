@@ -101,10 +101,15 @@ type Hook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
-    static BEFORE_COPY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_COPY: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
 
-fn copy_captured(source: &Path, handle: Option<&File>, target: &Path, length: u64) -> Result<()> {
+pub(crate) fn copy_captured(
+    source: &Path,
+    handle: Option<&File>,
+    target: &Path,
+    length: u64,
+) -> Result<()> {
     let count = if let Some(file) = handle {
         let mut output = File::create_new(target).map_err(|e| io(target, e))?;
         std::io::copy(&mut file.take(length.saturating_add(1)), &mut output)
@@ -126,6 +131,15 @@ fn snapshot_prefix(database: &Path) -> Result<String> {
     let path = source_identity(&std::path::absolute(database).map_err(|e| io(database, e))?)?;
     let digest = hex(Sha256::digest(path.as_os_str().as_encoded_bytes()));
     Ok(format!("slugline-snapshot-{digest}-"))
+}
+
+pub(crate) fn private_snapshot(directory: tempfile::TempDir) -> Result<PrivateSnapshot> {
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| io(directory.path(), e))?;
+    Ok(PrivateSnapshot {
+        database: directory.path().join("snapshot.db"),
+        directory,
+    })
 }
 
 pub(crate) fn snapshot_matches(snapshot: &PrivateSnapshot, database: &Path) -> bool {
@@ -177,10 +191,8 @@ fn attempt(
     let directory = staging
         .map_or_else(|| builder.tempdir(), |staging| builder.tempdir_in(staging))
         .map_err(|e| io(database, e))?;
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-        .map_err(|e| io(directory.path(), e))?;
-    let private_db = directory.path().join("snapshot.db");
-    let destinations = dependencies(&private_db);
+    let snapshot = private_snapshot(directory)?;
+    let destinations = dependencies(&snapshot.database);
     if let Some(guard) = guard
         && guard.hides_any(&destinations)
     {
@@ -207,13 +219,7 @@ fn attempt(
             "SQLite source changed during copy".into(),
         ));
     }
-    Ok((
-        Arc::new(PrivateSnapshot {
-            directory,
-            database: private_db,
-        }),
-        before,
-    ))
+    Ok((Arc::new(snapshot), before))
 }
 
 fn snapshot_with(

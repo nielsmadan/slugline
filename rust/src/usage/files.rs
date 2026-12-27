@@ -16,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod antigravity;
+
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -210,6 +212,30 @@ impl AdmittedRoot {
     }
 }
 
+pub(super) fn metadata_staging(
+    temp: &Path,
+    roots: &[Option<AdmittedRoot>],
+    excluded: &Exclusions,
+) -> Result<PathBuf, UsageCode> {
+    let destination = temp
+        .canonicalize()
+        .map_err(|_| UsageCode::SourceUnavailable)?;
+    if excluded.covers_root(temp) {
+        return Err(UsageCode::UnsafePath);
+    }
+    for ancestor in destination.ancestors() {
+        let stat = fs::stat(ancestor).map_err(directory_error)?;
+        if roots
+            .iter()
+            .flatten()
+            .any(|root| same_inode(&root.root.stat, &stat))
+        {
+            return Err(UsageCode::UnsafePath);
+        }
+    }
+    Ok(destination)
+}
+
 pub(super) fn prepare(
     path: &Path,
     excluded: &Exclusions,
@@ -268,6 +294,22 @@ fn open_file(
     Ok((File::from(fd), stat))
 }
 
+fn open_directory(
+    parent: &OwnedFd,
+    name: &str,
+    expected: &Admitted,
+    path: &Path,
+    observe: &mut Observe<'_>,
+) -> Result<(OwnedFd, Stat), UsageCode> {
+    observe(Access::OpenDirectory, path);
+    let fd = fs::openat(parent, name, DIR_FLAGS, Mode::empty()).map_err(directory_error)?;
+    let stat = fs::fstat(&fd).map_err(directory_error)?;
+    if !same_inode(expected.stat(), &stat) {
+        return Err(UsageCode::UnsafePath);
+    }
+    Ok((fd, stat))
+}
+
 fn sample_prefix(file: &File, size: u64) -> io::Result<Vec<u8>> {
     const SAMPLE_BYTES: u64 = 4096;
     let head = size.min(SAMPLE_BYTES) as usize;
@@ -294,6 +336,7 @@ struct Walk<'a, 'observer> {
     excluded: &'a Exclusions,
     root: &'a Path,
     real_root: Option<PathBuf>,
+    staging: Option<Result<PathBuf, UsageCode>>,
     listed: bool,
     recognized: bool,
 }
@@ -327,15 +370,9 @@ impl Walk<'_, '_> {
         expected: &Admitted,
         path: &Path,
     ) -> Option<(OwnedFd, Stat)> {
-        (self.observe)(Access::OpenDirectory, path);
-        let opened = fs::openat(parent, name, DIR_FLAGS, Mode::empty()).and_then(|fd| {
-            let stat = fs::fstat(&fd)?;
-            Ok((fd, stat))
-        });
-        match opened {
-            Ok((fd, stat)) if same_inode(expected.stat(), &stat) => return Some((fd, stat)),
-            Ok(_) => self.note(UsageCode::UnsafePath, path),
-            Err(err) => self.note(directory_error(err), path),
+        match open_directory(parent, name, expected, path, self.observe) {
+            Ok(opened) => return Some(opened),
+            Err(code) => self.note(code, path),
         }
         None
     }
@@ -498,14 +535,14 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn open_subdir(
+    fn admit_subdir(
         &mut self,
         parent: &OwnedFd,
         base: &Stat,
         name: &str,
         path: &Path,
         optional: bool,
-    ) -> Option<(OwnedFd, Stat)> {
+    ) -> Option<Admitted> {
         let admitted = match self.inspect(parent, name, path) {
             Ok(Some(admitted)) => admitted,
             Ok(None) => return None,
@@ -522,6 +559,18 @@ impl Walk<'_, '_> {
             self.note(UsageCode::UnsafePath, path);
             return None;
         }
+        Some(admitted)
+    }
+
+    fn open_subdir(
+        &mut self,
+        parent: &OwnedFd,
+        base: &Stat,
+        name: &str,
+        path: &Path,
+        optional: bool,
+    ) -> Option<(OwnedFd, Stat)> {
+        let admitted = self.admit_subdir(parent, base, name, path, optional)?;
         self.open_dir(parent, name, &admitted, path)
     }
 
@@ -560,59 +609,105 @@ impl Walk<'_, '_> {
             }
         }
         names.sort_unstable();
+        let mut metadata = None;
         for id in names {
             if !uuid(&id) {
                 continue;
             }
             let session_path = brain_path.join(&id);
+            let Some(admitted) =
+                self.admit_subdir(&brain_fd, &brain_stat, &id, &session_path, true)
+            else {
+                continue;
+            };
+            let lineage = if self.excluded.is_empty() {
+                None
+            } else {
+                let metadata =
+                    metadata.get_or_insert_with(|| antigravity::Metadata::new(self, fd, base));
+                let Some(lineage) = metadata.visible(self, &id) else {
+                    continue;
+                };
+                Some(lineage)
+            };
             let Some((session_fd, session_stat)) =
-                self.open_subdir(&brain_fd, &brain_stat, &id, &session_path, true)
+                self.open_dir(&brain_fd, &id, &admitted, &session_path)
             else {
                 continue;
             };
-            (self.observe)(Access::Discover, &session_path);
-            let sysgen_path = session_path.join(".system_generated");
-            let Some((sysgen_fd, sysgen_stat)) = self.open_subdir(
-                &session_fd,
-                &session_stat,
-                ".system_generated",
-                &sysgen_path,
-                true,
-            ) else {
+            let start = self.facts.len();
+            self.antigravity_logs(&session_fd, &session_stat, &session_path, &id);
+            if self.facts.len() == start {
                 continue;
+            }
+            let lineage = lineage.unwrap_or_else(|| {
+                metadata
+                    .get_or_insert_with(|| antigravity::Metadata::new(self, fd, base))
+                    .visible(self, &id)
+                    .unwrap_or_default()
+            });
+            let key = |id| crate::SessionKey {
+                agent: Agent::Antigravity,
+                id,
             };
-            (self.observe)(Access::Discover, &sysgen_path);
-            let logs_path = sysgen_path.join("logs");
-            let Some((logs_fd, logs_stat)) =
-                self.open_subdir(&sysgen_fd, &sysgen_stat, "logs", &logs_path, true)
-            else {
-                continue;
-            };
-            (self.observe)(Access::Discover, &logs_path);
-            match Dir::read_from(&logs_fd) {
-                Ok(log_entries) => {
-                    let mut log_names = Vec::new();
-                    for entry in log_entries {
-                        match entry {
-                            Ok(entry) => match entry.file_name().to_str() {
-                                Ok(name) if !name.starts_with('.') => {
-                                    log_names.push(name.to_owned());
-                                }
-                                Ok(_) => (),
-                                Err(_) => self.note(UsageCode::UnsafePath, &logs_path),
-                            },
-                            Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
-                        }
-                    }
-                    log_names.sort_unstable();
-                    for name in log_names {
-                        self.unknown_log(&logs_fd, &logs_path, &name);
+            let parent = lineage.parent.map(key);
+            let root_session = lineage.root.map(key);
+            for fact in &mut self.facts[start..] {
+                fact.parent.clone_from(&parent);
+                fact.root_session.clone_from(&root_session);
+            }
+        }
+    }
+
+    fn antigravity_logs(
+        &mut self,
+        session_fd: &OwnedFd,
+        session_stat: &Stat,
+        session_path: &Path,
+        id: &str,
+    ) {
+        (self.observe)(Access::Discover, session_path);
+        let sysgen_path = session_path.join(".system_generated");
+        let Some((sysgen_fd, sysgen_stat)) = self.open_subdir(
+            session_fd,
+            session_stat,
+            ".system_generated",
+            &sysgen_path,
+            true,
+        ) else {
+            return;
+        };
+        (self.observe)(Access::Discover, &sysgen_path);
+        let logs_path = sysgen_path.join("logs");
+        let Some((logs_fd, logs_stat)) =
+            self.open_subdir(&sysgen_fd, &sysgen_stat, "logs", &logs_path, true)
+        else {
+            return;
+        };
+        (self.observe)(Access::Discover, &logs_path);
+        match Dir::read_from(&logs_fd) {
+            Ok(log_entries) => {
+                let mut log_names = Vec::new();
+                for entry in log_entries {
+                    match entry {
+                        Ok(entry) => match entry.file_name().to_str() {
+                            Ok(name) if !name.starts_with('.') => {
+                                log_names.push(name.to_owned());
+                            }
+                            Ok(_) => (),
+                            Err(_) => self.note(UsageCode::UnsafePath, &logs_path),
+                        },
+                        Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
                     }
                 }
-                Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
+                log_names.sort_unstable();
+                for name in log_names {
+                    self.unknown_log(&logs_fd, &logs_path, &name);
+                }
             }
-            self.transcript(&logs_fd, &logs_stat, &logs_path, &id);
+            Err(_) => self.note(UsageCode::SourceUnavailable, &logs_path),
         }
+        self.transcript(&logs_fd, &logs_stat, &logs_path, id);
     }
 
     fn transcript(&mut self, logs_fd: &OwnedFd, logs_stat: &Stat, logs_path: &Path, id: &str) {
@@ -655,7 +750,8 @@ impl Walk<'_, '_> {
 
 pub(super) fn read(
     input: &UsageSource,
-    admitted: AdmittedRoot,
+    admitted: &AdmittedRoot,
+    roots: &[Option<AdmittedRoot>],
     excluded: &Exclusions,
     coverage: &mut UsageCoverage,
     facts: &mut Vec<UsageFact>,
@@ -668,19 +764,21 @@ pub(super) fn read(
         observe,
         excluded,
         root: &input.root,
-        real_root: admitted.real_path,
+        real_root: admitted.real_path.clone(),
+        staging: (input.agent == Agent::Antigravity)
+            .then(|| metadata_staging(&std::env::temp_dir(), roots, excluded)),
         listed: false,
         recognized: false,
     };
     let root = &input.root;
-    let Directory { fd, stat } = admitted.root;
+    let Directory { fd, stat } = &admitted.root;
     match input.agent {
-        Agent::Antigravity => walk.antigravity_store(&fd, &stat, root),
-        Agent::Claude => walk.project_store(&fd, &stat, root, Layout::ClaudeRoot),
-        Agent::Pi => walk.project_store(&fd, &stat, root, Layout::PiRoot),
+        Agent::Antigravity => walk.antigravity_store(fd, stat, root),
+        Agent::Claude => walk.project_store(fd, stat, root, Layout::ClaudeRoot),
+        Agent::Pi => walk.project_store(fd, stat, root, Layout::PiRoot),
         Agent::Codex => {
-            walk.codex_store(&fd, &stat, root, "sessions", Layout::CodexLive(0));
-            walk.codex_store(&fd, &stat, root, "archived_sessions", Layout::CodexArchived);
+            walk.codex_store(fd, stat, root, "sessions", Layout::CodexLive(0));
+            walk.codex_store(fd, stat, root, "archived_sessions", Layout::CodexArchived);
         }
         _ => walk.note(UsageCode::UnsupportedHarness, root),
     }

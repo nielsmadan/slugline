@@ -94,6 +94,18 @@ Discovery reports a conversation file whose name is not a session id, and a lega
 `conversations/<id>.pb` or a non-regular `conversations/<id>.db` with no readable export, so the
 store is not reported complete; when an export exists, the read reports the non-regular database.
 
+The conversation index supplies `parent` from `conversation_summaries.parent_conversation_id` or
+`conversation_parents.parent_id`. When the index has no parent, the reader uses protobuf field 6
+of the `main` row in the child's `trajectory_metadata_blob`. This is the direct parent. Field 5
+identifies the top-level conversation. Empty values, the conversation's own ID and invalid IDs
+are ignored. A parent marks the conversation as a subagent.
+
+An excluded session ID also excludes descendants. Discovery and reads check the parent chain and
+field 5, so a listed top-level ID still covers a child when an intermediate database is missing.
+The reader can inspect an unlisted child's metadata before deciding whether to read its steps or
+export. A malformed trajectory needed for the parent reports `malformed_metadata`. If the reader
+cannot check exclusions, it reports incomplete coverage and withholds the affected entries.
+
 The working directory comes from the summary's `workspace_uris` (or its `conversations_fts`
 metadata row), then the native trajectory metadata, then an exact conversation-ID `history.jsonl` or
 `cache/last_conversations.json` mapping to a single workspace, then the nearest ancestor

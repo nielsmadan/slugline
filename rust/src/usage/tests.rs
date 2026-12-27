@@ -1379,6 +1379,363 @@ fn session_key(agent: Agent, id: &str) -> crate::SessionKey {
     }
 }
 
+const AG_TOP: &str = "11111111-1111-4111-8111-111111111111";
+const AG_MIDDLE: &str = "22222222-2222-4222-8222-222222222222";
+const AG_LEAF: &str = "33333333-3333-4333-8333-333333333333";
+
+fn ag_usage() -> ExclusionSetup {
+    let mut setup = ExclusionSetup::new(&[]);
+    setup.sources = vec![source(
+        Agent::Antigravity,
+        &setup.home,
+        "ag",
+        UsageAdmission::Exclusive,
+    )];
+    for id in [AG_TOP, AG_LEAF] {
+        file(
+            &setup.home,
+            format!("ag/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":1}\n",
+                "{\"type\":\"CHECKPOINT\",\"output_tokens\":2}\n",
+            ),
+        );
+    }
+    setup
+}
+
+fn ag_metadata(root: &Path, id: &str, data: &[u8]) -> PathBuf {
+    let path = root.join(format!("conversations/{id}.db"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+        [data],
+    )
+    .unwrap();
+    path
+}
+
+fn ag_links(top: &str, parent: &str) -> Vec<u8> {
+    let mut data = vec![0x2a, u8::try_from(top.len()).unwrap()];
+    data.extend_from_slice(top.as_bytes());
+    data.extend([0x32, u8::try_from(parent.len()).unwrap()]);
+    data.extend_from_slice(parent.as_bytes());
+    data
+}
+
+#[test]
+fn antigravity_usage_keeps_the_direct_parent_and_root_across_a_silent_middle() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    ag_metadata(root, AG_TOP, &ag_links(AG_TOP, AG_TOP));
+    ag_metadata(root, AG_MIDDLE, &ag_links(AG_TOP, AG_TOP));
+    ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    let key = |id| session_key(Agent::Antigravity, id);
+    let result = super::read_usage(&setup.sources);
+    assert!(result.complete);
+    let top = (key(AG_TOP), None, None);
+    let leaf = (key(AG_LEAF), Some(key(AG_MIDDLE)), Some(key(AG_TOP)));
+    assert_eq!(
+        lineage(&result),
+        [top.clone(), top.clone(), leaf.clone(), leaf]
+    );
+    let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+        [AG_LEAF, AG_TOP],
+    )
+    .unwrap();
+    let result = super::read_usage(&setup.sources);
+    assert!(result.complete);
+    let indexed = (key(AG_LEAF), Some(key(AG_TOP)), Some(key(AG_TOP)));
+    assert_eq!(
+        lineage(&result),
+        [top.clone(), top, indexed.clone(), indexed]
+    );
+}
+
+#[test]
+fn antigravity_usage_omits_descendants_without_naming_them() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let top = ag_metadata(root, AG_TOP, &[0x80]);
+    let middle = ag_metadata(root, AG_MIDDLE, &ag_links(AG_TOP, AG_TOP));
+    let leaf = ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    setup.write_list(&[&format!("antigravity:{AG_TOP}")], &[]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert!(!result.complete);
+    assert!(result.facts.is_empty());
+    assert!(!opened(&access).contains(top.as_path()));
+    assert!(opened(&access).contains(leaf.as_path()));
+    assert!(
+        !access
+            .iter()
+            .any(|(_, path)| path.starts_with(root.join("brain").join(AG_LEAF)))
+    );
+    let excluded = &result.coverage[0].diagnostics;
+    assert_eq!(excluded.len(), 2);
+    assert_eq!(excluded[1].code, UsageCode::Excluded);
+    assert_eq!(excluded[1].source, None);
+    assert_eq!(excluded[1].record_line, None);
+    assert_eq!(excluded[1].record_timestamp_ms, None);
+
+    fs::remove_file(middle).unwrap();
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert!(result.facts.is_empty());
+    assert_eq!(result.coverage[0].diagnostics[1].code, UsageCode::Excluded);
+    fs::remove_file(leaf).unwrap();
+    ag_metadata(root, AG_LEAF, &ag_links("", AG_MIDDLE));
+    ag_metadata(root, AG_MIDDLE, &ag_links("", AG_TOP));
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert!(result.facts.is_empty());
+    assert_eq!(result.coverage[0].diagnostics[1].code, UsageCode::Excluded);
+}
+
+#[test]
+fn antigravity_usage_requires_readable_lineage_only_for_exclusion_checks() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let leaf = ag_metadata(root, AG_LEAF, b"\x32\x04bad");
+    let result = super::read_usage(&setup.sources);
+    assert!(result.complete);
+    assert_eq!(result.facts.len(), 4);
+    assert!(
+        result
+            .facts
+            .iter()
+            .all(|fact| fact.parent.is_none() && fact.root_session.is_none())
+    );
+    setup.write_list(&["antigravity:other"], &[]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert!(!result.complete);
+    assert_eq!(result.facts.len(), 2);
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::MalformedRecord
+    );
+    assert!(
+        !access
+            .iter()
+            .any(|(_, path)| path.starts_with(root.join("brain").join(AG_LEAF)))
+    );
+    fs::remove_file(&leaf).unwrap();
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert!(result.complete);
+    assert_eq!(result.facts.len(), 4);
+    symlink(setup.home.join("outside"), &leaf).unwrap();
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(result.facts.len(), 2);
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+    assert!(!opened(&access).contains(leaf.as_path()));
+}
+
+#[test]
+fn antigravity_usage_rejects_a_database_changed_during_capture() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let leaf = ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    setup.write_list(&["antigravity:other"], &[]);
+    let (result, _) = setup.probe(&mut |event, path| {
+        if event == Access::FileOpened && path == leaf {
+            append(path, "changed");
+        }
+    });
+    assert_eq!(result.facts.len(), 2);
+    let diagnostic = &result.coverage[0].diagnostics[0];
+    assert_eq!(diagnostic.code, UsageCode::SourceChanged);
+    assert_eq!(diagnostic.source.as_ref(), Some(&leaf));
+}
+
+#[test]
+fn antigravity_usage_reads_parent_updates_from_a_live_wal() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let leaf = ag_metadata(root, AG_LEAF, b"");
+    let writer = rusqlite::Connection::open(&leaf).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    writer
+        .execute(
+            "UPDATE trajectory_metadata_blob SET data=?1 WHERE id='main'",
+            [ag_links(AG_TOP, AG_MIDDLE)],
+        )
+        .unwrap();
+    let wal = leaf.with_extension("db-wal");
+    let (result, access) = probe(&setup.sources);
+    assert!(result.complete);
+    assert!(opened(&access).contains(leaf.as_path()));
+    assert!(opened(&access).contains(wal.as_path()));
+    assert_eq!(
+        result.facts[2].parent,
+        Some(session_key(Agent::Antigravity, AG_MIDDLE))
+    );
+    assert_eq!(
+        result.facts[2].root_session,
+        Some(session_key(Agent::Antigravity, AG_TOP))
+    );
+    setup.write_list(&[&format!("antigravity:{AG_TOP}")], &[]);
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert_eq!(result.facts.len(), 0);
+    assert_eq!(result.coverage[0].diagnostics[1].code, UsageCode::Excluded);
+}
+
+#[test]
+fn antigravity_usage_checks_the_secondary_index_after_an_invalid_parent() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+             CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);",
+        )
+        .unwrap();
+    index
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?1)",
+            [AG_LEAF],
+        )
+        .unwrap();
+    index
+        .execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            [AG_LEAF, AG_TOP],
+        )
+        .unwrap();
+    let result = super::read_usage(&setup.sources);
+    assert_eq!(
+        result.facts[2].parent,
+        Some(session_key(Agent::Antigravity, AG_TOP))
+    );
+    assert_eq!(result.facts[2].root_session, None);
+    setup.write_list(&[&format!("antigravity:{AG_TOP}")], &[]);
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert_eq!(result.facts.len(), 0);
+    assert_eq!(result.coverage[0].diagnostics[1].code, UsageCode::Excluded);
+    index
+        .execute(
+            "UPDATE conversation_parents SET conversation_id=CAST(conversation_id AS BLOB)",
+            [],
+        )
+        .unwrap();
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert_eq!(result.facts.len(), 0);
+    assert_eq!(
+        result.coverage[0].diagnostics[1].code,
+        UsageCode::MalformedRecord
+    );
+}
+
+#[test]
+fn antigravity_usage_keeps_valid_primary_parents_when_other_rows_are_unreadable() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE Conversation_Summaries(conversation_id TEXT, parent_conversation_id TEXT);",
+        )
+        .unwrap();
+    index
+        .execute(
+            "INSERT INTO Conversation_Summaries VALUES (?1, ?2)",
+            [AG_LEAF, AG_TOP],
+        )
+        .unwrap();
+    for sql in [
+        "CREATE TABLE conversation_parents(conversation_id TEXT)",
+        "DROP TABLE conversation_parents;
+         INSERT INTO Conversation_Summaries VALUES (X'ff', 'other');",
+    ] {
+        index.execute_batch(sql).unwrap();
+        let result = super::read_usage(&setup.sources);
+        assert!(result.complete);
+        assert_eq!(
+            result.facts[2].parent,
+            Some(session_key(Agent::Antigravity, AG_TOP))
+        );
+    }
+    index
+        .execute(
+            "DELETE FROM Conversation_Summaries WHERE typeof(conversation_id)='blob'",
+            [],
+        )
+        .unwrap();
+    setup.write_list(&[&format!("antigravity:{AG_TOP}")], &[]);
+    let (result, _) = setup.probe(&mut |_, _| {});
+    assert!(result.facts.is_empty());
+    assert_eq!(result.coverage[0].diagnostics[1].code, UsageCode::Excluded);
+}
+
+#[test]
+fn antigravity_usage_defers_metadata_until_it_has_facts_without_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let input = source(Agent::Antigravity, &home, "ag", UsageAdmission::Exclusive);
+    let root = &input.root;
+    let db = ag_metadata(root, AG_MIDDLE, &ag_links(AG_TOP, AG_TOP));
+    let index = root.join("conversation_summaries.db");
+    rusqlite::Connection::open(&index)
+        .unwrap()
+        .execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT);")
+        .unwrap();
+    file(
+        root,
+        format!("brain/{AG_MIDDLE}/.system_generated/logs/transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\"}\n",
+    );
+    let (result, access) = probe(std::slice::from_ref(&input));
+    assert!(result.complete);
+    assert!(result.facts.is_empty());
+    assert!(!opened(&access).contains(db.as_path()));
+    assert!(!opened(&access).contains(index.as_path()));
+    assert!(!access.contains(&(Access::OpenDirectory, root.join("conversations"))));
+}
+
+#[test]
+fn antigravity_usage_keeps_staging_outside_each_admitted_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let other = home.join("other");
+    let staging = other.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir(home.join("ag")).unwrap();
+    let excluded = Exclusions::default();
+    let roots = [home.join("ag"), other]
+        .map(|root| Some(super::files::prepare(&root, &excluded, &mut |_, _| {}).unwrap()));
+    let check = |path: &Path| super::files::metadata_staging(path, &roots, &excluded);
+    assert_eq!(check(&home).unwrap(), home);
+    assert_eq!(check(&staging), Err(UsageCode::UnsafePath));
+    #[cfg(target_os = "macos")]
+    assert_eq!(check(&on_data_volume(&staging)), Err(UsageCode::UnsafePath));
+}
+
+#[test]
+fn antigravity_usage_checks_sidecars_before_opening_a_database() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    let leaf = ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    let wal = file(root, format!("conversations/{AG_LEAF}.db-wal"), "listed");
+    setup.write_list(&[], &[&wal]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(result.facts.len(), 2);
+    assert_eq!(result.coverage[0].diagnostics[0].code, UsageCode::Excluded);
+    assert!(!opened(&access).contains(leaf.as_path()));
+    assert!(!opened(&access).contains(wal.as_path()));
+}
+
 #[test]
 fn claude_usage_parent_and_root_session() {
     let temp = tempfile::tempdir().unwrap();

@@ -57,8 +57,12 @@ passed in place of its session store does. An empty root is complete, hidden ent
 files count by name even when excluded. The root is not reported when a direct child of it is
 excluded, or when part of it already reports `SOURCE_UNAVAILABLE`.
 
-The reader does not open a shared archive, Codex's title index, companion metadata, database files,
-or SQLite sidecars; it stages no copies. `UNSUPPORTED_FORMAT` covers known unsupported candidates
+For Antigravity, the reader checks `conversation_summaries.db` and `conversations/<uuid>.db` for
+parent links. It admits the database and sidecars before copying the database and any WAL into a
+private temporary directory. It queries only the copy. Missing databases are normal for export-only
+conversations. Without exclusions, unavailable metadata leaves the facts and coverage intact.
+
+`UNSUPPORTED_FORMAT` covers known unsupported candidates
 such as compressed JSONL and unrecognized JSONL below Claude's `subagents/`. Claude workflow run
 journals (`journal.jsonl`) are skipped. Cursor's transcript and companion metadata/database
 combination, Devin's `sessions.db` nodes, and OpenCode's `opencode.db` or legacy stores are not handled
@@ -137,15 +141,22 @@ skipped entry appears in the result. An excluded Antigravity `transcript_full.js
 back to `transcript.jsonl`, and neither does a listed one that is already gone. A missing path with
 `..` is tried both as written and with symlinks resolved first.
 
+Listing an Antigravity conversation ID also excludes descendants. The reader can inspect the
+child's metadata to check the direct parent chain and the top-level ID before opening its transcript.
+Each descendant left out this way produces an `EXCLUDED` diagnostic with no path or line number.
+If the reader cannot check ancestry, it withholds the affected facts and marks coverage incomplete.
+Unreadable databases, malformed metadata, unsafe paths and changes during the copy report
+`SOURCE_UNAVAILABLE`, `MALFORMED_RECORD`, `UNSAFE_PATH` and `SOURCE_CHANGED`, respectively.
+
 This differs from the `EXCLUDED` admission, which refuses the whole batch and names no path. A
 listed root skips only itself, is named in its diagnostic and takes no part in the overlap check. A
 batch refused for its admissions still reads and validates the list but looks at no listed path.
 
 ### Limits
 
-- Ids are matched against names, never file contents. A session whose files are not named after its
+- Ids are matched against names and Antigravity ancestry. A session whose files are not named after its
   id needs a `paths` entry; the `source` of its facts shows the file.
-- Lineage is yours to list. Forks, resumes, copies under other names and Pi subagent sessions, which
+- Forks, resumes, copies under other names and Pi subagent sessions, which
   have their own ids, need their own entries.
 - Listing a Codex root session leaves its child threads readable: their files carry the child's id,
   and a child can hold its parent's text. List the children too.
@@ -173,9 +184,8 @@ batch refused for its admissions still reads and validates the list but looks at
   `agentId`, not the containing session's ID. Pi uses the session header ID. Antigravity JSONL
   records do not repeat the conversation UUID per line, so its canonical session ID is the `<uuid>`
   directory under `brain/<uuid>/`.
-- `parent` is an optional `SessionKey` naming the session that spawned this session, read only from
-  the file's own records (never from its path or another file). A session is never its own parent,
-  and a missing or empty value is `null` with no diagnostic:
+- `parent` is an optional `SessionKey` naming the session that spawned this session. A session is
+  never its own parent, and a missing or empty value is `null` with no diagnostic:
   - Claude: on a child record (`subagents/` or `isSidechain: true`), that record's `sessionId` —
     the containing top-level session, not necessarily the direct parent for nested subagents.
   - Codex: from the child's own first `session_meta`, `parent_thread_id`, falling back to
@@ -185,9 +195,12 @@ batch refused for its admissions still reads and validates the list but looks at
   - Pi: `parentSessionId` from the session header, only when the file is marked as a subagent
     (`isSubagent: true` or placed in a `subagents/` directory, which only decides whether the
     header's value counts) — the direct parent. `parentSession` is never used (it marks a fork).
-  - Antigravity: always `null`; its JSONL transcript names no parent.
-- `root_session` is an optional `SessionKey` naming the top-level session a subagent belongs to,
-  read only from the file's own records. A session is never its own `root_session`, and a missing
+  - Antigravity: the conversation index wins. The reader checks
+    `conversation_summaries.parent_conversation_id` and `conversation_parents.parent_id` in order,
+    then field 6 of the `main` row in the child's `trajectory_metadata_blob`. This is the direct
+    parent. Invalid conversation IDs are ignored.
+- `root_session` is an optional `SessionKey` naming the top-level session a subagent belongs to.
+  A session is never its own `root_session`, and a missing
   or empty value is `null` with no diagnostic:
   - Claude: the same value as `parent` (the child record's `sessionId`).
   - Codex: `session_id` of the child's own first `session_meta`, only when that record marks a
@@ -196,7 +209,9 @@ batch refused for its admissions still reads and validates the list but looks at
     a nested subagent whose `parent` is an intermediate thread. `null` when the record does not
     mark a subagent (including forks and resumes), when `session_id` is absent (never guessed from
     `parent`), or when it equals the session's own ID.
-  - Pi and Antigravity: always `null`.
+  - Antigravity: field 5 of the same row identifies the top-level conversation even if an
+    intermediate session has no usage. Empty, invalid and self-referencing IDs are ignored.
+  - Pi: always `null`.
 - `record_line` is the one-based physical JSONL line (blank and malformed lines count). Facts
   follow native line order **within a file**. There is no global chronological order across files.
   On a Codex line with both channels, `last_token_usage` precedes `total_token_usage` in the result.

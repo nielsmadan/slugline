@@ -37,7 +37,11 @@ fn varint(bytes: &[u8]) -> Result<(u64, &[u8])> {
 }
 
 impl<'a> Message<'a> {
-    pub(super) fn parse(mut bytes: &'a [u8]) -> Result<Self> {
+    pub(super) fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::selected(bytes, &[])
+    }
+
+    pub(super) fn selected(mut bytes: &'a [u8], wanted: &[u32]) -> Result<Self> {
         let mut fields = Vec::new();
         while !bytes.is_empty() {
             let (tag, rest) = varint(bytes)?;
@@ -45,29 +49,25 @@ impl<'a> Message<'a> {
             if number == 0 || number >= 1 << 29 {
                 return Err(Malformed);
             }
-            match tag & 7 {
+            let (field, remaining) = match tag & 7 {
                 0 => {
                     let (value, rest) = varint(rest)?;
-                    fields.push((number, Field::Integer(value)));
-                    bytes = rest;
+                    (Field::Integer(value), rest)
                 }
-                1 => {
-                    bytes = rest.get(8..).ok_or(Malformed)?;
-                    fields.push((number, Field::Fixed));
-                }
+                1 => (Field::Fixed, rest.get(8..).ok_or(Malformed)?),
                 2 => {
                     let (length, rest) = varint(rest)?;
                     let length = usize::try_from(length).map_err(|_| Malformed)?;
                     let (value, rest) = rest.split_at_checked(length).ok_or(Malformed)?;
-                    fields.push((number, Field::Bytes(value)));
-                    bytes = rest;
+                    (Field::Bytes(value), rest)
                 }
-                5 => {
-                    bytes = rest.get(4..).ok_or(Malformed)?;
-                    fields.push((number, Field::Fixed));
-                }
+                5 => (Field::Fixed, rest.get(4..).ok_or(Malformed)?),
                 _ => return Err(Malformed),
+            };
+            if wanted.is_empty() || wanted.contains(&number) {
+                fields.push((number, field));
             }
+            bytes = remaining;
         }
         Ok(Self { fields })
     }
