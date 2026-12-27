@@ -1,12 +1,12 @@
 use super::{
     Agent, Annotation, Antigravity, Arc, BTreeMap, BTreeSet, Candidate, Counts, Dependencies,
-    Diagnostic, Discovery, DiscoveryContext, DiscoveryLookup, Error, Fingerprint, Guard, Metadata,
-    NATIVE_ENUMERATION, Native, ParsedSession, Path, PathBuf, PrivateSnapshot, RawSession, Result,
-    SESSION_METADATA, STORE_ENUMERATION, SessionKey, Summary, check_regular_dir, discover_archived,
-    export_logs, fingerprint, fs, malformed_metadata, metadata, modified_ms, native_database,
-    native_state, pick_transcript, read_annotation, read_summary, session_id_from_path,
-    snapshot_summaries, sqlite, unavailable, unsupported_transcript, valid_id, whole_read,
-    workspace_mapping_files,
+    Diagnostic, Discovery, DiscoveryContext, DiscoveryLookup, Error, Fingerprint, Guard, Lineage,
+    Metadata, NATIVE_ENUMERATION, Native, ParsedSession, Path, PathBuf, PrivateSnapshot,
+    RawSession, Result, SESSION_METADATA, STORE_ENUMERATION, SessionKey, Summary,
+    check_regular_dir, discover_archived, export_logs, fingerprint, fs, malformed_metadata,
+    metadata, modified_ms, native_database, native_state, pick_transcript, read_annotation,
+    read_summary, session_id_from_path, snapshot_summaries, sqlite, unavailable,
+    unsupported_transcript, valid_id, visible_lineage, whole_read, workspace_mapping_files,
 };
 use metadata::{Workspaces, metadata_unavailable};
 use serde_json::json;
@@ -17,12 +17,20 @@ use std::{
 };
 type Mappings = (Workspaces, Vec<Diagnostic>);
 
+#[derive(Clone)]
+struct NativeLineage {
+    version: Fingerprint,
+    links: Lineage,
+}
+
 pub(super) struct Memo {
     version: Fingerprint,
     ids: BTreeSet<String>,
     hidden_ancestors: BTreeMap<String, String>,
     summaries: Option<Arc<metadata::Catalog>>,
-    mappings: Arc<Mappings>,
+    hidden_index: Option<Arc<Vec<String>>>,
+    mappings: Option<Arc<Mappings>>,
+    native: BTreeMap<String, NativeLineage>,
 }
 
 const AGENT: Agent = Agent::Antigravity;
@@ -88,9 +96,14 @@ pub(super) struct Policy<'a> {
     archive: Option<&'a Path>,
     wanted: Option<&'a SessionKey>,
     pub(super) summaries: OnceCell<Arc<metadata::Catalog>>,
+    hidden_index: OnceCell<Arc<Vec<String>>>,
+    pub(super) queried: RefCell<metadata::Catalog>,
     pub(super) supplement_failed: Cell<bool>,
+    pub(super) parents_failed: Cell<bool>,
     pub(super) summary_failure: OnceCell<Diagnostic>,
     hidden_ancestors: RefCell<BTreeMap<String, String>>,
+    lineages: RefCell<BTreeMap<String, std::result::Result<Lineage, Diagnostic>>>,
+    native: RefCell<BTreeMap<String, NativeLineage>>,
     memo: &'a Mutex<Option<Memo>>,
     mappings: OnceCell<Arc<Mappings>>,
     mapping_issues: OnceCell<Vec<Diagnostic>>,
@@ -114,9 +127,14 @@ impl<'a> Policy<'a> {
             archive: ctx.roots.archive.as_deref(),
             wanted,
             summaries: OnceCell::new(),
+            hidden_index: OnceCell::new(),
+            queried: RefCell::default(),
             supplement_failed: Cell::new(false),
+            parents_failed: Cell::new(false),
             summary_failure: OnceCell::new(),
             hidden_ancestors: RefCell::default(),
+            lineages: RefCell::default(),
+            native: RefCell::default(),
             memo: &reader.memo,
             mappings: OnceCell::new(),
             mapping_issues: OnceCell::new(),
@@ -147,6 +165,185 @@ impl<'a> Policy<'a> {
                 .insert(id.to_owned(), ancestor.to_owned());
         }
         hidden
+    }
+
+    fn read_lineage(
+        &self,
+        id: &str,
+        summaries: Option<&PrivateSnapshot>,
+        keep: Option<&mut Option<Arc<PrivateSnapshot>>>,
+    ) -> std::result::Result<Lineage, Diagnostic> {
+        let parent = metadata::indexed_parent(
+            self,
+            &self.root.join("conversation_summaries.db"),
+            summaries,
+            id,
+        )?;
+        let indexed = Lineage { parent, root: None };
+        if indexed
+            .parent
+            .as_deref()
+            .is_some_and(|parent| self.guard.lists_id(AGENT, parent))
+        {
+            return Ok(indexed);
+        }
+        let directory = check_directories(self.root, &self.root.join("conversations"));
+        if !self.guard.exclusions().has_session_ids() && directory.is_err() {
+            return Ok(indexed);
+        }
+        if !directory? {
+            return Ok(indexed);
+        }
+        let database = native_database(self.root, id);
+        let unreadable = || {
+            metadata_unavailable(
+                &database,
+                "Antigravity trajectory metadata could not be read",
+            )
+        };
+        if sqlite::regular(&database)
+            .map_err(|_| unreadable())?
+            .is_none()
+        {
+            return Ok(indexed);
+        }
+        if keep.is_none()
+            && let Some(saved) = self.cached_lineage(id, &database)
+        {
+            let links = saved.links.clone();
+            self.native.borrow_mut().insert(id.to_owned(), saved);
+            return Ok(links.with_index(indexed.parent));
+        }
+        let (snapshot, version) = sqlite::guarded_snapshot(&database, self.staging, &self.guard)
+            .map_err(|_| unreadable())?;
+        let connection = sqlite::open(&snapshot).map_err(|_| unreadable())?;
+        let lineage = Lineage::read(&connection, id).map_err(|_| {
+            malformed_metadata(
+                &database,
+                "Antigravity trajectory metadata could not be decoded",
+            )
+        })?;
+        if let Some(keep) = keep {
+            *keep = Some(snapshot);
+        } else {
+            self.native.borrow_mut().insert(
+                id.to_owned(),
+                NativeLineage {
+                    version,
+                    links: lineage.clone(),
+                },
+            );
+        }
+        Ok(lineage.with_index(indexed.parent))
+    }
+
+    fn cached_lineage(&self, id: &str, database: &Path) -> Option<NativeLineage> {
+        let saved = self
+            .memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .native
+            .get(id)
+            .cloned()?;
+        (fingerprint(&sqlite::dependencies(database)).ok()? == saved.version).then_some(saved)
+    }
+
+    fn lineage(
+        &self,
+        id: &str,
+        summaries: Option<&Arc<PrivateSnapshot>>,
+        mut keep: Option<&mut Option<Arc<PrivateSnapshot>>>,
+    ) -> std::result::Result<Option<Lineage>, Diagnostic> {
+        if self.guard.exclusions().is_empty() || !valid_id(id) {
+            return Ok(Some(Lineage::default()));
+        }
+        let summaries = if summaries.is_some() || self.summaries.get().is_some() {
+            summaries
+        } else {
+            self.snapshot
+                .get_or_init(|| {
+                    let db = self.summary_database()?;
+                    snapshot_summaries(self, &db, self.staging).unwrap_or_else(|diag| {
+                        self.summary_failure.get_or_init(|| diag);
+                        None
+                    })
+                })
+                .as_ref()
+                .map(|(snapshot, _)| snapshot)
+        };
+        let mut lineage = visible_lineage(
+            id,
+            |current| {
+                if let Some(saved) = self.lineages.borrow().get(current) {
+                    return saved.clone();
+                }
+                if current != id && self.hidden(current) {
+                    return Ok(Lineage::default());
+                }
+                let result = self.read_lineage(current, summaries.map(Arc::as_ref), keep.take());
+                self.lineages
+                    .borrow_mut()
+                    .insert(current.to_owned(), result.clone());
+                result
+            },
+            |ancestor| self.guard.lists_id(AGENT, ancestor),
+            || {
+                malformed_metadata(
+                    &native_database(self.root, id),
+                    "Invalid Antigravity conversation lineage",
+                )
+            },
+        )?;
+        if let Some(lineage) = &mut lineage
+            && lineage
+                .parent
+                .as_deref()
+                .is_some_and(|parent| self.hidden_ancestor(id, parent))
+        {
+            lineage.parent = None;
+        }
+        Ok(lineage)
+    }
+
+    pub(super) fn omit(
+        &self,
+        id: &str,
+        snapshot: Option<&Arc<PrivateSnapshot>>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        match self.lineage(id, snapshot, None) {
+            Ok(lineage) => lineage.is_none(),
+            Err(diag) => {
+                diagnostics.push(diag);
+                false
+            }
+        }
+    }
+
+    pub(super) fn check_lineage(
+        &self,
+        raw: &RawSession,
+        deps: &mut Dependencies,
+        retain: bool,
+    ) -> Result<()> {
+        if self.guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        if self.strict && deps.live {
+            self.reuse(&raw.key.id)?;
+        }
+        match self.lineage(
+            &raw.key.id,
+            raw.snapshot.as_ref(),
+            retain.then_some(&mut deps.native_snapshot),
+        ) {
+            Ok(Some(lineage)) => deps.lineage = Some(lineage),
+            Ok(None) => return Err(self.guard.excluded()),
+            Err(_) if self.hidden(&raw.key.id) => return Err(self.guard.excluded()),
+            Err(diag) => deps.lineage_failure = Some(diag),
+        }
+        Ok(())
     }
 
     pub(super) fn skip(&self, id: &str) -> bool {
@@ -417,16 +614,21 @@ impl<'a> Policy<'a> {
             return Ok(());
         }
         let ancestor = saved.hidden_ancestors.get(id).cloned();
+        let hidden = saved.hidden_index.clone();
         let summaries = saved.summaries.clone();
-        let mappings = Arc::clone(&saved.mappings);
+        let mappings = saved.mappings.clone();
         drop(memo);
-        if ancestor.is_some_and(|id| !self.hidden(&id)) {
+        if ancestor.is_some_and(|id| !self.hidden(&id))
+            || hidden.is_some_and(|names| names.iter().any(|id| !self.skip(id)))
+        {
             return Ok(());
         }
         if let Some(summaries) = summaries {
             self.summaries.get_or_init(|| summaries);
         }
-        self.mappings.get_or_init(|| mappings);
+        if let Some(mappings) = mappings {
+            self.mappings.get_or_init(|| mappings);
+        }
         Ok(())
     }
 
@@ -434,6 +636,7 @@ impl<'a> Policy<'a> {
         &self,
         raw: &RawSession,
         deps: &mut Dependencies,
+        retain: bool,
     ) -> Result<Option<Fingerprint>> {
         if !self.strict && self.guard.exclusions().is_empty() {
             if deps.live {
@@ -442,14 +645,22 @@ impl<'a> Policy<'a> {
             return Ok(None);
         }
         let before = fingerprint(&raw.dependencies)?;
+        self.check_lineage(raw, deps, retain)?;
+        if deps.lineage_failure.is_some() {
+            return Ok(None);
+        }
         if !self.strict && raw.fingerprint != before {
             return Err(changed());
         }
         if deps.live {
-            if self.strict {
+            if self.strict && self.summaries.get().is_none() {
                 self.reuse(&raw.key.id)?;
             }
-            deps.metadata = self.metadata(deps, &raw.key.id, raw.snapshot.as_ref());
+            let snapshot = raw
+                .snapshot
+                .as_ref()
+                .or_else(|| self.snapshot.get()?.as_ref().map(|(snapshot, _)| snapshot));
+            deps.metadata = self.metadata(deps, &raw.key.id, snapshot);
         }
         let current = if self.strict && deps.live {
             Self::mark(raw, deps)?
@@ -570,7 +781,13 @@ impl<'a> Policy<'a> {
                 path.file_name()
             }
             .and_then(|s| s.to_str());
-            if self.guard.hides(&path) | id.is_some_and(|id| self.skip(id)) {
+            if self.guard.hides(&path) {
+                if let Some(id) = id {
+                    self.hidden(id);
+                }
+                continue;
+            }
+            if self.wanted.is_some_and(|key| id != Some(&key.id)) {
                 continue;
             }
             if !native {
@@ -606,25 +823,49 @@ impl<'a> Policy<'a> {
         ids
     }
 
+    fn reuse_catalog(&self, version: &Fingerprint) -> bool {
+        let memo = self
+            .memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(saved) = memo.as_ref().filter(|saved| saved.version == *version) else {
+            return false;
+        };
+        let (Some(hidden), Some(catalog)) = (&saved.hidden_index, &saved.summaries) else {
+            return false;
+        };
+        let hidden = Arc::clone(hidden);
+        let catalog = Arc::clone(catalog);
+        drop(memo);
+        if hidden.iter().any(|id| !self.skip(id)) || catalog.keys().any(|id| self.skip(id)) {
+            return false;
+        }
+        self.hidden_index.get_or_init(|| hidden);
+        self.summaries.get_or_init(|| catalog);
+        true
+    }
+
     fn summary_ids(
         &self,
         snapshot: &PrivateSnapshot,
-        ids: &mut BTreeSet<String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<()> {
         let connection = sqlite::open(snapshot)?;
-        let mut statement =
-            connection.prepare("SELECT conversation_id FROM conversation_summaries")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut names = BTreeSet::new();
         let mut invalid = false;
-        for row in rows {
-            match row {
-                Ok(id) if valid_id(&id) => {
-                    if !self.skip(&id) {
-                        ids.insert(id);
+        for table in ["conversation_summaries", "conversation_parents"] {
+            if !metadata::index_columns(&connection, table)?.contains("conversation_id") {
+                continue;
+            }
+            let mut statement =
+                connection.prepare(&format!("SELECT conversation_id FROM {table}"))?;
+            for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+                match row {
+                    Ok(id) if valid_id(&id) => {
+                        names.insert(id);
                     }
+                    _ => invalid = true,
                 }
-                _ => invalid = true,
             }
         }
         if invalid {
@@ -632,8 +873,11 @@ impl<'a> Policy<'a> {
                 &self.root.join("conversation_summaries.db"),
                 "Antigravity conversation summaries could not be fully decoded",
             ));
+            self.parents_failed.set(true);
         }
-        let catalog = metadata::catalog(&connection, &serde_json::to_string(ids)?, self)?;
+        let (hidden, visible): (Vec<_>, Vec<_>) = names.into_iter().partition(|id| self.skip(id));
+        let catalog = metadata::catalog(&connection, &serde_json::to_string(&visible)?, self)?;
+        self.hidden_index.get_or_init(|| Arc::new(hidden));
         self.summaries.get_or_init(|| Arc::new(catalog));
         Ok(())
     }
@@ -855,6 +1099,40 @@ impl<'a> Policy<'a> {
         Ok(discovery)
     }
 
+    fn load_index(&self, before: Option<&Fingerprint>, diagnostics: &mut Vec<Diagnostic>) {
+        if self.wanted.is_none()
+            && !self.guard.exclusions().is_empty()
+            && before.is_some_and(|version| self.reuse_catalog(version))
+        {
+            return;
+        }
+        let Some(db) = self.summary_database() else {
+            return;
+        };
+        match snapshot_summaries(self, &db, self.staging) {
+            Ok(Some((snap, version))) => {
+                if self.wanted.is_none() && self.summary_ids(&snap, diagnostics).is_err() {
+                    let failure = malformed_metadata(
+                        &db,
+                        "Antigravity conversation summaries could not be fully decoded",
+                    );
+                    self.summary_failure.get_or_init(|| failure.clone());
+                    diagnostics.push(failure);
+                }
+                self.snapshot.get_or_init(|| Some((snap, version)));
+            }
+            Ok(None) if self.strict => diagnostics.push(metadata_unavailable(
+                &db,
+                "Antigravity conversation summary database is unavailable",
+            )),
+            Ok(None) => {}
+            Err(diag) => {
+                self.summary_failure.get_or_init(|| diag.clone());
+                diagnostics.push(diag);
+            }
+        }
+    }
+
     fn live(
         &self,
         lookup: Option<&dyn DiscoveryLookup>,
@@ -873,44 +1151,36 @@ impl<'a> Policy<'a> {
         };
         let shared = self.shared();
         let db = self.root.join("conversation_summaries.db");
-        let mut snapshot = None;
-        let before = if self.strict {
-            fingerprint(&shared).ok()
+        let before = if self.strict || !self.guard.exclusions().is_empty() {
+            let before = fingerprint(&shared).ok();
+            self.load_index(before.as_ref(), diagnostics);
+            before
         } else {
             None
         };
-        if self.strict && self.summary_database().is_some() {
-            match snapshot_summaries(self, &db, self.staging) {
-                Ok(Some((snap, _))) => {
-                    if self.wanted.is_none()
-                        && self.summary_ids(&snap, &mut ids, diagnostics).is_err()
-                    {
-                        diagnostics.push(malformed_metadata(
-                            &db,
-                            "Antigravity conversation summaries could not be fully decoded",
-                        ));
-                    }
-                    snapshot = Some(snap);
-                }
-                Ok(None) => diagnostics.push(metadata_unavailable(
-                    &db,
-                    "Antigravity conversation summary database is unavailable",
-                )),
-                Err(diag) => {
-                    self.summary_failure.get_or_init(|| diag.clone());
-                    diagnostics.push(diag);
-                }
-            }
-        }
+        let snapshot = self
+            .snapshot
+            .get()
+            .and_then(Option::as_ref)
+            .map(|(snap, _)| snap);
         if self.strict && self.wanted.is_none() {
+            if let Some(catalog) = self.summaries.get() {
+                ids.extend(
+                    catalog
+                        .iter()
+                        .filter(|(_, row)| row.present)
+                        .map(|(id, _)| id.clone()),
+                );
+            }
             self.mappings
                 .get_or_init(|| Arc::new(Workspaces::load(self.root, Some(self), None)));
         }
+        ids.retain(|id| !self.skip(id));
         for id in &ids {
-            if self.skip(id) {
+            if self.omit(id, snapshot, diagnostics) {
                 continue;
             }
-            match self.candidate(id, &shared, snapshot.as_ref(), lookup, diagnostics) {
+            match self.candidate(id, &shared, snapshot, lookup, diagnostics) {
                 Ok(Some(candidate)) => {
                     chosen.insert(id.clone(), candidate);
                 }
@@ -939,15 +1209,16 @@ impl<'a> Policy<'a> {
             if fingerprint(&shared)? != before {
                 return Err(changed());
             }
-            if self.wanted.is_none()
-                && let Some(mappings) = self.mappings.get()
-            {
+            if self.wanted.is_none() {
+                let complete_index = !self.supplement_failed.get() && !self.parents_failed.get();
                 let memo = Memo {
                     version: before,
                     ids,
                     hidden_ancestors: self.hidden_ancestors.take(),
-                    summaries: self.summaries.get().cloned(),
-                    mappings: Arc::clone(mappings),
+                    summaries: self.summaries.get().filter(|_| complete_index).cloned(),
+                    hidden_index: self.hidden_index.get().filter(|_| complete_index).cloned(),
+                    mappings: self.mappings.get().cloned(),
+                    native: self.native.take(),
                 };
                 *self
                     .memo

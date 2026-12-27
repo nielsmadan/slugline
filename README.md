@@ -15,7 +15,7 @@ Slimetrail still ships its own session readers pending migration to Slugline.
 ## Design
 
 - Callers own their index, persistent cache and resume state. Readers can reuse parsed Codex
-  titles and Antigravity indexing metadata while the source fingerprints match. Those in-memory
+  titles and Antigravity metadata while the source fingerprints match. Those in-memory
   caches expire with the reader.
 - Versioned model: `SCHEMA_VERSION` is 1. Entries carry a fine-grained `EntryOrigin` and the
   backward-compatible `automated` flag.
@@ -76,11 +76,11 @@ A session id excludes every file or folder below a source root whose name contai
 itself and everything under it, however it is spelled. Each skipped entry is reported as `EXCLUDED`
 and the read is incomplete; a missing or invalid list raises before any store is opened.
 
-The list matches names and paths, never contents, so forks, copies and other lineage are yours to
-list. Listing a Codex root session leaves its child threads readable: their files carry the child's
-id, and a child can hold its parent's text, so list the children too. Passing the list to a usage
-call applies it only to that call. See [the exclusion list
-contract](spec/usage/README.md#exclusion-list) for the exact rules and limits.
+Listing an Antigravity conversation ID also excludes descendants identified by the conversation
+index or native metadata. The usage reader can inspect an unlisted child's metadata to make that
+check. List Codex child threads, forks and copies separately. Passing the list to a usage call
+applies it only to that call. See the [exclusion list contract](spec/usage/README.md#exclusion-list)
+for the exact rules and limits.
 
 ## Checks
 

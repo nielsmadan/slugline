@@ -94,6 +94,9 @@ takes its own list and applies its own matching and coverage rules.
 - Use full `agent:id` keys. IDs contain ASCII letters, digits, `-` and `_`. A Devin child uses
   `devin:parent/agent`. Listing the parent covers its children. Listing a child leaves the main
   chain and visible siblings available.
+- Listing an Antigravity session ID also covers descendants. The reader checks the parent chain
+  and the top-level ID in the child's metadata before reading its transcript. Use a session ID
+  to exclude a family. A path can hide one conversation's files or a source of shared metadata.
 - An ID matches literally and case-sensitively anywhere in a file or directory name below any
   store directory or archive. The agent prefix scopes exact session and database matches.
 - List absolute paths to cover a file or directory and its descendants. Existing symlinks resolve
@@ -103,7 +106,7 @@ takes its own list and applies its own matching and coverage rules.
 - List both key and path to keep a renamed transcript closed. An unlisted filename can require a
   header read to identify the session. With only the ID listed, a file whose name lacks it is read
   again each time the file changes, such as when it grows. List moved files, hard links, copies,
-  forks and child threads separately when their names lack the listed ID.
+  forks and Codex child threads separately when their names lack the listed ID.
 - A listed companion can hide the session even when the file is absent. Examples include Droid
   settings, Cursor chat metadata and Antigravity annotations or either export. Shared archive
   probes check possible Droid, Cursor and Antigravity companions before identifying the format.
@@ -134,6 +137,11 @@ and reconciliation of both legacy exports. See the
 [conversation rules](https://github.com/nielsmadan/slugline/blob/main/spec/README.md#antigravity-conversations).
 Use `source_for_in` or `registry_in` with a private `0700` staging directory for SQLite snapshots.
 Sessions can share a snapshot. Keep the directory until the last handle is dropped.
+
+Antigravity discovery without exclusions resolves native parents during parsing. With exclusions,
+it can snapshot each unlisted conversation database during discovery to check ancestry. Reuse the
+same reader for repeated searches. It retains the links from the last full inventory while each
+database and its sidecars have the same fingerprint. Each search reapplies the index and exclusions.
 
 Pass a `DiscoveryLookup` to `inventory` or `discover_with` to supply a `KnownSource` by source
 name. Keep its key, dependency paths and fingerprint together. Devin and OpenCode can skip

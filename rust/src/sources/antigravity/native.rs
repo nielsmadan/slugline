@@ -1,5 +1,5 @@
 use super::{
-    metadata::workspace_path,
+    metadata::{MAX_METADATA_BYTES, workspace_path},
     proto::{Malformed, Message},
     steps::{
         ASK_QUESTION, CANCELED, CHECKPOINT, CODE_ACTION, CONVERSATION_HISTORY, Call, DONE,
@@ -9,7 +9,7 @@ use super::{
     },
 };
 use crate::{Result, sources::sqlite};
-use rusqlite::{Connection, OptionalExtension, Row, types::ValueRef};
+use rusqlite::{Connection, Row, types::ValueRef};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -559,21 +559,26 @@ pub(super) fn read(
     Ok(result)
 }
 
-pub(super) fn workspace(connection: &Connection) -> Result<Option<PathBuf>> {
+pub(super) fn trajectory<T>(
+    connection: &Connection,
+    fields: &[u32],
+    decode: impl FnOnce(&Message<'_>) -> Result<T>,
+) -> Result<Option<T>> {
     if !sqlite::table_exists(connection, "trajectory_metadata_blob")? {
         return Ok(None);
     }
-    let data: Option<Vec<u8>> = connection
-        .query_row(
-            "SELECT data FROM trajectory_metadata_blob WHERE id='main'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(data) = data else {
+    let mut statement = connection.prepare(
+        "SELECT CASE WHEN length(data) <= ?1 THEN data END FROM trajectory_metadata_blob WHERE id='main'",
+    )?;
+    let mut rows = statement.query([MAX_METADATA_BYTES])?;
+    let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let metadata = Message::parse(&data)?;
+    let data = blob(row, 0)?.ok_or(Malformed)?;
+    decode(&Message::selected(data, fields)?).map(Some)
+}
+
+pub(super) fn workspace(metadata: &Message<'_>) -> Result<Option<PathBuf>> {
     for workspace in metadata.messages(1)? {
         if let Some(uri) = workspace.text(1)?
             && let Some(path) = workspace_path(uri)

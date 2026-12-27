@@ -1,4 +1,7 @@
-use super::Policy;
+use super::{
+    Policy,
+    lineage::{MAX_LINEAGE, linked_id},
+};
 use crate::{
     Agent, Diagnostic,
     sources::{Fingerprint, PrivateSnapshot, jsonl::scan::open_regular, sqlite, value::diagnostic},
@@ -14,8 +17,7 @@ use std::{
 };
 
 const MAX_ANNOTATION_BYTES: u64 = 1024 * 1024;
-const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_LINEAGE: usize = 64;
+pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 type Mapping = BTreeMap<String, BTreeSet<PathBuf>>;
 
@@ -271,10 +273,16 @@ pub(super) fn read_annotation(path: &Path) -> (Annotation, Option<Diagnostic>) {
 }
 
 #[derive(Default, Clone)]
+struct FieldErrors {
+    metadata: bool,
+    parent: bool,
+}
+
+#[derive(Default, Clone)]
 pub(super) struct Summary {
     pub(super) modified: Option<i64>,
     pub(super) present: bool,
-    invalid: bool,
+    errors: FieldErrors,
     pub(super) title: Option<String>,
     pub(super) cwd: Option<PathBuf>,
     pub(super) parent: Option<String>,
@@ -356,6 +364,18 @@ fn workspace_cwd(raw_uris: &str) -> Option<PathBuf> {
 pub(super) type Catalog = BTreeMap<String, Summary>;
 
 const FILTER: &str = "conversation_id COLLATE BINARY IN (SELECT value FROM json_each(?1))";
+const PARENT_FILTER: &str =
+    "CAST(conversation_id AS TEXT) COLLATE BINARY IN (SELECT value FROM json_each(?1))";
+
+pub(super) fn index_columns(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> crate::Result<BTreeSet<String>> {
+    Ok(sqlite::columns(conn, table)?
+        .into_iter()
+        .map(|column| column.to_ascii_lowercase())
+        .collect())
+}
 
 fn field<T: rusqlite::types::FromSql>(
     row: &rusqlite::Row,
@@ -372,12 +392,20 @@ fn clean(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-fn decode(row: &rusqlite::Row, strict: bool) -> Summary {
+fn parent(row: &rusqlite::Row, column: usize, id: &str) -> rusqlite::Result<Option<String>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .filter(|parent| linked_id(id, parent).is_some()))
+}
+
+fn decode(row: &rusqlite::Row, id: &str, strict: bool) -> Summary {
     let mut invalid = false;
     let title = clean(field(row, 1, &mut invalid)).or_else(|| clean(field(row, 2, &mut invalid)));
     let uris = clean(field(row, 3, &mut invalid));
     let cwd = uris.as_deref().and_then(workspace_cwd);
-    let parent = clean(field(row, 4, &mut invalid));
+    let parent = parent(row, 4, id);
+    let parent_invalid = parent.is_err();
+    let parent = parent.unwrap_or_default();
     let subagent = parent.is_some() || clean(field(row, 5, &mut invalid)).is_some();
     let step_count = field(row, 6, &mut invalid);
     let time = clean(field(row, 7, &mut invalid));
@@ -389,7 +417,10 @@ fn decode(row: &rusqlite::Row, strict: bool) -> Summary {
         && (time.is_some() && modified.is_none()
             || uris.is_some_and(|u| u != "[]" && cwd.is_none()));
     Summary {
-        invalid,
+        errors: FieldErrors {
+            metadata: invalid,
+            parent: parent_invalid,
+        },
         present: true,
         title,
         cwd,
@@ -408,7 +439,7 @@ pub(super) fn catalog(
 ) -> crate::Result<Catalog> {
     let strict = policy.strict;
     let mut catalog = Catalog::new();
-    let cols = sqlite::columns(conn, "conversation_summaries")?;
+    let cols = index_columns(conn, "conversation_summaries")?;
     if strict {
         sqlite::require(
             &cols,
@@ -418,7 +449,7 @@ pub(super) fn catalog(
     }
     if cols.contains("conversation_id") {
         let query = format!(
-            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries WHERE {FILTER}",
+            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries WHERE {PARENT_FILTER}",
             sqlite::optional(&cols, "title"),
             sqlite::optional(&cols, "preview"),
             sqlite::optional(&cols, "workspace_uris"),
@@ -434,17 +465,22 @@ pub(super) fn catalog(
         let mut statement = conn.prepare(&query)?;
         let mut rows = statement.query([ids])?;
         while let Some(row) = rows.next()? {
-            catalog
-                .entry(row.get(0)?)
-                .or_insert_with(|| decode(row, strict));
+            let id: String = row.get(0)?;
+            let summary = decode(row, &id, strict);
+            catalog.entry(id).or_insert(summary);
         }
     }
-    if strict {
-        let parents = supplement_parents(conn, ids, &mut catalog);
-        let fts = supplement_fts(conn, ids, &mut catalog);
-        if parents.is_err() || fts.is_err() {
-            policy.supplement_failed.set(true);
-        }
+    let parents = supplement_parents(conn, ids, &mut catalog);
+    let fts = if strict {
+        supplement_fts(conn, ids, &mut catalog)
+    } else {
+        Ok(())
+    };
+    if parents.is_err() {
+        policy.parents_failed.set(true);
+    }
+    if parents.is_err() || fts.is_err() {
+        policy.supplement_failed.set(true);
     }
     Ok(catalog)
 }
@@ -525,21 +561,153 @@ fn supplement_parents(
     ids: &str,
     catalog: &mut Catalog,
 ) -> crate::Result<()> {
-    if sqlite::table_exists(conn, "conversation_parents")? {
-        let mut statement = conn.prepare(&format!(
-            "SELECT conversation_id,parent_id FROM conversation_parents WHERE {FILTER}"
-        ))?;
-        let mut rows = statement.query([ids])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            if let Some(summary) = catalog.get_mut(&id)
-                && summary.parent.is_none()
-            {
-                summary.parent = clean(field(row, 1, &mut summary.invalid));
-            }
-        }
+    if !index_columns(conn, "conversation_parents")?.is_empty() {
+        parent_rows(
+            conn,
+            ids,
+            "conversation_parents",
+            "parent_id",
+            |id, parent| {
+                let summary = catalog.entry(id).or_default();
+                if summary.parent.is_none() {
+                    summary.errors.parent |= parent.is_err();
+                    summary.parent = parent.unwrap_or_default();
+                }
+            },
+        )?;
     }
     Ok(())
+}
+
+fn parent_rows(
+    conn: &rusqlite::Connection,
+    ids: &str,
+    table: &str,
+    column: &str,
+    mut add: impl FnMut(String, rusqlite::Result<Option<String>>),
+) -> crate::Result<()> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT conversation_id,{column} FROM {table} WHERE {PARENT_FILTER}"
+    ))?;
+    let mut rows = statement.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let value = parent(row, 1, &id);
+        add(id, value);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct IndexedParents {
+    pub(crate) links: BTreeMap<String, String>,
+    malformed: BTreeSet<String>,
+    incomplete: bool,
+}
+
+impl IndexedParents {
+    pub(crate) fn unreadable(&self, id: &str) -> bool {
+        self.malformed.contains(id) || (self.incomplete && !self.links.contains_key(id))
+    }
+
+    fn add_table(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table: &str,
+        column: &str,
+        visible: &impl Fn(&str) -> bool,
+    ) -> crate::Result<()> {
+        let columns = index_columns(conn, table)?;
+        if columns.is_empty() || (table == "conversation_summaries" && !columns.contains(column)) {
+            return Ok(());
+        }
+        let mut statement = conn.prepare(&format!(
+            "SELECT conversation_id FROM {table} WHERE {column} IS NOT NULL"
+        ))?;
+        let mut ids = Vec::new();
+        for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+            match row {
+                Ok(id) if super::valid_id(&id) && visible(&id) => ids.push(id),
+                Ok(_) => {}
+                Err(_) => self.incomplete = true,
+            }
+        }
+        parent_rows(
+            conn,
+            &serde_json::to_string(&ids)?,
+            table,
+            column,
+            |id, parent| {
+                if self.links.contains_key(&id) {
+                    return;
+                }
+                match parent {
+                    Ok(Some(parent)) => {
+                        self.links.insert(id, parent);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.malformed.insert(id);
+                    }
+                }
+            },
+        )
+    }
+}
+
+pub(crate) fn indexed_parents(
+    conn: &rusqlite::Connection,
+    visible: impl Fn(&str) -> bool,
+) -> IndexedParents {
+    let mut parents = IndexedParents::default();
+    for (table, column) in [
+        ("conversation_summaries", "parent_conversation_id"),
+        ("conversation_parents", "parent_id"),
+    ] {
+        if parents.add_table(conn, table, column, &visible).is_err() {
+            parents.incomplete = true;
+        }
+    }
+    parents
+}
+
+pub(super) fn indexed_parent(
+    policy: &Policy,
+    database: &Path,
+    snapshot: Option<&PrivateSnapshot>,
+    id: &str,
+) -> std::result::Result<Option<String>, Diagnostic> {
+    if let Some(failure) = policy.summary_failure.get() {
+        return Err(failure.clone());
+    }
+    let parent = |summary: Option<&Summary>| {
+        let parent = summary.and_then(|row| row.parent.clone());
+        if summary.is_some_and(|row| row.errors.parent)
+            || (parent.is_none() && policy.parents_failed.get())
+        {
+            return Err(invalid_summary(database));
+        }
+        Ok(parent)
+    };
+    if let Some(catalog) = policy.summaries.get() {
+        return parent(catalog.get(id));
+    }
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    let connection = sqlite::open(snapshot).map_err(|_| {
+        metadata_unavailable(
+            database,
+            "Antigravity summaries database could not be opened",
+        )
+    })?;
+    let summary = catalog(&connection, &serde_json::json!([id]).to_string(), policy)
+        .map_err(|_| invalid_summary(database))?
+        .remove(id)
+        .unwrap_or_default();
+    let result = parent(Some(&summary));
+    policy.queried.borrow_mut().insert(id.to_owned(), summary);
+    result
 }
 
 fn supplement_fts(
@@ -562,16 +730,16 @@ fn supplement_fts(
     let mut seen = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let Some(summary) = catalog.get_mut(&id) else {
+        let Some(summary) = catalog.get_mut(&id).filter(|summary| summary.present) else {
             continue;
         };
         let latest = (
-            field::<i64>(row, 1, &mut summary.invalid),
-            field::<String>(row, 2, &mut summary.invalid),
-            field::<String>(row, 3, &mut summary.invalid),
+            field::<i64>(row, 1, &mut summary.errors.metadata),
+            field::<String>(row, 2, &mut summary.errors.metadata),
+            field::<String>(row, 3, &mut summary.errors.metadata),
         );
         if let Some(previous) = seen.get(&id) {
-            summary.invalid |= previous != &latest;
+            summary.errors.metadata |= previous != &latest;
             continue;
         }
         seen.insert(id, latest.clone());
@@ -582,7 +750,7 @@ fn supplement_fts(
             && let Some(workspace) = clean(workspace)
         {
             summary.cwd = workspace_path(&workspace);
-            summary.invalid |= summary.cwd.is_none();
+            summary.errors.metadata |= summary.cwd.is_none();
         }
     }
     Ok(())
@@ -667,6 +835,9 @@ pub(super) fn read_summary(
         );
     };
     lineage(policy, database, id, |key| {
+        if let Some(summary) = policy.queried.borrow_mut().remove(key) {
+            return query_conversation(policy, Some(&tx), database, key, summary);
+        }
         catalog(&tx, &serde_json::json!([key]).to_string(), policy).map_or_else(
             |_| (Summary::default(), Some(invalid_summary(database))),
             |mut rows| {
@@ -727,23 +898,16 @@ fn query_conversation(
     id: &str,
     mut summary: Summary,
 ) -> (Summary, Option<Diagnostic>) {
-    let mut failure = summary.invalid.then(|| invalid_summary(database));
+    let mut failure =
+        (summary.errors.metadata || summary.errors.parent).then(|| invalid_summary(database));
     if !policy.strict
         && failure.is_none()
         && let Some(conn) = conn
     {
         failure = query_fts(conn, database, id, &mut summary);
     }
-    if let Some(parent) = &summary.parent {
+    if summary.parent.is_some() {
         summary.subagent = Some(crate::EntryOrigin::Subagent);
-        if !super::valid_id(parent) || parent == id {
-            if policy.strict {
-                failure = Some(invalid_summary(database));
-            }
-            if policy.strict || !policy.guard.exclusions().is_empty() {
-                summary.parent = None;
-            }
-        }
     }
     (summary, failure)
 }

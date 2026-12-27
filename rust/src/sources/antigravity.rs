@@ -2,6 +2,7 @@
 //! Matching exports supply missing text or replace an unavailable database.
 
 mod discovery;
+mod lineage;
 mod metadata;
 mod native;
 mod proto;
@@ -26,10 +27,12 @@ use crate::{
 use crate::{exclude::Guard, sources::Inventory};
 pub(crate) use discovery::local_paths;
 use discovery::{Policy, legacy};
+pub(crate) use lineage::{Lineage, visible_lineage};
 use metadata::{
     Annotation, Summary, malformed_metadata, needs_recheck, read_annotation, read_summary,
     resolve_cwd, snapshot_summaries, workspace_mapping_files,
 };
+pub(crate) use metadata::{IndexedParents, indexed_parents};
 use records::Emitter;
 use serde_json::Value;
 use std::{
@@ -45,6 +48,7 @@ use steps::Logs;
 const STORE_ENUMERATION: &str = "Required session store could not be enumerated";
 const SESSION_METADATA: &str = "Session metadata could not be read";
 const NATIVE_ENUMERATION: &str = "Antigravity native conversations could not be enumerated";
+const NATIVE_UNREAD: &str = "Antigravity native conversation could not be read";
 
 /// Reads Antigravity CLI conversations and metadata. Outside indexing, `Source::parse` supports
 /// byte offsets for export-only sessions. Native databases require whole reads.
@@ -201,6 +205,9 @@ struct Dependencies {
     transcript: Option<PathBuf>,
     annotation: Option<PathBuf>,
     native: Option<PathBuf>,
+    native_snapshot: Option<Arc<PrivateSnapshot>>,
+    lineage: Option<Lineage>,
+    lineage_failure: Option<Diagnostic>,
     legacy: Option<PathBuf>,
     local: Vec<PathBuf>,
     live: bool,
@@ -259,18 +266,26 @@ fn open_native(
     guard: &Guard,
     database: &Path,
     staging: Option<&Path>,
+    retained: Option<&Arc<PrivateSnapshot>>,
 ) -> std::result::Result<(Arc<PrivateSnapshot>, rusqlite::Connection), NativeOpenError> {
-    const UNREAD: &str = "Antigravity native conversation could not be read";
-    let unavailable =
-        |transient| NativeOpenError::Unavailable(NativeFailure::new(database, UNREAD, transient));
-    let (snapshot, _) =
-        sqlite::guarded_snapshot(database, staging, guard).map_err(|err| match err {
-            Error::Excluded(_) => NativeOpenError::Excluded(err),
-            _ => unavailable(true),
-        })?;
-    let connection = sqlite::open(&snapshot)
-        .and_then(|connection| native::check(&connection).map(|()| connection))
-        .map_err(|_| unavailable(false))?;
+    let unavailable = |transient| {
+        NativeOpenError::Unavailable(NativeFailure::new(database, NATIVE_UNREAD, transient))
+    };
+    let snapshot = if let Some(snapshot) = retained {
+        guard.refresh_paths();
+        if sqlite::hidden_store(guard, database, staging) {
+            return Err(NativeOpenError::Excluded(guard.excluded()));
+        }
+        Arc::clone(snapshot)
+    } else {
+        sqlite::guarded_snapshot(database, staging, guard)
+            .map_err(|err| match err {
+                Error::Excluded(_) => NativeOpenError::Excluded(err),
+                _ => unavailable(true),
+            })?
+            .0
+    };
+    let connection = sqlite::open(&snapshot).map_err(|_| unavailable(false))?;
     Ok((snapshot, connection))
 }
 
@@ -385,12 +400,18 @@ impl Antigravity {
     ) -> Prepared {
         let Metadata {
             annotation,
-            summary,
+            mut summary,
             mut diagnostics,
             fallback,
             mapping_diagnostics,
             mut recheck,
         } = deps.metadata.clone();
+        if let Some(lineage) = &deps.lineage {
+            summary.parent.clone_from(&lineage.parent);
+            if summary.parent.is_some() {
+                summary.subagent = Some(EntryOrigin::Subagent);
+            }
+        }
         let origin = summary.subagent;
         let step_count = summary.step_count;
         let session = match seed {
@@ -442,6 +463,69 @@ impl Antigravity {
         )
     }
 
+    fn prepare_native(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies,
+        database: &Path,
+        connection: &rusqlite::Connection,
+        id: &str,
+    ) -> Prepared {
+        let summary = &deps.metadata.summary;
+        let needs_parent = summary.parent.is_none() && deps.lineage.is_none();
+        let trajectory = if needs_parent || summary.cwd.is_none() {
+            let fields: &[u32] = if !needs_parent {
+                &[1, 7]
+            } else if summary.cwd.is_some() {
+                &[5, 6]
+            } else {
+                &[1, 5, 6, 7]
+            };
+            native::trajectory(connection, fields, |message| {
+                let lineage = if needs_parent {
+                    Lineage::decode(id, message)?
+                } else {
+                    Lineage::default()
+                };
+                let workspace = if summary.cwd.is_none() {
+                    native::workspace(message)
+                } else {
+                    Ok(None)
+                };
+                Ok((lineage, workspace))
+            })
+        } else {
+            Ok(None)
+        };
+        let malformed = trajectory.is_err();
+        let (lineage, workspace) = match trajectory {
+            Ok(Some((lineage, workspace))) => (lineage, workspace),
+            Ok(None) | Err(_) => (Lineage::default(), Ok(None)),
+        };
+        let mut prepared = self.prepare(raw, deps, id, None, || {
+            workspace.map_err(|_| {
+                malformed_metadata(
+                    database,
+                    "Antigravity native workspace could not be decoded",
+                )
+            })
+        });
+        if malformed {
+            prepared.diagnostics.push(malformed_metadata(
+                database,
+                "Antigravity trajectory metadata could not be decoded",
+            ));
+        }
+        if let Some(parent) = lineage.parent {
+            prepared.session.parent = Some(SessionKey {
+                agent: Agent::Antigravity,
+                id: parent,
+            });
+            prepared.origin = Some(EntryOrigin::Subagent);
+        }
+        prepared
+    }
+
     fn parse_native(
         &self,
         raw: &RawSession,
@@ -458,14 +542,7 @@ impl Antigravity {
             step_count,
             mut diagnostics,
             recheck,
-        } = self.prepare(raw, deps, id, None, || {
-            native::workspace(&transaction).map_err(|_| {
-                malformed_metadata(
-                    database,
-                    "Antigravity native workspace could not be decoded",
-                )
-            })
-        });
+        } = self.prepare_native(raw, deps, database, &transaction, id);
         let mut logs = Logs::read(deps, self.bound.now_ms);
         diagnostics.extend(logs.diagnostics());
         session.source_updated_at = session.source_updated_at.max(
@@ -547,7 +624,7 @@ impl Antigravity {
     fn parse_impl(
         &self,
         policy: &Policy,
-        deps: &Dependencies,
+        mut deps: Dependencies,
         raw: &RawSession,
         options: &ParseOptions,
         observer: Option<&mut dyn ParseObserver>,
@@ -563,7 +640,7 @@ impl Antigravity {
         } else {
             raw.key.id.clone()
         };
-        let native_failure = match native_state(deps) {
+        let native_failure = match native_state(&deps) {
             Native::Absent => None,
             Native::Unreadable(failure) => Some(failure),
             Native::Readable(database) => {
@@ -571,9 +648,21 @@ impl Antigravity {
                     return Err(Error::ResumeRejected);
                 }
                 sqlite::require_full_read(Agent::Antigravity, options)?;
-                match open_native(&policy.guard, database, self.staging.as_deref()) {
+                match open_native(
+                    &policy.guard,
+                    database,
+                    self.staging.as_deref(),
+                    deps.native_snapshot.as_ref(),
+                ) {
+                    Ok((_snapshot, connection)) if native::check(&connection).is_ok() => {
+                        return self.parse_native(raw, &deps, database, &connection, &id, emit);
+                    }
                     Ok((_snapshot, connection)) => {
-                        return self.parse_native(raw, deps, database, &connection, &id, emit);
+                        let failure = NativeFailure::new(database, NATIVE_UNREAD, false);
+                        if deps.lineage.is_none() && deps.metadata.summary.parent.is_none() {
+                            deps.lineage = Lineage::read(&connection, &id).ok();
+                        }
+                        Some(failure)
                     }
                     Err(NativeOpenError::Excluded(err)) => return Err(err),
                     Err(NativeOpenError::Unavailable(failure)) => Some(failure),
@@ -581,12 +670,12 @@ impl Antigravity {
             }
         };
         let Some(failure) = native_failure else {
-            return self.parse_export(raw, deps, &id, options, observer, emit);
+            return self.parse_export(raw, &deps, &id, options, observer, emit);
         };
         if deps.transcript.is_none() {
-            return Ok(self.unreadable(raw, deps, &id, failure));
+            return Ok(self.unreadable(raw, &deps, &id, failure));
         }
-        let mut parsed = self.parse_export(raw, deps, &id, options, observer, emit)?;
+        let mut parsed = self.parse_export(raw, &deps, &id, options, observer, emit)?;
         parsed.diagnostics.push(failure.diagnostic);
         parsed.complete = false;
         parsed.recheck |= failure.transient;
@@ -817,7 +906,7 @@ fn discover_archived(
     }
     for path in archived_files {
         let id = session_id_from_path(&path);
-        if policy.skip_file(&path) {
+        if policy.skip_file(&path) || policy.omit(&id, None, diagnostics) {
             continue;
         }
         if !policy.lenient() && (!valid_id(&id) || path.to_str().is_none()) {
@@ -923,14 +1012,30 @@ impl Source for Antigravity {
             }
             sqlite::require_full_read(self.agent(), options)?;
         }
-        let before = policy.prepare_read(raw, &mut deps)?;
-        let parsed = self.parse_impl(&policy, &deps, raw, options, observer, emit)?;
+        let before = policy.prepare_read(raw, &mut deps, true)?;
+        if let Some(diagnostic) = deps.lineage_failure.take() {
+            let transient = diagnostic.code == "metadata_unavailable";
+            return Ok(self.unreadable(
+                raw,
+                &deps,
+                &raw.key.id,
+                NativeFailure {
+                    diagnostic,
+                    transient,
+                },
+            ));
+        }
+        let parsed = self.parse_impl(&policy, deps, raw, options, observer, emit)?;
         policy.finish(raw, parsed, before)
     }
 
     fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
         let policy = Policy::new(self, &self.bound, None).ok()?;
-        let deps = policy.checked(raw).ok()?;
+        let mut deps = policy.checked(raw).ok()?;
+        policy.check_lineage(raw, &mut deps, false).ok()?;
+        if deps.lineage_failure.is_some() {
+            return None;
+        }
         if !self.bound.indexing && !matches!(native_state(&deps), Native::Absent) {
             return None;
         }
@@ -948,8 +1053,9 @@ impl Source for Antigravity {
         let Ok(mut deps) = policy.checked(raw) else {
             return true;
         };
-        if self.bound.indexing {
-            return policy.prepare_read(raw, &mut deps).is_err();
+        if !policy.lenient() {
+            return policy.prepare_read(raw, &mut deps, false).is_err()
+                || deps.lineage_failure.is_some();
         }
         fingerprint(&raw.dependencies).map_or(true, |current| current != raw.fingerprint)
     }
@@ -1002,14 +1108,12 @@ pub(crate) fn parse_file_from_offset(
         },
         snapshot: None,
     };
-    reader.parse_impl(
-        &policy,
-        &Dependencies::standalone(path),
-        &raw,
-        options,
-        observer,
-        emit,
-    )
+    let mut deps = Dependencies::standalone(path);
+    policy.check_lineage(&raw, &mut deps, false)?;
+    if let Some(failure) = deps.lineage_failure {
+        return Err(Error::InvalidArgument(failure.message));
+    }
+    reader.parse_impl(&policy, deps, &raw, options, observer, emit)
 }
 
 #[cfg(test)]
@@ -1048,6 +1152,58 @@ mod tests {
     }
 
     #[test]
+    fn an_index_change_during_native_preflight_stops_emission() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing()
+        .with_exclusions(
+            crate::Exclusions::new(
+                BTreeSet::from([SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top".into(),
+                }]),
+                [],
+            )
+            .unwrap(),
+        );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child',NULL);",
+            )
+            .unwrap();
+        let native = rusqlite::Connection::open(native_database(root, "child")).unwrap();
+        native.execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+             INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+        ).unwrap();
+        let found = Antigravity::new(&ctx).discover(&ctx).unwrap();
+        let raw = &found.sessions[0];
+        let reader = Antigravity::new(&ctx);
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                index
+                    .execute(
+                        "UPDATE conversation_summaries SET parent_conversation_id='top'",
+                        [],
+                    )
+                    .unwrap();
+            })));
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after the index changed")
+        });
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+        assert!(reader.discover(&ctx).unwrap().sessions.is_empty());
+    }
+
+    #[test]
     fn native_snapshot_exclusion_after_preflight_stops_export_emission() {
         let dir = tempfile::tempdir().unwrap();
         let private = dir.path().join("private");
@@ -1075,7 +1231,7 @@ mod tests {
         symlink(private, root.join("conversations/child.db-wal")).unwrap();
         let result = reader.parse_impl(
             &policy,
-            &deps,
+            deps,
             raw,
             &ParseOptions::default(),
             None,

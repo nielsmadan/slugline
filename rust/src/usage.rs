@@ -266,16 +266,18 @@ fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_
             })
         })
         .collect();
-    for (((input, coverage), admitted), conflict) in sources
+    for (((input, coverage), entry), conflict) in sources
         .iter()
         .zip(&mut coverage)
-        .zip(admitted)
+        .zip(&admitted)
         .zip(conflicts)
     {
         if conflict {
             coverage.note(UsageCode::ConflictingAdmission, None, None, None);
-        } else if let Some(root) = admitted {
-            files::read(input, root, excluded, coverage, &mut facts, observe);
+        } else if let Some(root) = entry {
+            files::read(
+                input, root, &admitted, excluded, coverage, &mut facts, observe,
+            );
         }
     }
     let complete = coverage.iter().all(|source| source.complete);
