@@ -100,8 +100,10 @@ of the `main` row in the child's `trajectory_metadata_blob`. This is the direct 
 identifies the top-level conversation. Empty values, the conversation's own ID and invalid IDs
 are ignored. A parent marks the conversation as a subagent.
 
-An excluded session ID also excludes descendants. Discovery and reads check the parent chain and
-field 5, so a listed top-level ID still covers a child when an intermediate database is missing.
+A `paths` entry covers the named file or directory and everything under it. Listing a conversation
+by path leaves its descendants elsewhere readable unless the list also covers them. Listing its
+session ID under `sessions` excludes its descendants too. Discovery and reads check the parent chain
+and field 5, so a listed top-level ID still covers a child when an intermediate database is missing.
 The reader can inspect an unlisted child's metadata before deciding whether to read its steps or
 export. A malformed trajectory needed for the parent reports `malformed_metadata`. If the reader
 cannot check exclusions, it reports incomplete coverage and withholds the affected entries.

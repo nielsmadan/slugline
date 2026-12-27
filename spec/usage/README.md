@@ -141,9 +141,15 @@ skipped entry appears in the result. An excluded Antigravity `transcript_full.js
 back to `transcript.jsonl`, and neither does a listed one that is already gone. A missing path with
 `..` is tried both as written and with symlinks resolved first.
 
-Listing an Antigravity conversation ID also excludes descendants. The reader can inspect the
-child's metadata to check the direct parent chain and the top-level ID before opening its transcript.
-Each descendant left out this way produces an `EXCLUDED` diagnostic with no path or line number.
+For Antigravity, a `paths` entry covers the named file or directory and everything under it.
+Listing a conversation's transcript or `brain/<id>/` directory leaves its descendants elsewhere
+readable unless the list also covers them. Listing the conversation ID under `sessions` excludes
+its descendants too. The reader can inspect the child's metadata to check the direct parent chain
+and the top-level ID before opening its transcript.
+Each descendant excluded by an ancestor's ID produces an `EXCLUDED` diagnostic with no path or
+line number.
+If the reader needs a listed ancestor's database to check the chain, it withholds the descendant's
+facts and reports `EXCLUDED` with the database path.
 If the reader cannot check ancestry, it withholds the affected facts and marks coverage incomplete.
 Unreadable databases, malformed metadata, unsafe paths and changes during the copy report
 `SOURCE_UNAVAILABLE`, `MALFORMED_RECORD`, `UNSAFE_PATH` and `SOURCE_CHANGED`, respectively.
