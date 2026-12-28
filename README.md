@@ -4,7 +4,7 @@ Slugline is a stateless, read-only library (Rust core with Python bindings) that
 parses the local session stores of coding agents (Antigravity, Claude Code, Codex, Cursor, Devin,
 Droid, OpenCode, Pi) into one versioned model.
 
-Slimetrail still ships its own session readers pending migration to Slugline.
+[Slimetrail](https://github.com/nielsmadan/slimetrail) reads session stores through this library.
 
 ## Layout
 
@@ -85,6 +85,9 @@ applies it only to that call. See the [exclusion list contract](spec/usage/READM
 for the exact rules and limits.
 
 ## Checks
+
+Run `just setup` once after cloning: it fetches the dependencies, builds the Python extension,
+installs the Git hooks and runs `just doctor`, which names any missing tool.
 
 ```sh
 just check

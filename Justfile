@@ -1,5 +1,28 @@
 default: check
 
+setup:
+    cargo fetch --locked --manifest-path rust/Cargo.toml
+    just -f python/Justfile setup
+    lefthook install
+    @just doctor
+
+doctor:
+    #!/usr/bin/env bash
+    failed=0
+    need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)" >&2; failed=1; }; }
+    need cargo "install Rust with rustup, https://rustup.rs"
+    need uv "https://docs.astral.sh/uv/getting-started/installation/"
+    need python3 "install Python 3.11 or newer"
+    need lefthook "https://lefthook.dev/installation/"
+    need curtains "brew install nielsmadan/tap/curtaincall; the pre-push hook runs it"
+    need betterleaks "2.0.3, https://github.com/betterleaks/betterleaks/releases; for just check-secrets"
+    need arbitre "3.1.0, https://github.com/jdx/arbitre/releases; for just check-workflow"
+    for component in fmt clippy; do
+        cargo "$component" --version >/dev/null 2>&1 || { echo "missing: cargo $component (rustup component add rustfmt clippy)" >&2; failed=1; }
+    done
+    lefthook check-install >/dev/null 2>&1 || { echo "missing: Git hooks (run just setup)" >&2; failed=1; }
+    exit "$failed"
+
 check:
     just -f rust/Justfile check
     just -f python/Justfile check
