@@ -9,6 +9,8 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 
 ## Commands
 
+- `just setup`: fetches dependencies, builds the Python extension, installs the Git hooks and runs
+  `just doctor`, which reports missing tools and hooks.
 - `just check`: runs `rust` checks (fmt, Clippy `-D warnings`, all tests with fixtures required,
   rustdoc) and `python` checks (`maturin develop --locked`, Ruff format/lint, strict mypy,
   `mypy.stubtest`, native Clippy `-D warnings`, pytest with fixtures required).
