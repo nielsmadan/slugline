@@ -486,7 +486,11 @@ fn hidden_store_paths(guard: &Guard<'_>, paths: &[PathBuf], staging: Option<&Pat
     if guard.exclusions().is_empty() {
         return false;
     }
-    guard.hides_any(paths) | guard.hides(staging.unwrap_or(&std::env::temp_dir()))
+    guard.hides_any(paths)
+        | staging.map_or_else(
+            || guard.hides(&std::env::temp_dir()),
+            |path| guard.hides(path),
+        )
 }
 
 pub(crate) fn hidden_store(guard: &Guard<'_>, database: &Path, staging: Option<&Path>) -> bool {
