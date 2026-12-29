@@ -1,8 +1,5 @@
-use super::{
-    Access, UsageAdmission, UsageCode, UsageRead, UsageSource, exclude::Exclusions, read,
-    read_excluding,
-};
-use crate::{Agent, Error};
+use super::{Access, UsageAdmission, UsageCode, UsageRead, UsageSource, read, read_excluding};
+use crate::{Agent, Error, Exclusions};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2286,4 +2283,29 @@ fn other_gaps_do_not_hide_that_a_root_is_not_the_session_store() {
             (UsageCode::SourceUnavailable, Some(root.as_path())),
         ]
     );
+}
+
+#[test]
+fn a_listed_jsonl_or_zst_path_excludes_its_twin_in_usage_reads() {
+    let relative_plain = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let relative_zst = format!("{relative_plain}.zst");
+
+    let setup = ExclusionSetup::new(&[&relative_plain]);
+    let plain = setup.home.join(&relative_plain);
+    let zst = setup.home.join(&relative_zst);
+    setup.write_list(&[], &[&zst]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(skipped(&result), [&plain]);
+    assert!(result.facts.is_empty());
+    assert_eq!(opened(&access), BTreeSet::new());
+
+    let setup = ExclusionSetup::new(&[&relative_zst]);
+    let plain = setup.home.join(&relative_plain);
+    let zst = setup.home.join(&relative_zst);
+    setup.write_list(&[], &[&plain]);
+    let (result, access) = setup.probe(&mut |_, _| {});
+    assert_eq!(skipped(&result), [&zst]);
+    assert_eq!(result.coverage[0].diagnostics.len(), 1);
+    assert_eq!(result.coverage[0].diagnostics[0].code, UsageCode::Excluded);
+    assert_eq!(opened(&access), BTreeSet::new());
 }

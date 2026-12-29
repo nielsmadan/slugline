@@ -89,7 +89,8 @@ provide `sessions` and `paths` arrays. Use `Exclusions::parse` for JSON bytes or
 `Exclusions::new` for session keys and paths. Attach the list with `with_exclusions` before
 discovery. Use `read_from_offset_in` for a byte tail under that policy.
 The [native usage API](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list)
-takes its own list and applies its own matching and coverage rules.
+shares the same exclusion list parser, path resolution and matching implementation, with its own
+coverage reporting and cross-agent name matching.
 
 - Use full `agent:id` keys. IDs contain ASCII letters, digits, `-` and `_`. A Devin child uses
   `devin:parent/agent`. Listing the parent covers its children. Listing a child leaves the main
@@ -97,16 +98,20 @@ takes its own list and applies its own matching and coverage rules.
 - Listing an Antigravity session ID also covers descendants. The reader checks the parent chain
   and the top-level ID in the child's metadata before reading its transcript. Use a session ID
   to exclude a family. A path can hide one conversation's files or a source of shared metadata.
-- An ID matches literally and case-sensitively anywhere in a file or directory name below any
-  store directory or archive. The agent prefix scopes exact session and database matches.
-- List absolute paths to cover a file or directory and its descendants. Existing symlinks resolve
-  on both sides. A listed symlink covers its own path and the target it had when the list was
-  loaded. A missing path is allowed. Either Codex rollout path covers both `.jsonl` and
-  `.jsonl.zst`.
+- An ID matches ignoring ASCII case anywhere in a file or directory name below any store directory
+  or archive. The agent prefix scopes exact session and database matches (also ignoring ASCII case).
+- List absolute paths without NUL bytes to cover a file or directory and its descendants. Existing
+  symlinks resolve on both sides, trailing slashes are normalized, and the macOS
+  `/System/Volumes/Data` prefix is stripped. A listed symlink covers its own path and the target it
+  had when the list was loaded. A missing path is allowed; missing paths with `..` are resolved
+  both with symlinks followed first and lexically. A listed path that cannot be checked (for
+  example because a parent directory denies permission) fails closed with `Error::Io`. File
+  identity (device and inode) is recorded when a list is loaded, so hard links and renamed folders
+  stay excluded during the read. Either Codex rollout path covers both `.jsonl` and `.jsonl.zst`.
 - List both key and path to keep a renamed transcript closed. An unlisted filename can require a
   header read to identify the session. With only the ID listed, a file whose name lacks it is read
-  again each time the file changes, such as when it grows. List moved files, hard links, copies,
-  forks and Codex child threads separately when their names lack the listed ID.
+  again each time the file changes, such as when it grows. List moved files, copies, forks and
+  Codex child threads separately when their names lack the listed ID.
 - A listed companion can hide the session even when the file is absent. Examples include Droid
   settings, Cursor chat metadata and Antigravity annotations or either export. Shared archive
   probes check possible Droid, Cursor and Antigravity companions before identifying the format.

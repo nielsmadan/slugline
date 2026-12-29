@@ -510,7 +510,7 @@ fn database_of(raw: &RawSession) -> Result<&PathBuf> {
 
 pub(crate) fn unlisted(column: &str) -> String {
     format!(
-        "({column} IS NULL OR {column} COLLATE BINARY NOT IN (SELECT value FROM json_each(?1)))"
+        "({column} IS NULL OR {column} COLLATE NOCASE NOT IN (SELECT value FROM json_each(?1)))"
     )
 }
 
@@ -535,7 +535,7 @@ pub(crate) fn record_ids(
     }
     let sql = format!(
         "SELECT {column} FROM {table}
-                     WHERE {column} COLLATE BINARY IN (SELECT value FROM json_each(?1))
+                     WHERE {column} COLLATE NOCASE IN (SELECT value FROM json_each(?1))
                      AND (?2 IS NULL OR {column} COLLATE BINARY=?2)"
     );
     let mut statement = connection.prepare(&sql)?;

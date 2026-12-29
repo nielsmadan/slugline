@@ -1,11 +1,12 @@
 //! Read token observations from explicitly admitted native session stores.
 
-mod exclude;
 mod files;
 mod records;
 
-use crate::{Agent, Result, SessionKey, Timestamp};
-use exclude::{Exclusions, List};
+use crate::{
+    Agent, Result, SessionKey, Timestamp,
+    exclude::{Exclusions, ParseErrorStyle, ParsedList},
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -197,7 +198,7 @@ fn read_excluding(
     observe: &mut Observe<'_>,
 ) -> Result<UsageRead> {
     // A refused batch reads nothing, so it does not look at any listed path either.
-    let list = List::load(exclude_file)?;
+    let list = ParsedList::load(exclude_file, ParseErrorStyle::Redacted)?;
     let excluded = if has_refusal(sources) {
         Exclusions::default()
     } else {

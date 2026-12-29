@@ -1,9 +1,8 @@
-use super::{
-    Access, Observe, UsageCode, UsageCoverage, UsageFact, UsageSource,
+use super::{Access, Observe, UsageCode, UsageCoverage, UsageFact, UsageSource, records};
+use crate::{
+    Agent,
     exclude::{Admitted, Exclusions, same_inode},
-    records,
 };
-use crate::Agent;
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat},
