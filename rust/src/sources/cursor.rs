@@ -553,6 +553,7 @@ impl Source for Cursor {
                 "Archive could not be enumerated",
             ));
         }
+        guard.refresh_paths();
         let mut snapshots = BTreeMap::<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>::new();
         let mut sessions = BTreeMap::<String, (bool, i128, RawSession)>::new();
         let live = projects

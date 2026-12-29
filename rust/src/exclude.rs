@@ -10,8 +10,10 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    cell::{Ref, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
     fs,
     io::ErrorKind::{NotADirectory, NotFound},
     path::{Component, Path, PathBuf},
@@ -125,15 +127,18 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn devin_parent(key: &SessionKey) -> Option<SessionKey> {
-    let (parent, _) = key
-        .id
-        .split_once('/')
-        .filter(|_| key.agent == Agent::Devin)?;
-    Some(SessionKey {
-        agent: key.agent,
-        id: parent.into(),
-    })
+fn matching_in_name(
+    sessions: &BTreeSet<SessionKey>,
+    name: &OsStr,
+    matched: &mut BTreeSet<SessionKey>,
+) {
+    let name = name.to_string_lossy();
+    matched.extend(
+        sessions
+            .iter()
+            .filter(|key| contains_ignore_ascii_case(&name, &key.id))
+            .cloned(),
+    );
 }
 
 fn valid_session_key(key: &SessionKey) -> bool {
@@ -542,21 +547,22 @@ impl Exclusions {
 
     fn matching_sessions<'a>(
         &'a self,
-        key: &'a SessionKey,
+        agent: Agent,
+        id: &'a str,
     ) -> impl Iterator<Item = &'a SessionKey> {
-        let parent = devin_parent(key);
+        let parent = (agent == Agent::Devin)
+            .then(|| id.split_once('/').map(|(parent, _)| parent))
+            .flatten();
         self.sessions.iter().filter(move |listed| {
-            listed.agent == key.agent
-                && (listed.id.eq_ignore_ascii_case(&key.id)
-                    || parent
-                        .as_ref()
-                        .is_some_and(|parent| listed.id.eq_ignore_ascii_case(&parent.id)))
+            listed.agent == agent
+                && (listed.id.eq_ignore_ascii_case(id)
+                    || parent.is_some_and(|parent| listed.id.eq_ignore_ascii_case(parent)))
         })
     }
 
     /// Whether the list names this session, or the Devin session whose rows hold it.
     pub fn lists(&self, key: &SessionKey) -> bool {
-        self.matching_sessions(key).next().is_some()
+        self.matching_sessions(key.agent, &key.id).next().is_some()
     }
 
     fn extend(&mut self, other: Self) {
@@ -606,6 +612,7 @@ impl Exclusions {
         (!self.paths.is_empty())
             .then(|| canonical_best_effort(root))
             .flatten()
+            .filter(|real| real != root)
     }
 
     /// Whether the root is a listed path or lies under one.
@@ -782,18 +789,86 @@ fn twin(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(twin))
 }
 
+fn needs_slow_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !path.is_absolute()
+        || bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+        || bytes.windows(2).any(|w| w == b"//")
+        || bytes.windows(3).any(|w| w == b"/./")
+        || bytes.windows(4).any(|w| w == b"/../")
+}
+
+fn same_or_twin_bytes(candidate: &[u8], listed: &[u8], eq: fn(&[u8], &[u8]) -> bool) -> bool {
+    fn strip_zst(bytes: &[u8], eq: fn(&[u8], &[u8]) -> bool) -> Option<&[u8]> {
+        (bytes.len() >= 10 && eq(&bytes[bytes.len() - 10..], b".jsonl.zst"))
+            .then(|| &bytes[..bytes.len() - 4])
+    }
+    eq(candidate, listed)
+        || strip_zst(candidate, eq).is_some_and(|uncompressed| eq(uncompressed, listed))
+        || strip_zst(listed, eq).is_some_and(|uncompressed| eq(candidate, uncompressed))
+}
+
+fn leaf_may_match(candidate: &OsStr, listed: &OsStr) -> bool {
+    let candidate = candidate.as_encoded_bytes();
+    let listed = listed.as_encoded_bytes();
+    if cfg!(target_os = "macos") {
+        if !candidate.is_ascii() || !listed.is_ascii() {
+            return true;
+        }
+        same_or_twin_bytes(candidate, listed, <[u8]>::eq_ignore_ascii_case)
+    } else {
+        same_or_twin_bytes(candidate, listed, |a, b| a == b)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeafKind {
+    Unknown,
+    NonSymlink,
+}
+
+#[derive(Clone, Copy)]
+enum StoreKind {
+    Archive,
+    Antigravity,
+}
+
+#[derive(Clone, Copy)]
+struct FolderFlags(u8);
+
+impl FolderFlags {
+    const IN_ARCHIVE: u8 = 1 << 0;
+    const IN_ANTIGRAVITY: u8 = 1 << 1;
+    const UNDER_ROOT: u8 = 1 << 2;
+    const HAS_LISTED_CHILDREN: u8 = 1 << 3;
+
+    const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+struct FolderInfo {
+    resolved: PathBuf,
+    flags: FolderFlags,
+    sessions: Vec<SessionKey>,
+    paths: Vec<PathBuf>,
+}
+
 /// A reusable view of an exclusion list for checking cached session dependencies.
-/// Create a new matcher when store roots or directory symlinks change.
+/// Create a new matcher when store roots, directory symlinks, or directory locations change.
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
     aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
     path_identities: BTreeMap<&'a Path, Vec<Inode>>,
+    leaf_children: HashMap<&'a Path, Vec<&'a OsStr>>,
     antigravity: Option<Store>,
     archive: Option<Store>,
     cwd: PathBuf,
     roots: BTreeSet<PathBuf>,
     chats: PathBuf,
-    folders: RefCell<BTreeMap<PathBuf, PathBuf>>,
+    folders: RefCell<HashMap<PathBuf, FolderInfo>>,
 }
 
 struct Store {
@@ -830,6 +905,7 @@ impl<'a> ExclusionMatcher<'a> {
             exclusions,
             aliases: BTreeMap::new(),
             path_identities: BTreeMap::new(),
+            leaf_children: HashMap::new(),
             antigravity: None,
             archive: None,
             cwd: cwd.into(),
@@ -839,6 +915,14 @@ impl<'a> ExclusionMatcher<'a> {
         };
         for (target, alias) in &exclusions.aliases {
             matcher.aliases.entry(alias).or_default().push(target);
+            if let (Some(parent), Some(name)) = (alias.parent(), alias.file_name()) {
+                matcher.leaf_children.entry(parent).or_default().push(name);
+            }
+        }
+        for path in &exclusions.paths {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                matcher.leaf_children.entry(parent).or_default().push(name);
+            }
         }
         for (inode, targets) in &exclusions.identities {
             for target in targets {
@@ -881,19 +965,121 @@ impl<'a> ExclusionMatcher<'a> {
         matcher
     }
 
+    fn absolute<'p>(&self, path: &'p Path) -> Cow<'p, Path> {
+        if path.is_absolute() {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(self.cwd.join(path))
+        }
+    }
+
+    fn folder_info(&self, parent: &Path) -> Ref<'_, FolderInfo> {
+        if !self.folders.borrow().contains_key(parent) {
+            let info = self.compute_folder_info(parent);
+            self.folders.borrow_mut().insert(parent.to_path_buf(), info);
+        }
+        Ref::map(self.folders.borrow(), |folders| &folders[parent])
+    }
+
+    fn compute_folder_info(&self, parent: &Path) -> FolderInfo {
+        let resolved_parent = resolved(parent);
+        let in_store = |store: Option<&Store>| {
+            store.is_some_and(|store| {
+                parent.starts_with(&store.path) || resolved_parent.starts_with(&store.resolved)
+            })
+        };
+        let in_archive = in_store(self.archive.as_ref());
+        let in_antigravity = in_store(self.antigravity.as_ref());
+        let same_spelling = resolved_parent == parent;
+        let spellings = [
+            Some(parent),
+            (!same_spelling).then_some(resolved_parent.as_path()),
+        ];
+
+        let mut under_root = false;
+        let mut matched_sessions = BTreeSet::new();
+        if !self.exclusions.sessions.is_empty() {
+            for spelling in spellings.into_iter().flatten() {
+                for suffix in self
+                    .roots
+                    .iter()
+                    .filter_map(|root| spelling.strip_prefix(root).ok())
+                {
+                    under_root = true;
+                    for name in suffix {
+                        matching_in_name(&self.exclusions.sessions, name, &mut matched_sessions);
+                    }
+                }
+            }
+        }
+
+        let mut matched_paths = BTreeSet::new();
+        let has_listed_children = !self.leaf_children.is_empty()
+            && spellings
+                .into_iter()
+                .flatten()
+                .any(|dir| self.leaf_children.contains_key(dir));
+        if !self.exclusions.paths.is_empty() {
+            let inherited = parent
+                .parent()
+                .filter(|_| !needs_slow_path(parent))
+                .and_then(|grandparent| {
+                    let info = self.folder_info(grandparent);
+                    (resolved_parent.parent() == Some(info.resolved.as_path()))
+                        .then(|| info.paths.clone())
+                });
+            if let Some(paths) = inherited {
+                matched_paths.extend(paths);
+                for spelling in spellings.into_iter().flatten() {
+                    self.match_path_into(spelling, &mut matched_paths);
+                    if !self.exclusions.identities.is_empty() {
+                        self.match_identity_paths(spelling, &mut matched_paths);
+                    }
+                }
+            } else {
+                for spelling in spellings.into_iter().flatten() {
+                    for ancestor in spelling.ancestors() {
+                        self.match_path_into(ancestor, &mut matched_paths);
+                    }
+                    if !self.exclusions.identities.is_empty() {
+                        for ancestor in spelling.ancestors() {
+                            self.match_identity_paths(ancestor, &mut matched_paths);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut flags = 0_u8;
+        if in_archive {
+            flags |= FolderFlags::IN_ARCHIVE;
+        }
+        if in_antigravity {
+            flags |= FolderFlags::IN_ANTIGRAVITY;
+        }
+        if under_root {
+            flags |= FolderFlags::UNDER_ROOT;
+        }
+        if has_listed_children {
+            flags |= FolderFlags::HAS_LISTED_CHILDREN;
+        }
+        FolderInfo {
+            resolved: resolved_parent,
+            flags: FolderFlags(flags),
+            sessions: matched_sessions.into_iter().collect(),
+            paths: matched_paths.into_iter().collect(),
+        }
+    }
+
     fn with_resolved_parent(&self, path: &Path) -> PathBuf {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return resolved(path);
         };
-        let mut folders = self.folders.borrow_mut();
-        let directory = folders
-            .entry(parent.into())
-            .or_insert_with(|| resolved(parent));
-        directory.join(name)
+        self.folder_info(parent).resolved.join(name)
     }
 
     fn spellings(&self, path: &Path) -> Vec<PathBuf> {
-        let absolute = self.cwd.join(path);
+        let absolute = self.absolute(path).into_owned();
         let parent_resolved = self.with_resolved_parent(&absolute);
         let canonical = fs::canonicalize(&absolute).ok().map(without_data_volume);
         let mut spellings = Vec::with_capacity(3);
@@ -909,21 +1095,23 @@ impl<'a> ExclusionMatcher<'a> {
         spellings
     }
 
-    fn match_path(&self, path: &Path, matched: &mut Exclusions) {
+    fn match_path_into(&self, path: &Path, paths: &mut BTreeSet<PathBuf>) {
         if self.exclusions.paths.contains(path) {
-            matched.paths.insert(path.to_owned());
+            paths.insert(path.to_owned());
         }
         if let Some(targets) = self.aliases.get(path) {
-            matched
-                .paths
-                .extend(targets.iter().map(|target| target.to_path_buf()));
+            paths.extend(targets.iter().map(|target| target.to_path_buf()));
         }
     }
 
-    fn match_identity(&self, path: &Path, matched: &mut Exclusions) {
+    fn match_path(&self, path: &Path, matched: &mut Exclusions) {
+        self.match_path_into(path, &mut matched.paths);
+    }
+
+    fn match_identity_paths(&self, path: &Path, paths: &mut BTreeSet<PathBuf>) {
         if let Ok(stat) = rfs::lstat(path) {
             if let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat)) {
-                matched.paths.extend(targets.iter().cloned());
+                paths.extend(targets.iter().cloned());
             }
             if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
                 && let Ok(target_stat) = rfs::stat(path)
@@ -932,9 +1120,13 @@ impl<'a> ExclusionMatcher<'a> {
                     .identities
                     .get(&Inode::from_stat(&target_stat))
             {
-                matched.paths.extend(targets.iter().cloned());
+                paths.extend(targets.iter().cloned());
             }
         }
+    }
+
+    fn match_identity(&self, path: &Path, matched: &mut Exclusions) {
+        self.match_identity_paths(path, &mut matched.paths);
     }
 
     fn match_identities(&self, path: &Path, matched: &mut Exclusions) {
@@ -946,14 +1138,36 @@ impl<'a> ExclusionMatcher<'a> {
         }
     }
 
-    fn within(&self, path: &Path, store: Option<&Store>) -> bool {
-        store.is_some_and(|store| {
-            let absolute = self.cwd.join(path);
-            absolute.starts_with(&store.path)
-                || self
-                    .with_resolved_parent(&absolute)
-                    .starts_with(&store.resolved)
-        })
+    fn within(&self, path: &Path, kind: StoreKind) -> bool {
+        let (store, flag) = match kind {
+            StoreKind::Archive => (self.archive.as_ref(), FolderFlags::IN_ARCHIVE),
+            StoreKind::Antigravity => (self.antigravity.as_ref(), FolderFlags::IN_ANTIGRAVITY),
+        };
+        let Some(store) = store else {
+            return false;
+        };
+        let absolute = self.absolute(path);
+        if !needs_slow_path(&absolute)
+            && let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
+        {
+            let folder = self.folder_info(parent);
+            if folder.flags.has(flag) {
+                return true;
+            }
+            if store.path.file_name() == Some(name) && absolute.as_ref() == store.path {
+                return true;
+            }
+            if store.resolved.file_name() == Some(name)
+                && store.resolved.parent() == Some(folder.resolved.as_path())
+            {
+                return true;
+            }
+            return false;
+        }
+        absolute.starts_with(&store.path)
+            || self
+                .with_resolved_parent(&absolute)
+                .starts_with(&store.resolved)
     }
 
     fn antigravity_companions(&self, id: &str) -> Vec<PathBuf> {
@@ -965,6 +1179,9 @@ impl<'a> ExclusionMatcher<'a> {
 
     // A listed Antigravity folder covers the live store, not archived copies outside it.
     fn listed_companions(&self, id: &str) -> Exclusions {
+        if self.exclusions.paths.is_empty() || self.antigravity.is_none() || !valid_id(id) {
+            return Exclusions::empty();
+        }
         let mut matched = Exclusions::empty();
         for path in self.antigravity_companions(id) {
             for spelling in &self.spellings(&path) {
@@ -981,7 +1198,11 @@ impl<'a> ExclusionMatcher<'a> {
     // Archive format detection opens files before it knows which reader owns them.
     fn archive_companions(&self, path: &Path) -> Exclusions {
         let chat = path.with_extension("");
-        let mut matched = self.listed_companions(&antigravity::session_id_from_path(path));
+        let mut matched = if self.exclusions.paths.is_empty() {
+            Exclusions::empty()
+        } else {
+            self.listed_companions(&antigravity::session_id_from_path(path))
+        };
         for companion in [path.with_extension("settings.json"), chat.join("meta.json")]
             .into_iter()
             .chain(sqlite::dependencies(&chat.join("store.db")))
@@ -991,13 +1212,8 @@ impl<'a> ExclusionMatcher<'a> {
         matched
     }
 
-    /// The entries that cover `path` itself. Companion files and session IDs that are not part of a
-    /// file or folder name under a store directory are not checked; use `matching` when the key is known.
-    pub fn matching_path(&self, path: &Path) -> Exclusions {
+    fn matching_path_slow(&self, path: &Path) -> Exclusions {
         let mut matched = Exclusions::empty();
-        if self.exclusions.is_empty() {
-            return matched;
-        }
         let spellings = self.spellings(path);
         for candidate in &spellings {
             if !self.exclusions.sessions.is_empty() {
@@ -1007,14 +1223,7 @@ impl<'a> ExclusionMatcher<'a> {
                     .filter_map(|root| candidate.strip_prefix(root).ok())
                 {
                     for name in suffix {
-                        let name = name.to_string_lossy();
-                        matched.sessions.extend(
-                            self.exclusions
-                                .sessions
-                                .iter()
-                                .filter(|key| contains_ignore_ascii_case(&name, &key.id))
-                                .cloned(),
-                        );
+                        matching_in_name(&self.exclusions.sessions, name, &mut matched.sessions);
                     }
                 }
             }
@@ -1028,6 +1237,88 @@ impl<'a> ExclusionMatcher<'a> {
         }
         self.restore_metadata(&mut matched);
         matched
+    }
+
+    fn match_leaf_with_twin(&self, candidate: &Path, matched: &mut Exclusions) {
+        self.match_path(candidate, matched);
+        if let Some(other) = twin(candidate) {
+            self.match_path(&other, matched);
+        }
+    }
+
+    fn may_match_listed_child(&self, parent: &Path, resolved_parent: &Path, name: &OsStr) -> bool {
+        let matches = |dir: &Path| {
+            self.leaf_children
+                .get(dir)
+                .is_some_and(|children| children.iter().any(|listed| leaf_may_match(name, listed)))
+        };
+        matches(parent) || (resolved_parent != parent && matches(resolved_parent))
+    }
+
+    fn matching_path_checked(&self, path: &Path, kind: LeafKind) -> Exclusions {
+        if self.exclusions.is_empty() {
+            return Exclusions::empty();
+        }
+        let absolute = self.absolute(path);
+        if needs_slow_path(&absolute) {
+            return self.matching_path_slow(&absolute);
+        }
+        let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+            return self.matching_path_slow(&absolute);
+        };
+        let stat = if matches!(kind, LeafKind::NonSymlink) && self.exclusions.identities.is_empty()
+        {
+            None
+        } else {
+            match rfs::lstat(absolute.as_ref()) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    return self.matching_path_slow(&absolute);
+                }
+                Ok(stat) => Some(stat),
+                Err(_) => None,
+            }
+        };
+
+        let folder = self.folder_info(parent);
+        let mut matched = Exclusions::empty();
+        if !folder.sessions.is_empty() {
+            matched.sessions.extend(folder.sessions.iter().cloned());
+        }
+        if folder.flags.has(FolderFlags::UNDER_ROOT) {
+            matching_in_name(&self.exclusions.sessions, name, &mut matched.sessions);
+        }
+        if !folder.paths.is_empty() {
+            matched.paths.extend(folder.paths.iter().cloned());
+        }
+        if let Some(stat) = stat
+            && let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat))
+        {
+            matched.paths.extend(targets.iter().cloned());
+        }
+        if folder.flags.has(FolderFlags::HAS_LISTED_CHILDREN)
+            && self.may_match_listed_child(parent, &folder.resolved, name)
+        {
+            self.match_leaf_with_twin(absolute.as_ref(), &mut matched);
+            if folder.resolved != parent {
+                let resolved_leaf = folder.resolved.join(name);
+                self.match_leaf_with_twin(&resolved_leaf, &mut matched);
+            }
+            // APFS may store a different case or Unicode form than the candidate spelling.
+            if cfg!(target_os = "macos")
+                && (stat.is_some() || matches!(kind, LeafKind::NonSymlink))
+                && let Ok(canonical) = fs::canonicalize(absolute.as_ref()).map(without_data_volume)
+            {
+                self.match_leaf_with_twin(&canonical, &mut matched);
+            }
+        }
+        self.restore_metadata(&mut matched);
+        matched
+    }
+
+    /// The entries that cover `path` itself. Companion files and session IDs that are not part of a
+    /// file or folder name under a store directory are not checked; use `matching` when the key is known.
+    pub fn matching_path(&self, path: &Path) -> Exclusions {
+        self.matching_path_checked(path, LeafKind::Unknown)
     }
 
     fn restore_metadata(&self, matched: &mut Exclusions) {
@@ -1056,9 +1347,13 @@ impl<'a> ExclusionMatcher<'a> {
         }
     }
 
-    fn naming(&self, key: &SessionKey) -> Exclusions {
+    fn naming(&self, agent: Agent, id: &str) -> Exclusions {
         Exclusions {
-            sessions: self.exclusions.matching_sessions(key).cloned().collect(),
+            sessions: self
+                .exclusions
+                .matching_sessions(agent, id)
+                .cloned()
+                .collect(),
             ..Exclusions::empty()
         }
     }
@@ -1077,17 +1372,17 @@ impl<'a> ExclusionMatcher<'a> {
         if self.exclusions.is_empty() {
             return Exclusions::empty();
         }
-        let mut matched = self.naming(key);
+        let mut matched = self.naming(key.agent, &key.id);
         for path in dependencies {
             matched.extend(self.matching_path(path));
         }
         let source = dependencies.first();
-        if let Some(path) = source.filter(|path| self.within(path, self.archive.as_ref())) {
+        if let Some(path) = source.filter(|path| self.within(path, StoreKind::Archive)) {
             matched.extend(self.archive_companions(path));
         }
         if key.agent == Agent::Antigravity {
             matched.extend(self.listed_companions(&key.id));
-            if source.is_none_or(|path| self.within(path, self.antigravity.as_ref())) {
+            if source.is_none_or(|path| self.within(path, StoreKind::Antigravity)) {
                 for path in self.antigravity_companions(&key.id) {
                     matched.extend(self.matching_path(&path));
                 }
@@ -1200,7 +1495,21 @@ impl<'a> Guard<'a> {
 
     pub(crate) fn hides(&self, path: &Path) -> bool {
         if self.record(self.matcher.matching_path(path)) {
-            self.met.borrow_mut().folders |= self.matcher.cwd.join(path).is_dir();
+            self.met.borrow_mut().folders |= self.matcher.absolute(path).is_dir();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn hides_known(&self, path: &Path, file_type: fs::FileType) -> bool {
+        let kind = if file_type.is_symlink() {
+            LeafKind::Unknown
+        } else {
+            LeafKind::NonSymlink
+        };
+        if self.record(self.matcher.matching_path_checked(path, kind)) {
+            self.met.borrow_mut().folders |= file_type.is_dir()
+                || (file_type.is_symlink() && self.matcher.absolute(path).is_dir());
             return true;
         }
         false
@@ -1213,11 +1522,11 @@ impl<'a> Guard<'a> {
     }
 
     pub(crate) fn hides_if_archived(&self, path: &Path) -> bool {
-        self.matcher.within(path, self.matcher.archive.as_ref()) && self.hides_archive(path)
+        self.matcher.within(path, StoreKind::Archive) && self.hides_archive(path)
     }
 
     pub(crate) fn in_antigravity_store(&self, path: &Path) -> bool {
-        self.matcher.within(path, self.matcher.antigravity.as_ref())
+        self.matcher.within(path, StoreKind::Antigravity)
     }
 
     pub(crate) fn lists_companion(&self, id: &str) -> bool {
@@ -1232,15 +1541,11 @@ impl<'a> Guard<'a> {
     }
 
     pub(crate) fn lists(&self, key: &SessionKey) -> bool {
-        !self.exclusions().sessions.is_empty() && self.record(self.matcher.naming(key))
+        self.lists_id(key.agent, &key.id)
     }
 
     pub(crate) fn lists_id(&self, agent: Agent, id: &str) -> bool {
-        !self.exclusions().sessions.is_empty()
-            && self.lists(&SessionKey {
-                agent,
-                id: id.into(),
-            })
+        !self.exclusions().sessions.is_empty() && self.record(self.matcher.naming(agent, id))
     }
 
     pub(crate) fn devin_parents(&self) -> BTreeSet<&str> {
@@ -1527,5 +1832,356 @@ mod tests {
             Guard::new(&ctx).unwrap().check_raw(&raw),
             Err(Error::InvalidArgument(message)) if message == "invalid private snapshot"
         ));
+    }
+
+    #[test]
+    fn exclusion_matcher_stays_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ExclusionMatcher<'_>>();
+    }
+
+    #[test]
+    fn fast_path_matches_slow_path_across_clean_dot_symlink_and_identity_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let store = &roots.claude_projects;
+        let project = store.join("project");
+        let listed_dir = store.join("held-dir");
+        let renamed_before = store.join("before");
+        let outside_file = dir.path().join("outside/held.jsonl");
+        let twin_file = project.join("twin.jsonl");
+        let plain_file = project.join("normal.jsonl");
+        let id_file = project.join("roll-SECRET.jsonl");
+        for path in [
+            listed_dir.join("inside.jsonl"),
+            renamed_before.join("sub/moved.jsonl"),
+            outside_file.clone(),
+            twin_file.clone(),
+            plain_file.clone(),
+            id_file.clone(),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+        }
+        let hard_link = project.join("hardlink.jsonl");
+        fs::hard_link(&outside_file, &hard_link).unwrap();
+
+        let listed_twin = project.join("twin.jsonl.zst");
+        let exclusions = list(
+            &["codex:secret"],
+            &[
+                listed_dir.clone(),
+                renamed_before.clone(),
+                outside_file.clone(),
+                listed_twin.clone(),
+            ],
+        );
+        let renamed_after = store.join("after");
+        fs::rename(&renamed_before, &renamed_after).unwrap();
+        let link_to_moved = dir.path().join("link-to-moved");
+        symlink(renamed_after.join("sub/moved.jsonl"), &link_to_moved).unwrap();
+        let dir_link = dir.path().join("dir-link");
+        symlink(renamed_after.join("sub"), &dir_link).unwrap();
+
+        let canonical_str = |path: &Path| resolved(path).display().to_string();
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let cases: Vec<(PathBuf, Vec<String>)> = vec![
+            (plain_file, vec![]),
+            (id_file, vec!["codex:secret".into()]),
+            (twin_file, vec![canonical_str(&listed_twin)]),
+            (
+                listed_dir.join("inside.jsonl"),
+                vec![canonical_str(&listed_dir)],
+            ),
+            (
+                listed_dir.join("missing.jsonl"),
+                vec![canonical_str(&listed_dir)],
+            ),
+            (
+                listed_dir.join("sub/missing.jsonl"),
+                vec![canonical_str(&listed_dir)],
+            ),
+            (hard_link, vec![canonical_str(&outside_file)]),
+            (
+                renamed_after.join("sub/moved.jsonl"),
+                vec![canonical_str(&renamed_before)],
+            ),
+            (link_to_moved, vec![canonical_str(&renamed_before)]),
+            (dir_link.clone(), vec![canonical_str(&renamed_before)]),
+            (
+                dir_link.join("moved.jsonl"),
+                vec![canonical_str(&renamed_before)],
+            ),
+            (project.join("missing.jsonl"), vec![]),
+            (
+                project.join("missing-secret.jsonl"),
+                vec!["codex:secret".into()],
+            ),
+            (listed_twin.clone(), vec![canonical_str(&listed_twin)]),
+            (dir.path().join("elsewhere/secret.jsonl"), vec![]),
+            (PathBuf::from("/"), vec![]),
+        ];
+        for (path, expected) in &cases {
+            let fast = matcher.matching_path(path);
+            let slow = matcher.matching_path_slow(path);
+            assert_eq!(fast, slow, "{}", path.display());
+            assert_eq!(fast.entries(), *expected, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn fast_path_matches_slow_path_on_trailing_slashes_dots_and_empty_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let store = &roots.claude_projects;
+        let project = store.join("project");
+        let outside_file = dir.path().join("outside/held.jsonl");
+        let secret_dir = store.join("secret-dir");
+        for path in [
+            outside_file.clone(),
+            project.join("twin.jsonl"),
+            project.join("normal.jsonl"),
+            project.join("roll-SECRET.jsonl"),
+            secret_dir.join("child.jsonl"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+        }
+        let hard_link = project.join("hardlink.jsonl");
+        fs::hard_link(&outside_file, &hard_link).unwrap();
+
+        let listed_twin = project.join("twin.jsonl.zst");
+        let future_dir = dir.path().join("future-held");
+        let exclusions = list(
+            &["codex:secret"],
+            &[
+                outside_file.clone(),
+                listed_twin.clone(),
+                future_dir.clone(),
+            ],
+        );
+        fs::create_dir_all(future_dir.join("sub")).unwrap();
+        let secret_dir_link = dir.path().join("secret-dir-link");
+        symlink(&secret_dir, &secret_dir_link).unwrap();
+        let future_dir_link = dir.path().join("future-dir-link");
+        symlink(future_dir.join("sub"), &future_dir_link).unwrap();
+
+        let join_raw = |base: &Path, suffix: &str| {
+            let mut raw = base.as_os_str().to_os_string();
+            raw.push(suffix);
+            PathBuf::from(raw)
+        };
+
+        let canonical_str = |path: &Path| resolved(path).display().to_string();
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let cases: Vec<(PathBuf, Vec<String>)> = vec![
+            (
+                join_raw(&hard_link, "/"),
+                vec![canonical_str(&outside_file)],
+            ),
+            (
+                join_raw(&hard_link, "/."),
+                vec![canonical_str(&outside_file)],
+            ),
+            (join_raw(&secret_dir_link, "/"), vec!["codex:secret".into()]),
+            (
+                join_raw(&secret_dir_link, "/."),
+                vec!["codex:secret".into()],
+            ),
+            (
+                join_raw(&secret_dir_link, "/./"),
+                vec!["codex:secret".into()],
+            ),
+            (
+                join_raw(&future_dir_link, "/"),
+                vec![canonical_str(&future_dir)],
+            ),
+            (
+                join_raw(&future_dir_link, "/."),
+                vec![canonical_str(&future_dir)],
+            ),
+            (project.join("../project/normal.jsonl"), vec![]),
+            (
+                project.join("../project/roll-SECRET.jsonl"),
+                vec!["codex:secret".into()],
+            ),
+            (
+                join_raw(&project, "/./twin.jsonl"),
+                vec![canonical_str(&listed_twin)],
+            ),
+            (
+                join_raw(&project, "//twin.jsonl"),
+                vec![canonical_str(&listed_twin)],
+            ),
+            (
+                PathBuf::from("secret-dir-link/"),
+                vec!["codex:secret".into()],
+            ),
+        ];
+        for (path, expected) in &cases {
+            let fast = matcher.matching_path(path);
+            let slow = matcher.matching_path_slow(path);
+            assert_eq!(fast, slow, "{}", path.display());
+            assert_eq!(fast.entries(), *expected, "{}", path.display());
+        }
+
+        let empty_cwd_matcher = exclusions.matcher(&roots, Path::new(""));
+        let relative = Path::new("missing-relative.jsonl");
+        assert_eq!(
+            empty_cwd_matcher.matching_path(relative),
+            empty_cwd_matcher.matching_path_slow(relative)
+        );
+    }
+
+    #[test]
+    fn hides_known_matches_hides_with_and_without_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let project = roots.claude_projects.join("project");
+        let secret_dir = project.join("secret-dir");
+        let open_file = project.join("open.jsonl");
+        let secret_file = project.join("secret.jsonl");
+        let dir_link = dir.path().join("link-to-secret");
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(&open_file, []).unwrap();
+        fs::write(&secret_file, []).unwrap();
+        symlink(&secret_dir, &dir_link).unwrap();
+
+        let id_only = list(&["claude:secret"], &[]);
+        assert!(id_only.identities.is_empty());
+        for exclusions in [
+            id_only,
+            list(&["claude:secret"], std::slice::from_ref(&secret_file)),
+        ] {
+            let ctx = DiscoveryContext::new(roots.clone(), 1).with_exclusions(exclusions);
+            for path in [&open_file, &secret_file, &secret_dir, &dir_link] {
+                let guard_slow = Guard::new(&ctx).unwrap();
+                let guard_fast = Guard::new(&ctx).unwrap();
+                let ty = fs::symlink_metadata(path).unwrap().file_type();
+                assert_eq!(
+                    guard_fast.hides_known(path, ty),
+                    guard_slow.hides(path),
+                    "{}",
+                    path.display()
+                );
+                assert_eq!(guard_fast.met(), guard_slow.met(), "{}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn within_handles_store_boundaries_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("real");
+        let link_parent = dir.path().join("link");
+        let archive = real_parent.join("archive");
+        let outside = dir.path().join("other/archive");
+        fs::create_dir_all(&archive).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&real_parent, &link_parent).unwrap();
+
+        let mut roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        roots.archive = Some(archive.clone());
+        let exclusions = list(&["codex:secret"], &[]);
+        let matcher = exclusions.matcher(&roots, dir.path());
+
+        assert!(matcher.within(&archive, StoreKind::Archive));
+        assert!(matcher.within(&archive.join("a.jsonl"), StoreKind::Archive));
+        assert!(matcher.within(&link_parent.join("archive"), StoreKind::Archive));
+        assert!(matcher.within(&link_parent.join("archive/a.jsonl"), StoreKind::Archive));
+        assert!(matcher.within(&archive.join("../archive/a.jsonl"), StoreKind::Archive));
+        assert!(!matcher.within(&outside, StoreKind::Archive));
+        assert!(!matcher.within(&outside.join("a.jsonl"), StoreKind::Archive));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_case_variant_leaf_and_twin_match_without_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let project = roots.claude_projects.join("project");
+        fs::create_dir_all(&project).unwrap();
+
+        let listed_twin = project.join("Secret.jsonl.zst");
+        let listed_unicode = project.join("caf\u{00e9}.jsonl");
+        let exclusions = list(&[], &[listed_twin.clone(), listed_unicode.clone()]);
+        assert!(exclusions.identities.is_empty());
+
+        let disk_file = project.join("Secret.jsonl");
+        let disk_sibling = project.join("sibling.jsonl");
+        let disk_unicode = project.join("caf\u{00e9}.jsonl");
+        fs::write(&disk_file, []).unwrap();
+        fs::write(&disk_sibling, []).unwrap();
+        fs::write(&disk_unicode, []).unwrap();
+
+        let query_lower = project.join("secret.jsonl");
+        let query_unicode = project.join("cafe\u{0301}.jsonl");
+        let matcher = exclusions.matcher(&roots, dir.path());
+        for path in [&query_lower, &disk_file, &disk_sibling, &query_unicode] {
+            assert_eq!(
+                matcher.matching_path(path),
+                matcher.matching_path_slow(path),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            matcher.matching_path(&query_lower).entries(),
+            vec![resolved(&listed_twin).display().to_string()]
+        );
+        assert!(matcher.matching_path(&disk_sibling).is_empty());
+        assert_eq!(
+            matcher.matching_path(&query_unicode).entries(),
+            vec![resolved(&listed_unicode).display().to_string()]
+        );
+
+        let ctx = DiscoveryContext::new(roots, 1).with_exclusions(exclusions);
+        let guard = Guard::new(&ctx).unwrap();
+        let ty = fs::symlink_metadata(&query_lower).unwrap().file_type();
+        assert!(guard.hides_known(&query_lower, ty));
+        assert!(!guard.hides_known(&disk_sibling, ty));
+    }
+
+    #[test]
+    fn guard_refresh_paths_invalidates_cached_folder_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let open = dir.path().join("open");
+        let held = dir.path().join("held");
+        let archive = dir.path().join("archive");
+        let alias = dir.path().join("alias");
+        fs::create_dir_all(&open).unwrap();
+        fs::create_dir_all(&held).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(open.join("s.jsonl"), []).unwrap();
+        fs::write(held.join("s.jsonl"), []).unwrap();
+        symlink(&open, &alias).unwrap();
+
+        roots.archive = Some(archive.clone());
+        let exclusions = list(&[], std::slice::from_ref(&held));
+        let ctx = DiscoveryContext::new(roots, 1).with_exclusions(exclusions.clone());
+        let guard = Guard::new(&ctx).unwrap();
+        assert!(!guard.hides(&alias.join("s.jsonl")));
+        assert!(
+            !guard
+                .matcher
+                .within(&alias.join("s.jsonl"), StoreKind::Archive)
+        );
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&held, &alias).unwrap();
+        guard.refresh_paths();
+        assert!(guard.hides(&alias.join("s.jsonl")));
+        assert_eq!(guard.met().entries, exclusions);
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&archive, &alias).unwrap();
+        guard.refresh_paths();
+        assert!(!guard.hides(&alias.join("s.jsonl")));
+        assert!(
+            guard
+                .matcher
+                .within(&alias.join("s.jsonl"), StoreKind::Archive)
+        );
     }
 }
