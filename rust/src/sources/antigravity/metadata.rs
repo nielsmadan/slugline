@@ -1,5 +1,6 @@
 use super::{
     Policy,
+    discovery::LineageError,
     lineage::{MAX_LINEAGE, linked_id},
 };
 use crate::{
@@ -760,25 +761,29 @@ pub(super) fn snapshot_summaries(
     policy: &Policy,
     database: &Path,
     staging: Option<&Path>,
-) -> std::result::Result<Option<(Arc<PrivateSnapshot>, Fingerprint)>, Diagnostic> {
+) -> std::result::Result<Option<(Arc<PrivateSnapshot>, Fingerprint)>, LineageError> {
     match fs::symlink_metadata(database) {
         Ok(meta) if meta.is_file() => sqlite::guarded_snapshot(database, staging, &policy.guard)
             .map(Some)
-            .map_err(|_| {
-                metadata_unavailable(
-                    database,
-                    "Antigravity summaries database could not be snapshotted",
-                )
+            .map_err(|err| {
+                if sqlite::transient_change(&err) {
+                    LineageError::Changed
+                } else {
+                    LineageError::Diagnostic(metadata_unavailable(
+                        database,
+                        "Antigravity summaries database could not be snapshotted",
+                    ))
+                }
             }),
-        Ok(_) => Err(metadata_unavailable(
+        Ok(_) => Err(LineageError::Diagnostic(metadata_unavailable(
             database,
             "Antigravity summaries database is not a regular file",
-        )),
+        ))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(metadata_unavailable(
+        Err(_) => Err(LineageError::Diagnostic(metadata_unavailable(
             database,
             "Antigravity summaries database metadata could not be read",
-        )),
+        ))),
     }
 }
 
@@ -813,7 +818,18 @@ pub(super) fn read_summary(
                 owned_snapshot.as_ref()
             }
             Ok(None) => return (Summary::default(), None),
-            Err(failure) => return (Summary::default(), Some(failure)),
+            Err(LineageError::Diagnostic(failure)) => {
+                return (Summary::default(), Some(failure));
+            }
+            Err(LineageError::Changed) => {
+                return (
+                    Summary::default(),
+                    Some(metadata_unavailable(
+                        database,
+                        "Antigravity summaries database could not be snapshotted",
+                    )),
+                );
+            }
         }
     };
     let Ok(conn) = sqlite::open(snap) else {

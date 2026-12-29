@@ -4,7 +4,7 @@ use super::{
     Metadata, NATIVE_ENUMERATION, Native, ParsedSession, Path, PathBuf, PrivateSnapshot,
     RawSession, Result, SESSION_METADATA, STORE_ENUMERATION, SessionKey, Summary,
     check_regular_dir, discover_archived, export_logs, fingerprint, fs, malformed_metadata,
-    metadata, modified_ms, native_database, native_state, pick_transcript, read_annotation,
+    metadata, modified_ms, native, native_database, native_state, pick_transcript, read_annotation,
     read_summary, session_id_from_path, snapshot_summaries, sqlite, unavailable,
     unsupported_transcript, valid_id, visible_lineage, whole_read, workspace_mapping_files,
 };
@@ -12,6 +12,7 @@ use metadata::{Workspaces, metadata_unavailable};
 use serde_json::json;
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    os::unix::fs::MetadataExt,
     path::Component,
     sync::Mutex,
 };
@@ -23,14 +24,30 @@ struct NativeLineage {
     links: Lineage,
 }
 
-pub(super) struct Memo {
+struct SharedMemo {
     version: Fingerprint,
     ids: BTreeSet<String>,
     hidden_ancestors: BTreeMap<String, String>,
     summaries: Option<Arc<metadata::Catalog>>,
     hidden_index: Option<Arc<Vec<String>>>,
     mappings: Option<Arc<Mappings>>,
+}
+
+pub(super) struct Memo {
+    shared: Option<SharedMemo>,
     native: BTreeMap<String, NativeLineage>,
+}
+
+#[derive(Clone)]
+pub(super) enum LineageError {
+    Diagnostic(Diagnostic),
+    Changed,
+}
+
+impl From<Diagnostic> for LineageError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self::Diagnostic(diagnostic)
+    }
 }
 
 const AGENT: Agent = Agent::Antigravity;
@@ -88,7 +105,87 @@ fn changed() -> Error {
     Error::InvalidArgument("Antigravity source changed after discovery".into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileState {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn file_state(path: &Path) -> Result<Option<FileState>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(FileState {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) | Err(_) => Err(changed()),
+    }
+}
+
+fn annotation_fingerprint(deps: &Dependencies) -> Result<Option<Fingerprint>> {
+    deps.annotation
+        .as_ref()
+        .filter(|path| deps.local.iter().any(|local| local == *path))
+        .map(|path| fingerprint(std::slice::from_ref(path)))
+        .transpose()
+}
+
+fn stable_mark(fingerprint: &Fingerprint) -> Option<&str> {
+    fingerprint
+        .title_mark
+        .as_deref()
+        .map(|mark| mark.split_once(':').map_or(mark, |(stable, _)| stable))
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceCheck<'a> {
+    Skip,
+    Match(Option<&'a Path>),
+}
+
+pub(super) struct Rechecked {
+    dependencies: Fingerprint,
+    shared: Fingerprint,
+    native: Option<Fingerprint>,
+    transcripts: Vec<(PathBuf, Option<FileState>)>,
+}
+
+pub(super) struct ReadGuard {
+    dependencies: Fingerprint,
+    native: Option<Fingerprint>,
+    annotation: Option<Fingerprint>,
+    shared: Fingerprint,
+    lineage: Option<Lineage>,
+    summary_cwd: Option<PathBuf>,
+    fallback_cwd: Option<PathBuf>,
+    transcripts: Vec<(PathBuf, Option<FileState>)>,
+    drifted_from_discovery: bool,
+    advanced: bool,
+}
+
+impl ReadGuard {
+    pub(super) fn dependencies_changed(&self, raw: &RawSession) -> Result<bool> {
+        Ok(fingerprint(&raw.dependencies)? != self.dependencies)
+    }
+
+    pub(super) fn advance(&mut self, checked: Rechecked) {
+        self.dependencies = checked.dependencies;
+        self.shared = checked.shared;
+        self.native = checked.native;
+        self.transcripts = checked.transcripts;
+        self.advanced = true;
+    }
+}
+
 pub(super) struct Policy<'a> {
+    reader: &'a Antigravity,
+    ctx: &'a DiscoveryContext,
     pub(super) root: &'a Path,
     pub(super) guard: Guard<'a>,
     pub(super) strict: bool,
@@ -102,7 +199,7 @@ pub(super) struct Policy<'a> {
     pub(super) parents_failed: Cell<bool>,
     pub(super) summary_failure: OnceCell<Diagnostic>,
     hidden_ancestors: RefCell<BTreeMap<String, String>>,
-    lineages: RefCell<BTreeMap<String, std::result::Result<Lineage, Diagnostic>>>,
+    lineages: RefCell<BTreeMap<String, std::result::Result<Lineage, LineageError>>>,
     native: RefCell<BTreeMap<String, NativeLineage>>,
     memo: &'a Mutex<Option<Memo>>,
     mappings: OnceCell<Arc<Mappings>>,
@@ -120,6 +217,8 @@ impl<'a> Policy<'a> {
             return Err(changed());
         }
         Ok(Self {
+            reader,
+            ctx,
             root: &ctx.roots.antigravity_data,
             guard: Guard::for_discovery(&reader.bound, ctx)?,
             strict: ctx.indexing,
@@ -172,7 +271,7 @@ impl<'a> Policy<'a> {
         id: &str,
         summaries: Option<&PrivateSnapshot>,
         keep: Option<&mut Option<Arc<PrivateSnapshot>>>,
-    ) -> std::result::Result<Lineage, Diagnostic> {
+    ) -> std::result::Result<Lineage, LineageError> {
         let parent = metadata::indexed_parent(
             self,
             &self.root.join("conversation_summaries.db"),
@@ -196,10 +295,10 @@ impl<'a> Policy<'a> {
         }
         let database = native_database(self.root, id);
         let unreadable = || {
-            metadata_unavailable(
+            LineageError::Diagnostic(metadata_unavailable(
                 &database,
                 "Antigravity trajectory metadata could not be read",
-            )
+            ))
         };
         if sqlite::regular(&database)
             .map_err(|_| unreadable())?
@@ -215,13 +314,19 @@ impl<'a> Policy<'a> {
             return Ok(links.with_index(indexed.parent));
         }
         let (snapshot, version) = sqlite::guarded_snapshot(&database, self.staging, &self.guard)
-            .map_err(|_| unreadable())?;
+            .map_err(|err| {
+                if sqlite::transient_change(&err) {
+                    LineageError::Changed
+                } else {
+                    unreadable()
+                }
+            })?;
         let connection = sqlite::open(&snapshot).map_err(|_| unreadable())?;
         let lineage = Lineage::read(&connection, id).map_err(|_| {
-            malformed_metadata(
+            LineageError::Diagnostic(malformed_metadata(
                 &database,
                 "Antigravity trajectory metadata could not be decoded",
-            )
+            ))
         })?;
         if let Some(keep) = keep {
             *keep = Some(snapshot);
@@ -254,22 +359,30 @@ impl<'a> Policy<'a> {
         id: &str,
         summaries: Option<&Arc<PrivateSnapshot>>,
         mut keep: Option<&mut Option<Arc<PrivateSnapshot>>>,
-    ) -> std::result::Result<Option<Lineage>, Diagnostic> {
+    ) -> std::result::Result<Option<Lineage>, LineageError> {
         if self.guard.exclusions().is_empty() || !valid_id(id) {
             return Ok(Some(Lineage::default()));
         }
         let summaries = if summaries.is_some() || self.summaries.get().is_some() {
             summaries
         } else {
-            self.snapshot
-                .get_or_init(|| {
-                    let db = self.summary_database()?;
-                    snapshot_summaries(self, &db, self.staging).unwrap_or_else(|diag| {
+            if self.snapshot.get().is_none()
+                && let Some(db) = self.summary_database()
+            {
+                match snapshot_summaries(self, &db, self.staging) {
+                    Ok(snap) => {
+                        let _ = self.snapshot.set(snap);
+                    }
+                    Err(LineageError::Changed) => return Err(LineageError::Changed),
+                    Err(LineageError::Diagnostic(diag)) => {
                         self.summary_failure.get_or_init(|| diag);
-                        None
-                    })
-                })
-                .as_ref()
+                        let _ = self.snapshot.set(None);
+                    }
+                }
+            }
+            self.snapshot
+                .get()
+                .and_then(Option::as_ref)
                 .map(|(snapshot, _)| snapshot)
         };
         let mut lineage = visible_lineage(
@@ -289,10 +402,10 @@ impl<'a> Policy<'a> {
             },
             |ancestor| self.guard.lists_id(AGENT, ancestor),
             || {
-                malformed_metadata(
+                LineageError::Diagnostic(malformed_metadata(
                     &native_database(self.root, id),
                     "Invalid Antigravity conversation lineage",
-                )
+                ))
             },
         )?;
         if let Some(lineage) = &mut lineage
@@ -311,12 +424,13 @@ impl<'a> Policy<'a> {
         id: &str,
         snapshot: Option<&Arc<PrivateSnapshot>>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> bool {
+    ) -> Result<bool> {
         match self.lineage(id, snapshot, None) {
-            Ok(lineage) => lineage.is_none(),
-            Err(diag) => {
+            Ok(lineage) => Ok(lineage.is_none()),
+            Err(LineageError::Changed) => Err(changed()),
+            Err(LineageError::Diagnostic(diag)) => {
                 diagnostics.push(diag);
-                false
+                Ok(false)
             }
         }
     }
@@ -340,8 +454,16 @@ impl<'a> Policy<'a> {
         ) {
             Ok(Some(lineage)) => deps.lineage = Some(lineage),
             Ok(None) => return Err(self.guard.excluded()),
-            Err(_) if self.hidden(&raw.key.id) => return Err(self.guard.excluded()),
-            Err(diag) => deps.lineage_failure = Some(diag),
+            Err(_)
+                if {
+                    self.guard.refresh_paths();
+                    self.hidden(&raw.key.id) | self.guard.hides_any(&raw.dependencies)
+                } =>
+            {
+                return Err(self.guard.excluded());
+            }
+            Err(LineageError::Changed) => return Err(changed()),
+            Err(LineageError::Diagnostic(diag)) => deps.lineage_failure = Some(diag),
         }
         Ok(())
     }
@@ -576,47 +698,53 @@ impl<'a> Policy<'a> {
             .as_ref()
             .or(summary.title.as_ref());
         let archived = metadata.annotation.archived.unwrap_or(summary.archived);
-        mark.title_mark = Some(
-            sqlite::change_fingerprint(&json!([
-                raw.source,
-                &raw.dependencies[deps.local.len()..],
-                title,
-                archived,
-                summary.cwd,
-                summary.parent,
-                summary.subagent,
-                summary.step_count,
-                summary.modified,
-                metadata.fallback,
-                metadata.diagnostics,
-                metadata.mapping_diagnostics,
-                metadata.recheck
-            ]))?
-            .signature,
-        );
+        let stable = sqlite::change_fingerprint(&json!([
+            raw.source,
+            &raw.dependencies[deps.local.len()..],
+            title,
+            archived,
+            summary.cwd,
+            summary.parent,
+            summary.subagent,
+            metadata.fallback,
+            metadata.diagnostics,
+            metadata.mapping_diagnostics,
+            metadata.recheck
+        ]))?
+        .signature;
+        let volatile =
+            sqlite::change_fingerprint(&json!([summary.step_count, summary.modified]))?.signature;
+        mark.title_mark = Some(format!("{stable}:{volatile}"));
         Ok(mark)
     }
 
     fn reuse(&self, id: &str) -> Result<()> {
+        self.guard.refresh_paths();
         let version = fingerprint(&self.shared())?;
         let mut memo = self
             .memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(saved) = memo.as_ref() else {
+        let Some(saved) = memo.as_mut() else {
             return Ok(());
         };
-        if saved.version != version {
-            *memo = None;
+        let Some(shared) = saved.shared.as_ref() else {
+            return Ok(());
+        };
+        if shared.version != version {
+            saved.shared = None;
+            if saved.native.is_empty() {
+                *memo = None;
+            }
             return Ok(());
         }
-        if !saved.ids.contains(id) {
+        if !shared.ids.contains(id) {
             return Ok(());
         }
-        let ancestor = saved.hidden_ancestors.get(id).cloned();
-        let hidden = saved.hidden_index.clone();
-        let summaries = saved.summaries.clone();
-        let mappings = saved.mappings.clone();
+        let ancestor = shared.hidden_ancestors.get(id).cloned();
+        let hidden = shared.hidden_index.clone();
+        let summaries = shared.summaries.clone();
+        let mappings = shared.mappings.clone();
         drop(memo);
         if ancestor.is_some_and(|id| !self.hidden(&id))
             || hidden.is_some_and(|names| names.iter().any(|id| !self.skip(id)))
@@ -632,12 +760,70 @@ impl<'a> Policy<'a> {
         Ok(())
     }
 
+    pub(super) fn recheck_before_emit(
+        &self,
+        raw: &RawSession,
+        before: Option<&mut ReadGuard>,
+        cwd: Option<&Path>,
+    ) -> Result<()> {
+        if self.guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        self.guard.refresh_paths();
+        self.checked(raw)?;
+        if let Some(before) = before
+            && before.dependencies_changed(raw)?
+        {
+            let checked = self.recheck_current(raw, before, WorkspaceCheck::Match(cwd))?;
+            before.advance(checked);
+        }
+        Ok(())
+    }
+
+    fn verify_prepared(
+        &self,
+        raw: &RawSession,
+        deps: &Dependencies,
+        mut guard: ReadGuard,
+        retain: bool,
+        live_native: bool,
+        current: &Fingerprint,
+    ) -> Result<ReadGuard> {
+        if retain && !self.guard.exclusions().is_empty() {
+            self.guard.refresh_paths();
+            self.checked(raw)?;
+        }
+        if live_native {
+            if stable_mark(&raw.fingerprint) != stable_mark(current)
+                || annotation_fingerprint(deps)? != guard.annotation
+            {
+                return Err(changed());
+            }
+            if fingerprint(&raw.dependencies)? != guard.dependencies {
+                // Mid-preflight drift stays `changed()` so callers treat preflight drift uniformly.
+                let checked = self
+                    .recheck_current(raw, &guard, WorkspaceCheck::Skip)
+                    .map_err(|_| changed())?;
+                if guard.summary_cwd.is_some() || checked.native == guard.native {
+                    guard.advance(checked);
+                } else {
+                    guard.advanced = true;
+                }
+            }
+            return Ok(guard);
+        }
+        if guard.drifted_from_discovery || fingerprint(&raw.dependencies)? != guard.dependencies {
+            return Err(changed());
+        }
+        Ok(guard)
+    }
+
     pub(super) fn prepare_read(
         &self,
         raw: &RawSession,
         deps: &mut Dependencies,
         retain: bool,
-    ) -> Result<Option<Fingerprint>> {
+    ) -> Result<Option<ReadGuard>> {
         if !self.strict && self.guard.exclusions().is_empty() {
             if deps.live {
                 deps.metadata = self.metadata(deps, &raw.key.id, raw.snapshot.as_ref());
@@ -645,6 +831,36 @@ impl<'a> Policy<'a> {
             return Ok(None);
         }
         let before = fingerprint(&raw.dependencies)?;
+        let before_native = if retain {
+            deps.native
+                .as_deref()
+                .map(|database| fingerprint(&sqlite::dependencies(database)))
+                .transpose()?
+        } else {
+            None
+        };
+        let before_annotation = if retain {
+            annotation_fingerprint(deps)?
+        } else {
+            None
+        };
+        let before_shared = if retain {
+            fingerprint(&self.shared())?
+        } else {
+            Fingerprint {
+                signature: String::new(),
+                title_mark: None,
+            }
+        };
+        let before_transcripts = if retain && deps.live {
+            transcripts(self.root, &raw.key.id)
+                .into_iter()
+                .filter(|path| deps.local.iter().any(|local| local == path))
+                .map(|path| file_state(&path).map(|state| (path, state)))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         self.check_lineage(raw, deps, retain)?;
         if deps.lineage_failure.is_some() {
             return Ok(None);
@@ -656,36 +872,203 @@ impl<'a> Policy<'a> {
             if self.strict && self.summaries.get().is_none() {
                 self.reuse(&raw.key.id)?;
             }
+            if !self.guard.exclusions().is_empty() {
+                self.guard.refresh_paths();
+            }
             let snapshot = raw
                 .snapshot
                 .as_ref()
                 .or_else(|| self.snapshot.get()?.as_ref().map(|(snapshot, _)| snapshot));
             deps.metadata = self.metadata(deps, &raw.key.id, snapshot);
         }
+        let live_native =
+            retain && self.strict && deps.live && matches!(native_state(deps), Native::Readable(_));
         let current = if self.strict && deps.live {
             Self::mark(raw, deps)?
         } else {
             before.clone()
         };
-        if raw.fingerprint != current || fingerprint(&raw.dependencies)? != before {
+        let guard = ReadGuard {
+            drifted_from_discovery: raw.fingerprint != current,
+            dependencies: before,
+            native: before_native,
+            annotation: before_annotation,
+            shared: before_shared,
+            lineage: deps.lineage.clone(),
+            summary_cwd: deps.metadata.summary.cwd.clone(),
+            fallback_cwd: deps.metadata.fallback.clone(),
+            transcripts: before_transcripts,
+            advanced: false,
+        };
+        self.verify_prepared(raw, deps, guard, retain, live_native, &current)
+            .map(Some)
+    }
+
+    fn recheck_native_workspace(
+        &self,
+        database: &Path,
+        retained: Option<&Arc<PrivateSnapshot>>,
+        fallback_cwd: Option<&Path>,
+        expected: Option<&Path>,
+    ) -> Result<()> {
+        let snapshot = if let Some(snapshot) = retained {
+            self.guard.refresh_paths();
+            if sqlite::hidden_store(&self.guard, database, self.staging) {
+                return Err(self.guard.excluded());
+            }
+            Arc::clone(snapshot)
+        } else {
+            sqlite::guarded_snapshot(database, self.staging, &self.guard)
+                .map_err(|err| match err {
+                    Error::Excluded(_) => err,
+                    _ => changed(),
+                })?
+                .0
+        };
+        let connection = sqlite::open(&snapshot).map_err(|_| changed())?;
+        let current_workspace =
+            native::trajectory(&connection, &[1, 7], native::workspace).map_err(|_| changed())?;
+        let effective_cwd = current_workspace.flatten();
+        if effective_cwd.as_deref().or(fallback_cwd) != expected {
             return Err(changed());
         }
-        Ok(Some(before))
+        Ok(())
+    }
+
+    fn excluded_or_changed(&self, raw: &RawSession) -> Error {
+        self.guard.refresh_paths();
+        if self.hidden(&raw.key.id) | self.guard.hides_any(&raw.dependencies) {
+            self.guard.excluded()
+        } else {
+            changed()
+        }
+    }
+
+    fn recheck_current(
+        &self,
+        raw: &RawSession,
+        before: &ReadGuard,
+        workspace: WorkspaceCheck<'_>,
+    ) -> Result<Rechecked> {
+        let fresh = Self::new(self.reader, self.ctx, None)?;
+        let mut deps = fresh.checked(raw)?;
+        let checked_deps = fingerprint(&raw.dependencies)?;
+        let shared = fresh.shared();
+        let checked_shared = fingerprint(&shared)?;
+        let checked_native = deps
+            .native
+            .as_deref()
+            .map(|database| fingerprint(&sqlite::dependencies(database)))
+            .transpose()?;
+        let checked_transcripts = before
+            .transcripts
+            .iter()
+            .map(|(path, _)| file_state(path).map(|state| (path.clone(), state)))
+            .collect::<Result<Vec<_>>>()?;
+        if annotation_fingerprint(&deps)? != before.annotation {
+            return Err(changed());
+        }
+        for ((_, initial), (_, current)) in before.transcripts.iter().zip(&checked_transcripts) {
+            let ok = match (initial, current) {
+                (None, None) => true,
+                (Some(prev), Some(after)) => {
+                    after.dev == prev.dev
+                        && after.ino == prev.ino
+                        && (after.len > prev.len || after == prev)
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(changed());
+            }
+        }
+        let shared_changed = checked_shared != before.shared;
+        let summary_snapshot = if shared_changed || !fresh.guard.exclusions().is_empty() {
+            if let Some(db) = fresh.summary_database() {
+                let snap = snapshot_summaries(&fresh, &db, fresh.staging)
+                    .map_err(|_| fresh.excluded_or_changed(raw))?;
+                let _ = fresh.snapshot.set(snap);
+            }
+            fresh
+                .snapshot
+                .get()
+                .and_then(Option::as_ref)
+                .map(|(snapshot, _)| snapshot)
+        } else {
+            None
+        };
+        let expected_cwd = match workspace {
+            WorkspaceCheck::Skip => None,
+            WorkspaceCheck::Match(cwd) => Some(cwd),
+        };
+        let needs_native_cwd = expected_cwd.is_some()
+            && before.summary_cwd.is_none()
+            && checked_native != before.native;
+        if !fresh.guard.exclusions().is_empty() {
+            fresh.guard.refresh_paths();
+            let keep = needs_native_cwd.then_some(&mut deps.native_snapshot);
+            match fresh.lineage(&raw.key.id, summary_snapshot, keep) {
+                Ok(Some(ref lineage)) if before.lineage.as_ref() == Some(lineage) => {}
+                Ok(Some(_)) => return Err(changed()),
+                Ok(None) => return Err(fresh.guard.excluded()),
+                Err(_) => return Err(fresh.excluded_or_changed(raw)),
+            }
+        }
+        if shared_changed {
+            fresh.guard.refresh_paths();
+            deps.metadata = fresh.metadata(&deps, &raw.key.id, summary_snapshot);
+            let fresh_mark = Self::mark(raw, &deps)?;
+            if stable_mark(&raw.fingerprint) != stable_mark(&fresh_mark) {
+                return Err(changed());
+            }
+        }
+        if needs_native_cwd
+            && let Some(expected) = expected_cwd
+            && let Some(database) = deps.native.as_deref()
+        {
+            fresh.recheck_native_workspace(
+                database,
+                deps.native_snapshot.as_ref(),
+                before.fallback_cwd.as_deref(),
+                expected,
+            )?;
+        }
+        Ok(Rechecked {
+            dependencies: checked_deps,
+            shared: checked_shared,
+            native: checked_native,
+            transcripts: checked_transcripts,
+        })
     }
 
     pub(super) fn finish(
         &self,
         raw: &RawSession,
         parsed: ParsedSession,
-        before: Option<Fingerprint>,
+        before: Option<ReadGuard>,
+        native_snapshot: bool,
     ) -> Result<ParsedSession> {
         let Some(before) = before else {
             return Ok(parsed);
         };
         self.guard.refresh_paths();
         let deps = self.checked(raw)?;
-        if fingerprint(&raw.dependencies)? != before {
-            return Err(changed());
+        let deps_changed = fingerprint(&raw.dependencies)? != before.dependencies;
+        if !native_snapshot {
+            if before.drifted_from_discovery || deps_changed {
+                return Err(changed());
+            }
+        } else if deps_changed || before.drifted_from_discovery || before.advanced {
+            if !parsed.complete || parsed.recheck {
+                return Err(changed());
+            }
+            if deps_changed {
+                self.recheck_current(
+                    raw,
+                    &before,
+                    WorkspaceCheck::Match(parsed.session.cwd.as_deref()),
+                )?;
+            }
         }
         if !self.strict {
             return Ok(parsed);
@@ -828,7 +1211,11 @@ impl<'a> Policy<'a> {
             .memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(saved) = memo.as_ref().filter(|saved| saved.version == *version) else {
+        let Some(saved) = memo
+            .as_ref()
+            .and_then(|saved| saved.shared.as_ref())
+            .filter(|shared| shared.version == *version)
+        else {
             return false;
         };
         let (Some(hidden), Some(catalog)) = (&saved.hidden_index, &saved.summaries) else {
@@ -974,7 +1361,7 @@ impl<'a> Policy<'a> {
             .source(&deps)
             .map(|path| path.to_string_lossy().into_owned());
         let mut dependencies = deps.local.clone();
-        let fp = fingerprint(&dependencies)?;
+        let annotation_before = annotation_fingerprint(&deps)?;
         if self.strict {
             deps.metadata = self.metadata(&deps, id, snapshot);
         }
@@ -1006,15 +1393,17 @@ impl<'a> Policy<'a> {
                 sqlite::source_name(&self.root.join("conversation_summaries.db"), id)
             }),
             dependencies,
-            fingerprint: fp,
+            fingerprint: Fingerprint {
+                signature: String::new(),
+                title_mark: None,
+            },
             snapshot: None,
         };
         if self.strict {
-            let mark = Self::mark(&raw, &deps)?;
-            if mark.signature != raw.fingerprint.signature {
+            if annotation_fingerprint(&deps)? != annotation_before {
                 return Err(changed());
             }
-            raw.fingerprint = mark;
+            raw.fingerprint = Self::mark(&raw, &deps)?;
         } else {
             raw.fingerprint = fingerprint(&raw.dependencies)?;
             if !lookup
@@ -1022,18 +1411,26 @@ impl<'a> Policy<'a> {
                 .is_some_and(|known| known.key == raw.key && known.fingerprint == raw.fingerprint)
             {
                 let db = self.root.join("conversation_summaries.db");
-                if shared.contains(&db)
-                    && let Some((snapshot, version)) = self.snapshot.get_or_init(|| {
-                        snapshot_summaries(self, &db, self.staging).unwrap_or_else(|diag| {
-                            diagnostics.push(diag);
-                            None
-                        })
-                    })
-                {
-                    if fingerprint(&sqlite::dependencies(&db))? == *version {
-                        raw.snapshot = Some(Arc::clone(snapshot));
-                    } else {
-                        raw.fingerprint = fingerprint(&raw.dependencies)?;
+                if shared.contains(&db) {
+                    if self.snapshot.get().is_none() {
+                        match snapshot_summaries(self, &db, self.staging) {
+                            Ok(snap) => {
+                                let _ = self.snapshot.set(snap);
+                            }
+                            Err(LineageError::Changed) => return Err(changed()),
+                            Err(LineageError::Diagnostic(diag)) => {
+                                diagnostics.push(diag);
+                                let _ = self.snapshot.set(None);
+                            }
+                        }
+                    }
+                    if let Some((snapshot, version)) = self.snapshot.get().and_then(Option::as_ref)
+                    {
+                        if fingerprint(&sqlite::dependencies(&db))? == *version {
+                            raw.snapshot = Some(Arc::clone(snapshot));
+                        } else {
+                            raw.fingerprint = fingerprint(&raw.dependencies)?;
+                        }
                     }
                 }
             }
@@ -1045,7 +1442,7 @@ impl<'a> Policy<'a> {
         }))
     }
 
-    pub(super) fn discover(&self, lookup: Option<&dyn DiscoveryLookup>) -> Result<Discovery> {
+    pub(super) fn discover(&mut self, lookup: Option<&dyn DiscoveryLookup>) -> Result<Discovery> {
         let mut discovery = Discovery::default();
         let mut live = true;
         if let Some(key) = self.wanted {
@@ -1079,7 +1476,7 @@ impl<'a> Policy<'a> {
                 lookup,
                 &mut chosen,
                 &mut discovery.diagnostics,
-            );
+            )?;
         }
         discovery.sessions = chosen
             .into_values()
@@ -1091,15 +1488,19 @@ impl<'a> Policy<'a> {
         Ok(discovery)
     }
 
-    fn load_index(&self, before: Option<&Fingerprint>, diagnostics: &mut Vec<Diagnostic>) {
+    fn load_index(
+        &self,
+        before: Option<&Fingerprint>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<()> {
         if self.wanted.is_none()
             && !self.guard.exclusions().is_empty()
             && before.is_some_and(|version| self.reuse_catalog(version))
         {
-            return;
+            return Ok(());
         }
         let Some(db) = self.summary_database() else {
-            return;
+            return Ok(());
         };
         match snapshot_summaries(self, &db, self.staging) {
             Ok(Some((snap, version))) => {
@@ -1118,15 +1519,17 @@ impl<'a> Policy<'a> {
                 "Antigravity conversation summary database is unavailable",
             )),
             Ok(None) => {}
-            Err(diag) => {
+            Err(LineageError::Changed) => return Err(changed()),
+            Err(LineageError::Diagnostic(diag)) => {
                 self.summary_failure.get_or_init(|| diag.clone());
                 diagnostics.push(diag);
             }
         }
+        Ok(())
     }
 
     fn live(
-        &self,
+        &mut self,
         lookup: Option<&dyn DiscoveryLookup>,
         discovery: &mut Discovery,
         chosen: &mut BTreeMap<String, Candidate>,
@@ -1145,9 +1548,9 @@ impl<'a> Policy<'a> {
         let shared = self.shared();
         let db = self.root.join("conversation_summaries.db");
         let before = if self.strict || !self.guard.exclusions().is_empty() {
-            let before = fingerprint(&shared).ok();
-            self.load_index(before.as_ref(), diagnostics);
-            before
+            let before = fingerprint(&shared).map_err(|_| changed())?;
+            self.load_index(Some(&before), diagnostics)?;
+            Some(before)
         } else {
             None
         };
@@ -1170,7 +1573,7 @@ impl<'a> Policy<'a> {
         }
         ids.retain(|id| !self.skip(id));
         for id in &ids {
-            if self.omit(id, snapshot, diagnostics) {
+            if self.omit(id, snapshot, diagnostics)? {
                 continue;
             }
             match self.candidate(id, &shared, snapshot, lookup, diagnostics) {
@@ -1178,6 +1581,7 @@ impl<'a> Policy<'a> {
                     chosen.insert(id.clone(), candidate);
                 }
                 Ok(None) => {}
+                Err(err @ (Error::InvalidArgument(_) | Error::Excluded(_))) => return Err(err),
                 Err(_) => diagnostics.push(unavailable(
                     &native_database(self.root, id),
                     SESSION_METADATA,
@@ -1199,24 +1603,114 @@ impl<'a> Policy<'a> {
             discovery
                 .advisories
                 .extend(self.mapping_issues().iter().cloned());
-            if fingerprint(&shared)? != before {
-                return Err(changed());
-            }
+            self.finish_live(&shared, before, ids, chosen)?;
+        }
+        Ok(())
+    }
+
+    fn reset_shared(&mut self) {
+        self.guard.refresh_paths();
+        self.summaries.take();
+        self.hidden_index.take();
+        self.queried.get_mut().clear();
+        self.supplement_failed.set(false);
+        self.parents_failed.set(false);
+        self.summary_failure.take();
+        self.hidden_ancestors.get_mut().clear();
+        self.lineages.get_mut().clear();
+        self.mappings.take();
+        self.mapping_issues.take();
+        self.snapshot.take();
+    }
+
+    fn remember_native(&self) {
+        let native = self.native.take();
+        if native.is_empty() {
+            return;
+        }
+        let mut memo = self
+            .memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = memo.as_mut() {
+            existing.native.extend(native);
+        } else {
+            *memo = Some(Memo {
+                shared: None,
+                native,
+            });
+        }
+    }
+
+    fn finish_live(
+        &mut self,
+        shared: &[PathBuf],
+        before: Fingerprint,
+        ids: BTreeSet<String>,
+        chosen: &BTreeMap<String, Candidate>,
+    ) -> Result<()> {
+        self.guard.refresh_paths();
+        if self.shared() != shared {
+            return Err(changed());
+        }
+        if fingerprint(shared)? == before {
+            let complete_index = !self.supplement_failed.get()
+                && !self.parents_failed.get()
+                && self.summary_failure.get().is_none();
             if self.wanted.is_none() {
-                let complete_index = !self.supplement_failed.get() && !self.parents_failed.get();
                 let memo = Memo {
-                    version: before,
-                    ids,
-                    hidden_ancestors: self.hidden_ancestors.take(),
-                    summaries: self.summaries.get().filter(|_| complete_index).cloned(),
-                    hidden_index: self.hidden_index.get().filter(|_| complete_index).cloned(),
-                    mappings: self.mappings.get().cloned(),
+                    shared: Some(SharedMemo {
+                        version: before,
+                        ids,
+                        hidden_ancestors: self.hidden_ancestors.take(),
+                        summaries: self.summaries.get().filter(|_| complete_index).cloned(),
+                        hidden_index: self.hidden_index.get().filter(|_| complete_index).cloned(),
+                        mappings: self.mappings.get().cloned(),
+                    }),
                     native: self.native.take(),
                 };
                 *self
                     .memo
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(memo);
+            } else {
+                self.remember_native();
+            }
+            return Ok(());
+        }
+        self.remember_native();
+        self.reset_shared();
+        let mut check_diags = Vec::new();
+        self.load_index(None, &mut check_diags)?;
+        if !check_diags.is_empty() || self.summary_failure.get().is_some() {
+            return Err(changed());
+        }
+        let fresh_snapshot = self
+            .snapshot
+            .get()
+            .and_then(Option::as_ref)
+            .map(|(snap, _)| Arc::clone(snap));
+        self.guard.refresh_paths();
+        for (id, candidate) in chosen {
+            if !self.guard.exclusions().is_empty()
+                && (self.hidden(id)
+                    || self.omit(id, fresh_snapshot.as_ref(), &mut check_diags)?
+                    || !check_diags.is_empty())
+            {
+                return Err(changed());
+            }
+            if self.strict {
+                let mut fresh_deps = self.local(id);
+                if candidate.raw.dependencies.strip_suffix(shared)
+                    != Some(fresh_deps.local.as_slice())
+                {
+                    return Err(changed());
+                }
+                fresh_deps.metadata = self.metadata(&fresh_deps, id, fresh_snapshot.as_ref());
+                let fresh_mark = Self::mark(&candidate.raw, &fresh_deps)?;
+                if stable_mark(&candidate.raw.fingerprint) != stable_mark(&fresh_mark) {
+                    return Err(changed());
+                }
             }
         }
         Ok(())

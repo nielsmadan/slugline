@@ -78,10 +78,11 @@ and export records removed by `/rewind` are dropped. A matching export record (s
 source, status and time, compared at the precision the export prints) supplies the context wrappers
 of a `USER_INPUT` and the text of a step whose native payload is only partly decoded. When the
 native time is more precise than the export's, the other export log must hold the same record. An
-export prompt with no context wrappers that equals the native prompt needs no corroboration. A step
-that cannot be verified this way, conflicting export versions of one step, a gap in the native
-step indexes, or a native step count that differs from the summary's `step_count` makes the read
-incomplete. Such a conversation is read whole: a resume guard is rejected and a byte offset is an
+export prompt with no context wrappers that equals the native prompt needs no corroboration. A
+non-`USER_INPUT` `RUNNING` step with no payload body, no extra payload fields, no error details and
+no content in any matching export is treated as in-flight and complete. A step that cannot be
+verified this way, conflicting export versions of one step, a gap in the native step indexes, or a
+native step count below the summary's `step_count` makes the read incomplete. Such a conversation is read whole: a resume guard is rejected and a byte offset is an
 invalid argument. A native database that cannot be read falls back to the exported transcript with a
 `source_unavailable` diagnostic; with no export the session is listed with no entries. The read asks
 for a recheck only when the database could not be copied or its metadata could not be read, not when

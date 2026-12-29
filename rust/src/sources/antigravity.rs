@@ -26,7 +26,7 @@ use crate::{
 };
 use crate::{exclude::Guard, sources::Inventory};
 pub(crate) use discovery::local_paths;
-use discovery::{Policy, legacy};
+use discovery::{Policy, ReadGuard, legacy};
 pub(crate) use lineage::{Lineage, visible_lineage};
 use metadata::{
     Annotation, Summary, malformed_metadata, needs_recheck, read_annotation, read_summary,
@@ -259,6 +259,7 @@ impl NativeFailure {
 
 enum NativeOpenError {
     Excluded(Error),
+    Changed(Error),
     Unavailable(NativeFailure),
 }
 
@@ -281,6 +282,7 @@ fn open_native(
         sqlite::guarded_snapshot(database, staging, guard)
             .map_err(|err| match err {
                 Error::Excluded(_) => NativeOpenError::Excluded(err),
+                err if sqlite::transient_change(&err) => NativeOpenError::Changed(err),
                 _ => unavailable(true),
             })?
             .0
@@ -347,6 +349,19 @@ const fn whole_read(
         companions: None,
         content_hash: None,
     }
+}
+
+struct ParseGuard<'a> {
+    policy: &'a Policy<'a>,
+    before: Option<&'a mut ReadGuard>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeSource<'a> {
+    raw: &'a RawSession,
+    deps: &'a Dependencies,
+    id: &'a str,
+    database: &'a Path,
 }
 
 struct Prepared {
@@ -528,13 +543,12 @@ impl Antigravity {
 
     fn parse_native(
         &self,
-        raw: &RawSession,
-        deps: &Dependencies,
-        database: &Path,
+        guard: ParseGuard<'_>,
+        source: NativeSource<'_>,
         connection: &rusqlite::Connection,
-        id: &str,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
+        let (raw, deps, id, database) = (source.raw, source.deps, source.id, source.database);
         let transaction = connection.unchecked_transaction()?;
         let Prepared {
             mut session,
@@ -543,8 +557,15 @@ impl Antigravity {
             mut diagnostics,
             recheck,
         } = self.prepare_native(raw, deps, database, &transaction, id);
+        if !guard.policy.guard.exclusions().is_empty() {
+            guard.policy.guard.refresh_paths();
+            guard.policy.checked(raw)?;
+        }
         let mut logs = Logs::read(deps, self.bound.now_ms);
         diagnostics.extend(logs.diagnostics());
+        guard
+            .policy
+            .recheck_before_emit(raw, guard.before, session.cwd.as_deref())?;
         session.source_updated_at = session.source_updated_at.max(
             deps.transcript
                 .iter()
@@ -600,7 +621,7 @@ impl Antigravity {
             };
             diagnostics.push(unsupported_transcript(database, &message));
         }
-        if read.gaps || step_count.is_some_and(|count| count != read.count) {
+        if read.gaps || step_count.is_some_and(|count| count > read.count) {
             diagnostics.push(unsupported_transcript(
                 database,
                 if self.bound.indexing {
@@ -623,13 +644,13 @@ impl Antigravity {
 
     fn parse_impl(
         &self,
-        policy: &Policy,
+        guard: ParseGuard<'_>,
         mut deps: Dependencies,
         raw: &RawSession,
         options: &ParseOptions,
         observer: Option<&mut dyn ParseObserver>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
-    ) -> Result<ParsedSession> {
+    ) -> Result<(ParsedSession, bool)> {
         let path = deps
             .transcript
             .as_deref()
@@ -649,13 +670,21 @@ impl Antigravity {
                 }
                 sqlite::require_full_read(Agent::Antigravity, options)?;
                 match open_native(
-                    &policy.guard,
+                    &guard.policy.guard,
                     database,
                     self.staging.as_deref(),
                     deps.native_snapshot.as_ref(),
                 ) {
                     Ok((_snapshot, connection)) if native::check(&connection).is_ok() => {
-                        return self.parse_native(raw, &deps, database, &connection, &id, emit);
+                        let source = NativeSource {
+                            raw,
+                            deps: &deps,
+                            id: &id,
+                            database,
+                        };
+                        return self
+                            .parse_native(guard, source, &connection, emit)
+                            .map(|parsed| (parsed, true));
                     }
                     Ok((_snapshot, connection)) => {
                         let failure = NativeFailure::new(database, NATIVE_UNREAD, false);
@@ -664,22 +693,30 @@ impl Antigravity {
                         }
                         Some(failure)
                     }
-                    Err(NativeOpenError::Excluded(err)) => return Err(err),
+                    Err(NativeOpenError::Excluded(err) | NativeOpenError::Changed(err)) => {
+                        return Err(err);
+                    }
                     Err(NativeOpenError::Unavailable(failure)) => Some(failure),
                 }
             }
         };
         let Some(failure) = native_failure else {
-            return self.parse_export(raw, &deps, &id, options, observer, emit);
+            return self
+                .parse_export(raw, &deps, &id, options, observer, emit)
+                .map(|parsed| (parsed, false));
         };
+        if !guard.policy.guard.exclusions().is_empty() {
+            guard.policy.guard.refresh_paths();
+            guard.policy.checked(raw)?;
+        }
         if deps.transcript.is_none() {
-            return Ok(self.unreadable(raw, &deps, &id, failure));
+            return Ok((self.unreadable(raw, &deps, &id, failure), false));
         }
         let mut parsed = self.parse_export(raw, &deps, &id, options, observer, emit)?;
         parsed.diagnostics.push(failure.diagnostic);
         parsed.complete = false;
         parsed.recheck |= failure.transient;
-        Ok(parsed)
+        Ok((parsed, false))
     }
 
     fn parse_legacy(
@@ -894,7 +931,7 @@ fn discover_archived(
     lookup: Option<&dyn DiscoveryLookup>,
     chosen: &mut BTreeMap<String, Candidate>,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> Result<()> {
     let mut archived_files = Vec::new();
     let failed = match fs::symlink_metadata(archive.components().as_path()) {
         Ok(meta) if meta.is_dir() => walk_archive(policy, archive, &mut archived_files).is_err(),
@@ -907,7 +944,7 @@ fn discover_archived(
     policy.guard.refresh_paths();
     for path in archived_files {
         let id = session_id_from_path(&path);
-        if policy.skip_file(&path) || policy.omit(&id, None, diagnostics) {
+        if policy.skip_file(&path) || policy.omit(&id, None, diagnostics)? {
             continue;
         }
         if !policy.lenient() && (!valid_id(&id) || path.to_str().is_none()) {
@@ -966,6 +1003,7 @@ fn discover_archived(
             chosen.insert(id, candidate);
         }
     }
+    Ok(())
 }
 
 impl Source for Antigravity {
@@ -989,7 +1027,7 @@ impl Source for Antigravity {
         lookup: Option<&dyn DiscoveryLookup>,
         key: Option<&SessionKey>,
     ) -> Result<Inventory> {
-        let policy = Policy::new(self, ctx, key)?;
+        let mut policy = Policy::new(self, ctx, key)?;
         let discovery = policy.discover(lookup)?;
         Ok(Inventory {
             discovery,
@@ -1013,7 +1051,7 @@ impl Source for Antigravity {
             }
             sqlite::require_full_read(self.agent(), options)?;
         }
-        let before = policy.prepare_read(raw, &mut deps, true)?;
+        let mut before = policy.prepare_read(raw, &mut deps, true)?;
         if let Some(diagnostic) = deps.lineage_failure.take() {
             let transient = diagnostic.code == "metadata_unavailable";
             return Ok(self.unreadable(
@@ -1026,8 +1064,18 @@ impl Source for Antigravity {
                 },
             ));
         }
-        let parsed = self.parse_impl(&policy, deps, raw, options, observer, emit)?;
-        policy.finish(raw, parsed, before)
+        let (parsed, native_snapshot) = self.parse_impl(
+            ParseGuard {
+                policy: &policy,
+                before: before.as_mut(),
+            },
+            deps,
+            raw,
+            options,
+            observer,
+            emit,
+        )?;
+        policy.finish(raw, parsed, before, native_snapshot)
     }
 
     fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
@@ -1114,7 +1162,19 @@ pub(crate) fn parse_file_from_offset(
     if let Some(failure) = deps.lineage_failure {
         return Err(Error::InvalidArgument(failure.message));
     }
-    reader.parse_impl(&policy, deps, &raw, options, observer, emit)
+    reader
+        .parse_impl(
+            ParseGuard {
+                policy: &policy,
+                before: None,
+            },
+            deps,
+            &raw,
+            options,
+            observer,
+            emit,
+        )
+        .map(|(parsed, _)| parsed)
 }
 
 #[cfg(test)]
@@ -1142,7 +1202,7 @@ mod tests {
             .unwrap();
         let staging = dir.path().join("staging");
         let reader = Antigravity::with_staging(&ctx, &staging);
-        let policy = Policy::new(&reader, &ctx, None).unwrap();
+        let mut policy = Policy::new(&reader, &ctx, None).unwrap();
         let first = policy.discover(None).unwrap();
         fs::create_dir(&staging).unwrap();
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1205,6 +1265,267 @@ mod tests {
     }
 
     #[test]
+    fn a_live_summary_update_during_discovery_succeeds_unless_a_listed_parent_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing()
+        .with_exclusions(
+            crate::Exclusions::new(
+                BTreeSet::from([SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top".into(),
+                }]),
+                [],
+            )
+            .unwrap(),
+        );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INTEGER, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child', 1, NULL);",
+            )
+            .unwrap();
+        let native = rusqlite::Connection::open(native_database(root, "child")).unwrap();
+        native
+            .execute_batch(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let index_path = root.join("conversation_summaries.db");
+        let update_count = index_path.clone();
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&update_count)
+                    .unwrap()
+                    .execute(
+                        "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+                        [],
+                    )
+                    .unwrap();
+            })));
+        })));
+        let found = reader.discover(&ctx).unwrap();
+        assert_eq!(found.sessions.len(), 1);
+        assert_eq!(found.sessions[0].key.id, "child");
+
+        let reader = Antigravity::new(&ctx);
+        let add_parent = index_path;
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&add_parent)
+                    .unwrap()
+                    .execute(
+                        "UPDATE conversation_summaries SET parent_conversation_id='top' WHERE conversation_id='child'",
+                        [],
+                    )
+                    .unwrap();
+            })));
+        })));
+        assert!(reader.discover(&ctx).is_err());
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        assert!(reader.discover(&ctx).unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn discover_archived_rechecks_current_summaries_after_live_shared_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let mut roots = crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        roots.archive = Some(archive.clone());
+        let ctx = DiscoveryContext::new(roots, 0)
+            .with_indexing()
+            .with_exclusions(
+                crate::Exclusions::new(
+                    BTreeSet::from([SessionKey {
+                        agent: Agent::Antigravity,
+                        id: "top".into(),
+                    }]),
+                    [],
+                )
+                .unwrap(),
+            );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let summaries = root.join("conversation_summaries.db");
+        rusqlite::Connection::open(&summaries)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INTEGER, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('live', 1, NULL);",
+            )
+            .unwrap();
+        rusqlite::Connection::open(native_database(root, "live"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        fs::write(
+            archive.join("arch.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"archived prompt\"}\n",
+        )
+        .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let link_arch = summaries;
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&link_arch)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO conversation_summaries VALUES ('arch', 1, 'top')",
+                        [],
+                    )
+                    .unwrap();
+            })));
+        })));
+        let found = reader.discover(&ctx).unwrap();
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        let ids: Vec<_> = found.sessions.iter().map(|s| s.key.id.as_str()).collect();
+        assert_eq!(ids, ["live"]);
+    }
+
+    #[test]
+    fn a_parent_link_to_a_listed_session_appearing_during_parse_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing()
+        .with_exclusions(
+            crate::Exclusions::new(
+                BTreeSet::from([SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top".into(),
+                }]),
+                [],
+            )
+            .unwrap(),
+        );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child', NULL);",
+            )
+            .unwrap();
+        let native = rusqlite::Connection::open(native_database(root, "child")).unwrap();
+        native
+            .execute_batch(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let raw = &found.sessions[0];
+        let native_path = native_database(root, "child");
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            rusqlite::Connection::open(&native_path)
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO trajectory_metadata_blob VALUES('main', X'3203746f70')",
+                    [],
+                )
+                .unwrap();
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after listed parent link appeared")
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Excluded(_) | Error::InvalidArgument(_))
+        ));
+        assert!(reader.discover(&ctx).unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_into_a_listed_path_during_parse_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let held = dir.path().join("held");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&held).unwrap();
+        let ctx = DiscoveryContext::new(crate::resolve_roots(&store, &BTreeMap::new()).unwrap(), 0)
+            .with_indexing()
+            .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [held.clone()]).unwrap());
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let logs = export_logs(root, "child");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"prompt\"}\n",
+        )
+        .unwrap();
+        let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child', NULL);",
+            )
+            .unwrap();
+        let native = rusqlite::Connection::open(native_database(root, "child")).unwrap();
+        native
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let raw = &found.sessions[0];
+
+        let brain_child = root.join("brain/child");
+        let moved_brain = held.join("child");
+        let hook_brain = brain_child.clone();
+        let hook_moved = moved_brain.clone();
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            fs::rename(&hook_brain, &hook_moved).unwrap();
+            symlink(&hook_moved, &hook_brain).unwrap();
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after directory swap into listed path")
+        });
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+        fs::remove_file(&brain_child).unwrap();
+        fs::rename(&moved_brain, &brain_child).unwrap();
+
+        let found = reader.discover(&ctx).unwrap();
+        let raw = &found.sessions[0];
+        let moved_store = held.join("store");
+        let hook_native = native_database(root, "child");
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            rusqlite::Connection::open(&hook_native)
+                .unwrap()
+                .execute("INSERT INTO steps VALUES(1,21,2,NULL,NULL,NULL,0)", [])
+                .unwrap();
+            fs::rename(&store, &moved_store).unwrap();
+            symlink(&moved_store, &store).unwrap();
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after store swap into listed path")
+        });
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+    }
+
+    #[test]
     fn native_snapshot_exclusion_after_preflight_stops_export_emission() {
         let dir = tempfile::tempdir().unwrap();
         let private = dir.path().join("private");
@@ -1231,7 +1552,10 @@ mod tests {
         let deps = policy.checked(raw).unwrap();
         symlink(private, root.join("conversations/child.db-wal")).unwrap();
         let result = reader.parse_impl(
-            &policy,
+            ParseGuard {
+                policy: &policy,
+                before: None,
+            },
             deps,
             raw,
             &ParseOptions::default(),
@@ -1239,6 +1563,154 @@ mod tests {
             &mut |_| panic!("export emitted after native exclusion"),
         );
         assert!(matches!(result, Err(Error::Excluded(_))));
+    }
+
+    #[test]
+    fn transient_sqlite_copy_churn_during_lineage_or_summary_read_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing()
+        .with_exclusions(
+            crate::Exclusions::new(
+                BTreeSet::from([SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top".into(),
+                }]),
+                [],
+            )
+            .unwrap(),
+        );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let summaries = root.join("conversation_summaries.db");
+        rusqlite::Connection::open(&summaries)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INTEGER);
+                 INSERT INTO conversation_summaries VALUES ('child', 1);",
+            )
+            .unwrap();
+        let native_path = native_database(root, "child");
+        rusqlite::Connection::open(&native_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+
+        let churn_summaries = summaries.clone();
+        let churn_summaries_again = summaries;
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            rusqlite::Connection::open(&churn_summaries)
+                .unwrap()
+                .execute(
+                    "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+                    [],
+                )
+                .unwrap();
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&churn_summaries_again)
+                    .unwrap()
+                    .execute(
+                        "UPDATE conversation_summaries SET step_count=3 WHERE conversation_id='child'",
+                        [],
+                    )
+                    .unwrap();
+            })));
+        })));
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        assert!(matches!(
+            reader.inventory(&ctx, None, Some(&key)),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+
+        let found = reader.inventory(&ctx, None, Some(&key)).unwrap();
+        let raw = &found.discovery.sessions[0];
+        let churn_native = native_path.clone();
+        let churn_native_again = native_path;
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&churn_native)
+                    .unwrap()
+                    .execute("INSERT INTO steps VALUES(1,21,2,NULL,NULL,NULL,0)", [])
+                    .unwrap();
+                sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                    rusqlite::Connection::open(&churn_native_again)
+                        .unwrap()
+                        .execute("INSERT INTO steps VALUES(2,21,2,NULL,NULL,NULL,0)", [])
+                        .unwrap();
+                })));
+            })));
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted on transient sqlite churn")
+        });
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn open_native_transient_sqlite_churn_without_exclusions_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DiscoveryContext::new(
+            crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap(),
+            0,
+        )
+        .with_indexing();
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        rusqlite::Connection::open(root.join("conversation_summaries.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INTEGER);
+                 INSERT INTO conversation_summaries VALUES ('child', 1);",
+            )
+            .unwrap();
+        let native_path = native_database(root, "child");
+        rusqlite::Connection::open(&native_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let found = reader.inventory(&ctx, None, Some(&key)).unwrap();
+        let raw = &found.discovery.sessions[0];
+        let churn_open = native_path.clone();
+        let churn_open_again = native_path;
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                rusqlite::Connection::open(&churn_open)
+                    .unwrap()
+                    .execute("INSERT INTO steps VALUES(1,21,2,NULL,NULL,NULL,0)", [])
+                    .unwrap();
+                sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                    rusqlite::Connection::open(&churn_open_again)
+                        .unwrap()
+                        .execute("INSERT INTO steps VALUES(2,21,2,NULL,NULL,NULL,0)", [])
+                        .unwrap();
+                })));
+            })));
+        })));
+        let result = reader.parse(raw, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted on open_native transient churn")
+        });
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
     }
 
     #[test]
