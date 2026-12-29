@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 - 2026-12-29
+
+### Features
+
+- Report per-reason breakdown in Antigravity native diagnostics (#32)
+
+### Fixes
+
+- Reading large session databases is much faster on macOS (#31)
+
 ## 0.7.0 - 2026-12-29
 
 ### Features
