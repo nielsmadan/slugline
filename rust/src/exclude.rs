@@ -1528,6 +1528,16 @@ impl<'a> Guard<'a> {
             .fold(false, |hidden, path| self.hides(path) | hidden)
     }
 
+    pub(crate) fn hides_identity(&self, dev: u64, ino: u64) -> bool {
+        let Some(targets) = self.exclusions().identities.get(&Inode { dev, ino }) else {
+            return false;
+        };
+        let mut entries = Exclusions::empty();
+        entries.paths.extend(targets.iter().cloned());
+        self.matcher.restore_metadata(&mut entries);
+        self.record(entries)
+    }
+
     pub(crate) fn hides_if_archived(&self, path: &Path) -> bool {
         self.matcher.within(path, StoreKind::Archive) && self.hides_archive(path)
     }
@@ -2170,5 +2180,24 @@ mod tests {
                 .matcher
                 .within(&alias.join("s.jsonl"), StoreKind::Archive)
         );
+    }
+
+    #[test]
+    fn guard_hides_identity_preserves_aliases_and_identities() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.db");
+        let link = dir.path().join("link.db");
+        fs::write(&real, b"secret").unwrap();
+        symlink(&real, &link).unwrap();
+        let meta = fs::metadata(&real).unwrap();
+
+        let exclusions = list(&[], std::slice::from_ref(&link));
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let ctx = DiscoveryContext::new(roots, 1).with_exclusions(exclusions.clone());
+        let guard = Guard::new(&ctx).unwrap();
+        assert!(guard.hides_identity(meta.dev(), meta.ino()));
+        assert_eq!(guard.met().entries, exclusions);
     }
 }

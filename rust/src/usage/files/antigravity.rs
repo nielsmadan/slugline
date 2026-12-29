@@ -127,7 +127,7 @@ impl Walk<'_, '_> {
                 (self.observe)(super::Access::FileOpened, path);
                 let length = u64::try_from(before.st_size)
                     .map_err(|_| failure(path)(UsageCode::SourceUnavailable))?;
-                sqlite::copy_captured(path, Some(&file), target, length).map_err(|error| {
+                sqlite::copy_captured(&file, target, length).map_err(|error| {
                     failure(path)(match error {
                         crate::Error::InvalidArgument(_) => UsageCode::SourceChanged,
                         _ => UsageCode::SourceUnavailable,
