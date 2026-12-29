@@ -624,12 +624,97 @@ impl Exclusions {
             })
     }
 
-    /// Whether a listed path covers `path` below `root`, in either spelling of the root.
-    pub(crate) fn covers_below(&self, path: &Path, root: &Path, real_root: Option<&Path>) -> bool {
-        self.covers_path(path)
-            || real_root
-                .zip(path.strip_prefix(root).ok())
-                .is_some_and(|(real, rest)| self.covers_path(&real.join(rest)))
+    pub(crate) fn match_name(&self, name: &str, matched: &mut ExclusionMatches) -> bool {
+        let mut hit = false;
+        for key in &self.sessions {
+            if contains_ignore_ascii_case(name, &key.id) {
+                matched.entries.sessions.insert(key.clone());
+                hit = true;
+            }
+        }
+        if hit {
+            matched.left_out = true;
+        }
+        hit
+    }
+
+    fn record_path_matches(&self, path: &Path, matched: &mut ExclusionMatches) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let other = twin(path);
+        let mut hit = false;
+        for candidate in std::iter::once(path).chain(other.as_deref()) {
+            for listed in &self.paths {
+                if candidate.starts_with(listed) {
+                    matched.entries.paths.insert(listed.clone());
+                    hit = true;
+                }
+            }
+            for (target, alias) in &self.aliases {
+                if candidate.starts_with(alias) {
+                    matched.entries.paths.insert(target.clone());
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
+    pub(crate) fn match_identity(
+        &self,
+        stat: &Stat,
+        is_dir: bool,
+        matched: &mut ExclusionMatches,
+    ) -> bool {
+        let Some(targets) = self.identities.get(&Inode::from_stat(stat)) else {
+            return false;
+        };
+        matched.entries.paths.extend(targets.iter().cloned());
+        matched.left_out = true;
+        matched.folders |= is_dir;
+        true
+    }
+
+    /// Whether the root is a listed path or lies under one, recording every matching entry.
+    pub(crate) fn match_root(&self, root: &Path, matched: &mut ExclusionMatches) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let real = self.real_root(root);
+        let mut hit = false;
+        for spelling in std::iter::once(root).chain(real.as_deref()) {
+            hit |= self.record_path_matches(spelling, matched);
+            for dir in spelling.ancestors() {
+                if let Ok(stat) = rfs::stat(dir) {
+                    hit |= self.match_identity(&stat, true, matched);
+                }
+            }
+        }
+        if hit {
+            matched.left_out = true;
+            matched.folders = true;
+        }
+        hit
+    }
+
+    /// Whether a listed path covers `path` below `root`, in either spelling of the root, recording
+    /// every matching entry.
+    pub(crate) fn match_below(
+        &self,
+        path: &Path,
+        root: &Path,
+        real_root: Option<&Path>,
+        matched: &mut ExclusionMatches,
+    ) -> bool {
+        let mut hit = self.record_path_matches(path, matched);
+        if let Some((real, rest)) = real_root.zip(path.strip_prefix(root).ok()) {
+            hit |= self.record_path_matches(&real.join(rest), matched);
+        }
+        if hit {
+            matched.left_out = true;
+        }
+        hit
     }
 
     /// Stats an entry without opening it. `None` is an excluded entry.
@@ -640,12 +725,42 @@ impl Exclusions {
         path: &Path,
         root: &Path,
         real_root: Option<&Path>,
+        matched: &mut ExclusionMatches,
     ) -> std::result::Result<Option<Admitted>, Errno> {
         let stat = rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let excluded = self.covers_below(path, root, real_root)
-            || self.covers_name(name)
-            || self.covers_identity(&stat);
+        let is_dir = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+        let by_path = self.match_below(path, root, real_root, matched);
+        let by_name = self.match_name(name, matched);
+        let by_identity = self.match_identity(&stat, is_dir, matched);
+        let excluded = by_path || by_name || by_identity;
+        if excluded {
+            matched.left_out = true;
+            matched.folders |= is_dir;
+        }
         Ok((!excluded).then_some(Admitted(stat)))
+    }
+
+    pub(crate) fn finalize_matches(&self, matched: &mut ExclusionMatches) {
+        if matched.entries.paths.is_empty() {
+            return;
+        }
+        if !self.aliases.is_empty() {
+            for path in &matched.entries.paths {
+                matched.entries.aliases.extend(
+                    self.aliases
+                        .range((path.clone(), PathBuf::new())..)
+                        .take_while(|(target, _)| target == path)
+                        .cloned(),
+                );
+            }
+        }
+        for (inode, targets) in &self.identities {
+            for target in targets {
+                if matched.entries.paths.contains(target) {
+                    record_identity(&mut matched.entries.identities, *inode, target);
+                }
+            }
+        }
     }
 }
 
@@ -1011,6 +1126,14 @@ pub struct ExclusionMatches {
     pub entries: Exclusions,
     pub folders: bool,
     pub left_out: bool,
+}
+
+impl ExclusionMatches {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+        self.folders |= other.folders;
+        self.left_out |= other.left_out;
+    }
 }
 
 pub(crate) struct Guard<'a> {

@@ -110,6 +110,8 @@ struct ExclusionCase {
     excluded: Vec<String>,
     #[serde(default)]
     unread: Vec<String>,
+    #[serde(default)]
+    unmatched: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +139,32 @@ fn usage_exclusion_fixture() {
         let text = case.list.to_string();
         fs::write(&list, text.replace(HOME, home.to_str().unwrap())).unwrap();
         let read = slugline::usage::read_usage_excluding(&sources, &list).unwrap();
+        let report = slugline::usage::read_usage_with_exclusions(&sources, &list).unwrap();
+        assert_eq!(
+            serde_json::to_string(&report.read).unwrap(),
+            serde_json::to_string(&read).unwrap(),
+            "{}",
+            case.name
+        );
+        let expected_unmatched: BTreeSet<String> = case
+            .unmatched
+            .iter()
+            .map(|entry| entry.replace(HOME, home.to_str().unwrap()))
+            .collect();
+        let actual_unmatched: BTreeSet<String> = report
+            .unmatched
+            .as_ref()
+            .unwrap()
+            .entries()
+            .into_iter()
+            .collect();
+        assert_eq!(actual_unmatched, expected_unmatched, "{}", case.name);
+        assert_eq!(
+            report.matches.left_out,
+            !case.excluded.is_empty(),
+            "{}",
+            case.name
+        );
         let mut skipped = Vec::new();
         for diagnostic in read.coverage.iter().flat_map(|c| &c.diagnostics) {
             assert_eq!(

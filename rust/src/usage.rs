@@ -4,7 +4,7 @@ mod files;
 mod records;
 
 use crate::{
-    Agent, Result, SessionKey, Timestamp,
+    Agent, ExclusionMatches, Result, SessionKey, Timestamp,
     exclude::{Exclusions, ParseErrorStyle, ParsedList},
 };
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,20 @@ pub struct UsageRead {
     pub complete: bool,
 }
 
+/// A usage read paired with the exclusion entries that matched and those that matched nothing.
+///
+/// Kept separate from [`UsageRead`] so serialized usage results never include exclusion list
+/// entries by default. `unmatched` is `None` when the batch was refused before inspecting any
+/// listed paths, and is conclusive only when every source was scanned without skipping directories
+/// (`!matches.folders`) or hitting a scan-limiting diagnostic (note that `UsageCode::Excluded`
+/// itself sets `read.complete = false`).
+#[derive(Debug)]
+pub struct UsageExclusionRead {
+    pub read: UsageRead,
+    pub matches: ExclusionMatches,
+    pub unmatched: Option<Exclusions>,
+}
+
 impl UsageCoverage {
     fn note(
         &mut self,
@@ -183,12 +197,26 @@ fn refusal(input: &UsageSource, has_refusal: bool) -> Option<UsageCode> {
 /// Reads usage from externally attested exclusive roots. Any refusal blocks all filesystem access.
 /// This cannot detect refused homes omitted by the caller.
 pub fn read_usage(sources: &[UsageSource]) -> UsageRead {
-    read(sources, &Exclusions::default(), &mut |_, _| {})
+    read(sources, &Exclusions::default(), &mut |_, _| {}).read
 }
 
 /// [`read_usage`] that never opens what `exclude_file` lists, as [the contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list) sets out.
 /// A list it cannot read, validate or check is an error before any store is opened.
 pub fn read_usage_excluding(sources: &[UsageSource], exclude_file: &Path) -> Result<UsageRead> {
+    read_excluding(sources, exclude_file, &mut |_, _| {}).map(|report| report.read)
+}
+
+/// [`read_usage_excluding`] that also reports which exclusion entries matched and which matched
+/// nothing.
+///
+/// When the batch is refused by admission, the list is validated without inspecting listed paths on
+/// disk, so `matches` is empty and `unmatched` is `None`. Otherwise `unmatched` is `Some`, and is
+/// conclusive only when every source was scanned without skipping directories (`!matches.folders`)
+/// or hitting a scan-limiting diagnostic.
+pub fn read_usage_with_exclusions(
+    sources: &[UsageSource],
+    exclude_file: &Path,
+) -> Result<UsageExclusionRead> {
     read_excluding(sources, exclude_file, &mut |_, _| {})
 }
 
@@ -196,14 +224,15 @@ fn read_excluding(
     sources: &[UsageSource],
     exclude_file: &Path,
     observe: &mut Observe<'_>,
-) -> Result<UsageRead> {
+) -> Result<UsageExclusionRead> {
     // A refused batch reads nothing, so it does not look at any listed path either.
     let list = ParsedList::load(exclude_file, ParseErrorStyle::Redacted)?;
-    let excluded = if has_refusal(sources) {
-        Exclusions::default()
-    } else {
-        list.resolve()?
-    };
+    if has_refusal(sources) {
+        let mut report = read(sources, &Exclusions::default(), observe);
+        report.unmatched = None;
+        return Ok(report);
+    }
+    let excluded = list.resolve()?;
     Ok(read(sources, &excluded, observe))
 }
 
@@ -226,8 +255,13 @@ enum Access {
 
 type Observe<'a> = dyn FnMut(Access, &Path) + 'a;
 
-fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_>) -> UsageRead {
+fn read(
+    sources: &[UsageSource],
+    excluded: &Exclusions,
+    observe: &mut Observe<'_>,
+) -> UsageExclusionRead {
     let mut facts = Vec::new();
+    let mut matches = ExclusionMatches::default();
     let has_refusal = has_refusal(sources);
     let (mut coverage, admitted): (Vec<_>, Vec<_>) = sources
         .iter()
@@ -242,7 +276,7 @@ fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_
                 coverage.note(code, None, None, None);
                 None
             } else {
-                match files::prepare(&input.root, excluded, observe) {
+                match files::prepare(&input.root, excluded, &mut matches, observe) {
                     Ok(root) => Some(root),
                     Err(code) => {
                         coverage.note(code, Some(&input.root), None, None);
@@ -277,15 +311,28 @@ fn read(sources: &[UsageSource], excluded: &Exclusions, observe: &mut Observe<'_
             coverage.note(UsageCode::ConflictingAdmission, None, None, None);
         } else if let Some(root) = entry {
             files::read(
-                input, root, &admitted, excluded, coverage, &mut facts, observe,
+                input,
+                root,
+                &admitted,
+                excluded,
+                &mut matches,
+                coverage,
+                &mut facts,
+                observe,
             );
         }
     }
+    excluded.finalize_matches(&mut matches);
+    let unmatched = Some(excluded.without(&matches.entries));
     let complete = coverage.iter().all(|source| source.complete);
-    UsageRead {
-        facts,
-        coverage,
-        complete,
+    UsageExclusionRead {
+        read: UsageRead {
+            facts,
+            coverage,
+            complete,
+        },
+        matches,
+        unmatched,
     }
 }
 

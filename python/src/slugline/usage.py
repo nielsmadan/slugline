@@ -13,6 +13,7 @@ from slugline._api import _call
 from slugline.models import Agent, SessionKey
 
 __all__ = [
+    "ExclusionMatches",
     "UsageAdmission",
     "UsageCode",
     "UsageCounterScope",
@@ -20,12 +21,14 @@ __all__ = [
     "UsageCounts",
     "UsageCoverage",
     "UsageDiagnostic",
+    "UsageExclusionRead",
     "UsageFact",
     "UsageField",
     "UsageKind",
     "UsageRead",
     "UsageSource",
     "read_usage",
+    "read_usage_with_exclusions",
 ]
 
 
@@ -153,6 +156,20 @@ class UsageRead:
     complete: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ExclusionMatches:
+    entries: tuple[str, ...]
+    folders: bool
+    left_out: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UsageExclusionRead:
+    read: UsageRead
+    matches: ExclusionMatches
+    unmatched: tuple[str, ...] | None
+
+
 def _fact(data: dict[str, Any]) -> UsageFact:
     return UsageFact(
         session=SessionKey.from_dict(data["session"]),
@@ -194,16 +211,43 @@ def _coverage(data: dict[str, Any]) -> UsageCoverage:
     )
 
 
-def read_usage(
-    sources: Iterable[UsageSource], *, exclude_file: str | os.PathLike[str] | None = None
-) -> UsageRead:
+def _sources_json(sources: Iterable[UsageSource]) -> str:
     payload = [
         {"agent": source.agent.value, "root": str(source.root), "admission": source.admission.value}
         for source in sources
     ]
-    data = json.loads(_call(_native.read_usage, json.dumps(payload), exclude_file))
+    return json.dumps(payload)
+
+
+def _read(data: dict[str, Any]) -> UsageRead:
     return UsageRead(
         facts=tuple(_fact(item) for item in data["facts"]),
         coverage=tuple(_coverage(item) for item in data["coverage"]),
         complete=bool(data["complete"]),
+    )
+
+
+def read_usage(
+    sources: Iterable[UsageSource], *, exclude_file: str | os.PathLike[str] | None = None
+) -> UsageRead:
+    data = json.loads(_call(_native.read_usage, _sources_json(sources), exclude_file))
+    return _read(data)
+
+
+def read_usage_with_exclusions(
+    sources: Iterable[UsageSource], exclude_file: str | os.PathLike[str]
+) -> UsageExclusionRead:
+    read_json, report_json = _call(
+        _native.read_usage_with_exclusions, _sources_json(sources), exclude_file
+    )
+    report = json.loads(report_json)
+    unmatched = report["unmatched"]
+    return UsageExclusionRead(
+        read=_read(json.loads(read_json)),
+        matches=ExclusionMatches(
+            entries=tuple(report["entries"]),
+            folders=bool(report["folders"]),
+            left_out=bool(report["left_out"]),
+        ),
+        unmatched=tuple(unmatched) if unmatched is not None else None,
     )

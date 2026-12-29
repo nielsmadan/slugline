@@ -51,8 +51,9 @@ pub(crate) fn visible_lineage<E>(
     let mut next = lineage.clone();
     let mut seen = BTreeSet::from([id.to_owned()]);
     loop {
-        if next.root.as_deref().is_some_and(&listed) || next.parent.as_deref().is_some_and(&listed)
-        {
+        let root_listed = next.root.as_deref().is_some_and(&listed);
+        let parent_listed = next.parent.as_deref().is_some_and(&listed);
+        if root_listed || parent_listed {
             return Ok(None);
         }
         let Some(parent) = next.parent else {

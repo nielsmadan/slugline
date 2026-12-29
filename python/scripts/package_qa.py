@@ -20,7 +20,8 @@ import tempfile
 from pathlib import Path
 import slugline
 from slugline.usage import (
-    UsageAdmission, UsageCode, UsageCounterScope, UsageKind, UsageRead, UsageSource, read_usage,
+    ExclusionMatches, UsageAdmission, UsageCode, UsageCounterScope, UsageExclusionRead,
+    UsageKind, UsageRead, UsageSource, read_usage, read_usage_with_exclusions,
 )
 
 assert slugline.SCHEMA_VERSION == 1
@@ -98,6 +99,10 @@ with tempfile.TemporaryDirectory() as tmp:
     held = read_usage([admitted], exclude_file=exclude_file)
     assert held.facts == () and not held.complete
     assert held.coverage[0].diagnostics[0].code is UsageCode.EXCLUDED
+    report: UsageExclusionRead = read_usage_with_exclusions([admitted], exclude_file)
+    assert report.read == held
+    assert report.matches == ExclusionMatches(entries=(str(log),), folders=False, left_out=True)
+    assert report.unmatched == ()
     overlapping = read_usage([admitted, admitted])
     assert overlapping.facts == () and not overlapping.complete
     assert [row.diagnostics[0].code for row in overlapping.coverage] == [

@@ -2,12 +2,15 @@ use super::{
     Admitted, AtFlags, Errno, FileType, OwnedFd, Path, PathBuf, Stat, UsageCode, Walk,
     directory_error, fs, open_directory, open_file, same_inode, same_timestamps,
 };
-use crate::sources::{
-    PrivateSnapshot,
-    antigravity::{IndexedParents, Lineage, indexed_parents, visible_lineage},
-    sqlite,
+use crate::{
+    ExclusionMatches,
+    sources::{
+        PrivateSnapshot,
+        antigravity::{IndexedParents, Lineage, indexed_parents, visible_lineage},
+        sqlite,
+    },
 };
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Clone)]
 struct Failure {
@@ -48,13 +51,19 @@ fn unchanged(parent: &OwnedFd, path: &Path, admitted: Option<&Admitted>) -> bool
 }
 
 impl Walk<'_, '_> {
-    fn admit_metadata(&self, parent: &OwnedFd, base: &Stat, path: &Path) -> Read<Option<Admitted>> {
+    fn admit_metadata(
+        &mut self,
+        parent: &OwnedFd,
+        base: &Stat,
+        path: &Path,
+    ) -> Read<Option<Admitted>> {
         let admitted = match self.excluded.admit(
             parent,
             name(path),
             path,
             self.root,
             self.real_root.as_deref(),
+            self.matches,
         ) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Err(failure(path)(UsageCode::Excluded)),
@@ -228,12 +237,14 @@ impl Metadata {
             return self.read(walk, id).ok();
         }
         let root = walk.root;
+        let ancestor_matches = RefCell::new(ExclusionMatches::default());
         let result = visible_lineage(
             id,
             |current| self.read(walk, current),
-            |ancestor| excluded.covers_name(ancestor),
+            |ancestor| excluded.match_name(ancestor, &mut ancestor_matches.borrow_mut()),
             || failure(root)(UsageCode::MalformedRecord),
         );
+        walk.matches.extend(ancestor_matches.into_inner());
         match result {
             Ok(Some(links)) => return Some(links),
             Ok(None) => walk.coverage.note(UsageCode::Excluded, None, None, None),

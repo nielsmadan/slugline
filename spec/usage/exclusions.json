@@ -85,9 +85,10 @@
     {"name":"parent components across a link after a missing folder","list":{"version":1,"sessions":[],"paths":["{home}/linked-archive/missing/../../sessions/2026/12/20"]},"excluded":["codex/sessions/2026/12/20"]},
     {"name":"parent components read as written past a link","list":{"version":1,"sessions":[],"paths":["{home}/linked-archive/missing/../../pi/project"]},"excluded":["pi/project"]},
     {"name":"parent components after a missing folder","list":{"version":1,"sessions":[],"paths":["{home}/missing/../pi/project"]},"excluded":["pi/project"]},
-    {"name":"paths that do not exist","list":{"version":1,"sessions":[],"paths":["{home}/claude/nowhere","{home}/claude/project/bbbbbbbb-2222-4222-8222-222222222222.jsonl/inside","/nonexistent/slugline-fixture"]},"excluded":[]},
-    {"name":"devin subagent reference","list":{"version":1,"sessions":["devin:absent-devin/absent_agent"],"paths":[]},"excluded":[]},
-    {"name":"ids nobody has","list":{"version":1,"sessions":["cursor:absent-cursor","devin:absent-devin","droid:absent-droid","opencode:absent-opencode"],"paths":[]},"excluded":[]}
+    {"name":"paths that do not exist","list":{"version":1,"sessions":[],"paths":["{home}/claude/nowhere","{home}/claude/project/bbbbbbbb-2222-4222-8222-222222222222.jsonl/inside","/nonexistent/slugline-fixture"]},"excluded":[],"unmatched":["/nonexistent/slugline-fixture","{home}/claude/nowhere","{home}/claude/project/bbbbbbbb-2222-4222-8222-222222222222.jsonl/inside"]},
+    {"name":"devin subagent reference","list":{"version":1,"sessions":["devin:absent-devin/absent_agent"],"paths":[]},"excluded":[],"unmatched":["devin:absent-devin/absent_agent"]},
+    {"name":"ids nobody has","list":{"version":1,"sessions":["cursor:absent-cursor","devin:absent-devin","droid:absent-droid","opencode:absent-opencode"],"paths":[]},"excluded":[],"unmatched":["cursor:absent-cursor","devin:absent-devin","droid:absent-droid","opencode:absent-opencode"]},
+    {"name":"mixed matched and unmatched ids and paths","list":{"version":1,"sessions":["claude:5ab0a","codex:absent-session"],"paths":["{home}/pi/project/2026-12-20T23-58-00.000Z_ffffffff-6666-4666-8666-666666666666.jsonl","{home}/codex/sessions/2026/12/20/moved-rollout.jsonl"]},"excluded":["claude/project/aaaaaaaa-1111-4111-8111-111111111111/subagents/agent-5ab0a.jsonl","pi/project/2026-12-20T23-58-00.000Z_ffffffff-6666-4666-8666-666666666666.jsonl"],"unmatched":["codex:absent-session","{home}/codex/sessions/2026/12/20/moved-rollout.jsonl"]}
   ],
   "invalid": [
     {"name":"empty file","text":""},
