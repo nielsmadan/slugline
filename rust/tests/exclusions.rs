@@ -125,6 +125,44 @@ fn title_memo_replays_matches_only_within_the_operation() {
 }
 
 #[test]
+fn codex_title_index_skips_listed_ids_regardless_of_key_order_or_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    write(&ctx.roots.codex_sessions.join("visible.jsonl"), CODEX);
+    write(
+        &ctx.roots.codex_session_index,
+        concat!(
+            "{\"thread_name\":\"held-before\",\"id\":\"secret\"}\n",
+            "{\"id\":\"SECRET\",\"thread_name\":\"held-after\"}\n",
+            "{\"thread_name\":\"kept\",\"id\":\"visible\"}\n",
+        ),
+    );
+    let list = Exclusions::new(BTreeSet::from([key(Agent::Codex, "secret")]), []).unwrap();
+    let held = ctx.with_exclusions(list.clone());
+    let source = source_for(&held, Agent::Codex).unwrap();
+    for _ in 0..2 {
+        let found = source.inventory(&held, None, None).unwrap();
+        assert_eq!(found.matches.entries, list);
+        assert_eq!(found.discovery.sessions.len(), 1);
+        assert_eq!(found.discovery.sessions[0].key.id, "visible");
+        assert_eq!(
+            source
+                .parse(
+                    &found.discovery.sessions[0],
+                    &ParseOptions::default(),
+                    None,
+                    &mut |_| Ok(()),
+                )
+                .unwrap()
+                .session
+                .title
+                .as_deref(),
+            Some("kept")
+        );
+    }
+}
+
+#[test]
 fn stale_raw_is_reidentified_before_callbacks_and_tail() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

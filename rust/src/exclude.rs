@@ -545,6 +545,10 @@ impl Exclusions {
         !self.sessions.is_empty()
     }
 
+    pub(crate) fn has_session_ids_for(&self, agent: Agent) -> bool {
+        self.sessions.iter().any(|key| key.agent == agent)
+    }
+
     fn matching_sessions<'a>(
         &'a self,
         agent: Agent,
