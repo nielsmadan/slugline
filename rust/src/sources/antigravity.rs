@@ -904,6 +904,7 @@ fn discover_archived(
     if failed {
         diagnostics.push(unavailable(archive, "Archive could not be enumerated"));
     }
+    policy.guard.refresh_paths();
     for path in archived_files {
         let id = session_id_from_path(&path);
         if policy.skip_file(&path) || policy.omit(&id, None, diagnostics) {

@@ -1141,6 +1141,7 @@ impl<'a> Policy<'a> {
                 ids
             }
         };
+        self.guard.refresh_paths();
         let shared = self.shared();
         let db = self.root.join("conversation_summaries.db");
         let before = if self.strict || !self.guard.exclusions().is_empty() {

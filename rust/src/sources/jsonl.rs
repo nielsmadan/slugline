@@ -90,15 +90,15 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool, guard: &Guard<'_>) -> 
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(&directory).map_err(|e| io(&directory, e))? {
             let entry = entry.map_err(|e| io(&directory, e))?;
-            let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
-            if ty.is_dir() && !guard.hides(&entry.path()) {
-                directories.push(entry.path());
+            let path = entry.path();
+            let ty = entry.file_type().map_err(|e| io(&path, e))?;
+            if ty.is_dir() && !guard.hides_known(&path, ty) {
+                directories.push(path);
             } else if ty.is_file()
-                && (entry.path().extension().is_some_and(|x| x == "jsonl")
-                    || (zst && compressed(&entry.path())))
-                && !guard.hides(&entry.path())
+                && (path.extension().is_some_and(|x| x == "jsonl") || (zst && compressed(&path)))
+                && !guard.hides_known(&path, ty)
             {
-                files.push(entry.path());
+                files.push(path);
             }
         }
     }
@@ -568,6 +568,7 @@ impl FileReader {
             _ => return Err(Error::InvalidArgument("not a JSONL agent".into())),
         };
         let (files, mut diagnostics) = self.enumerate(root, &guard);
+        guard.refresh_paths();
         let marks = self
             .names
             .as_ref()
