@@ -251,9 +251,10 @@ impl<'a> Policy<'a> {
         }
         listed
             | self.guard.hides_any(&local_paths(self.root, id))
-            | self
-                .guard
-                .hides(self.staging.unwrap_or(&std::env::temp_dir()))
+            | self.staging.map_or_else(
+                || self.guard.hides(&std::env::temp_dir()),
+                |path| self.guard.hides(path),
+            )
     }
 
     pub(super) fn hidden_ancestor(&self, id: &str, ancestor: &str) -> bool {
