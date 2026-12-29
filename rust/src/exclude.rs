@@ -990,7 +990,7 @@ impl<'a> ExclusionMatcher<'a> {
         };
         let in_archive = in_store(self.archive.as_ref());
         let in_antigravity = in_store(self.antigravity.as_ref());
-        let same_spelling = resolved_parent == parent;
+        let same_spelling = resolved_parent.as_os_str() == parent.as_os_str();
         let spellings = [
             Some(parent),
             (!same_spelling).then_some(resolved_parent.as_path()),
@@ -1084,11 +1084,13 @@ impl<'a> ExclusionMatcher<'a> {
         let canonical = fs::canonicalize(&absolute).ok().map(without_data_volume);
         let mut spellings = Vec::with_capacity(3);
         spellings.push(absolute);
-        if parent_resolved != spellings[0] {
+        if parent_resolved.as_os_str() != spellings[0].as_os_str() {
             spellings.push(parent_resolved);
         }
         if let Some(canonical) = canonical
-            && !spellings.contains(&canonical)
+            && !spellings
+                .iter()
+                .any(|existing| existing.as_os_str() == canonical.as_os_str())
         {
             spellings.push(canonical);
         }
@@ -1252,7 +1254,8 @@ impl<'a> ExclusionMatcher<'a> {
                 .get(dir)
                 .is_some_and(|children| children.iter().any(|listed| leaf_may_match(name, listed)))
         };
-        matches(parent) || (resolved_parent != parent && matches(resolved_parent))
+        matches(parent)
+            || (resolved_parent.as_os_str() != parent.as_os_str() && matches(resolved_parent))
     }
 
     fn matching_path_checked(&self, path: &Path, kind: LeafKind) -> Exclusions {
@@ -1299,7 +1302,7 @@ impl<'a> ExclusionMatcher<'a> {
             && self.may_match_listed_child(parent, &folder.resolved, name)
         {
             self.match_leaf_with_twin(absolute.as_ref(), &mut matched);
-            if folder.resolved != parent {
+            if folder.resolved.as_os_str() != parent.as_os_str() {
                 let resolved_leaf = folder.resolved.join(name);
                 self.match_leaf_with_twin(&resolved_leaf, &mut matched);
             }
@@ -1973,50 +1976,30 @@ mod tests {
         };
 
         let canonical_str = |path: &Path| resolved(path).display().to_string();
+        let outside = canonical_str(&outside_file);
+        let future = canonical_str(&future_dir);
+        let twin_name = canonical_str(&listed_twin);
+        let secret = "codex:secret".to_owned();
+        let canonical_hard_link = resolved(&hard_link);
         let matcher = exclusions.matcher(&roots, dir.path());
         let cases: Vec<(PathBuf, Vec<String>)> = vec![
-            (
-                join_raw(&hard_link, "/"),
-                vec![canonical_str(&outside_file)],
-            ),
-            (
-                join_raw(&hard_link, "/."),
-                vec![canonical_str(&outside_file)],
-            ),
-            (join_raw(&secret_dir_link, "/"), vec!["codex:secret".into()]),
-            (
-                join_raw(&secret_dir_link, "/."),
-                vec!["codex:secret".into()],
-            ),
-            (
-                join_raw(&secret_dir_link, "/./"),
-                vec!["codex:secret".into()],
-            ),
-            (
-                join_raw(&future_dir_link, "/"),
-                vec![canonical_str(&future_dir)],
-            ),
-            (
-                join_raw(&future_dir_link, "/."),
-                vec![canonical_str(&future_dir)],
-            ),
+            (join_raw(&hard_link, "/"), vec![outside.clone()]),
+            (join_raw(&hard_link, "/."), vec![outside.clone()]),
+            (join_raw(&canonical_hard_link, "/"), vec![outside.clone()]),
+            (join_raw(&canonical_hard_link, "/."), vec![outside]),
+            (join_raw(&secret_dir_link, "/"), vec![secret.clone()]),
+            (join_raw(&secret_dir_link, "/."), vec![secret.clone()]),
+            (join_raw(&secret_dir_link, "/./"), vec![secret.clone()]),
+            (join_raw(&future_dir_link, "/"), vec![future.clone()]),
+            (join_raw(&future_dir_link, "/."), vec![future]),
             (project.join("../project/normal.jsonl"), vec![]),
             (
                 project.join("../project/roll-SECRET.jsonl"),
-                vec!["codex:secret".into()],
+                vec![secret.clone()],
             ),
-            (
-                join_raw(&project, "/./twin.jsonl"),
-                vec![canonical_str(&listed_twin)],
-            ),
-            (
-                join_raw(&project, "//twin.jsonl"),
-                vec![canonical_str(&listed_twin)],
-            ),
-            (
-                PathBuf::from("secret-dir-link/"),
-                vec!["codex:secret".into()],
-            ),
+            (join_raw(&project, "/./twin.jsonl"), vec![twin_name.clone()]),
+            (join_raw(&project, "//twin.jsonl"), vec![twin_name]),
+            (PathBuf::from("secret-dir-link/"), vec![secret]),
         ];
         for (path, expected) in &cases {
             let fast = matcher.matching_path(path);
