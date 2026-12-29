@@ -149,13 +149,21 @@ impl NodeScope {
     ) -> Result<Self> {
         let mut restricted = BTreeMap::new();
         if queries.has_heads() && guard.exclusions().has_session_ids() {
-            let listed = guard.devin_parents();
-            let candidates = parents.intersection(&listed).copied().collect::<Vec<_>>();
+            let listed: BTreeSet<String> = guard
+                .devin_parents()
+                .into_iter()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let candidates: Vec<&str> = parents
+                .iter()
+                .copied()
+                .filter(|parent| listed.contains(&parent.to_ascii_lowercase()))
+                .collect();
             if !candidates.is_empty() {
                 let mut statement = connection.prepare(&format!(
                     "SELECT session_id, {CHILD_ID} FROM subagent_heads
                      WHERE session_id COLLATE BINARY IN (SELECT value FROM json_each(?1))
-                     AND {CHILD_ID} IN (SELECT value FROM json_each(?2))"
+                     AND {CHILD_ID} COLLATE NOCASE IN (SELECT value FROM json_each(?2))"
                 ))?;
                 let mut rows = statement
                     .query((serde_json::to_string(&candidates)?, guard.ids(Agent::Devin)))?;
@@ -208,7 +216,7 @@ fn visible_nodes(connection: &Connection, parent: &str, hidden: &str) -> Result<
     let roots = format!(
         "SELECT main_chain_id FROM sessions WHERE id COLLATE BINARY=?1
          UNION ALL SELECT chain_node_id FROM subagent_heads
-         WHERE session_id COLLATE BINARY=?1 AND {CHILD_ID} NOT IN (SELECT value FROM json_each(?2))"
+         WHERE session_id COLLATE BINARY=?1 AND {CHILD_ID} COLLATE BINARY NOT IN (SELECT value FROM json_each(?2))"
     );
     let mut heads = connection
         .prepare_cached(&roots)?

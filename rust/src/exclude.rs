@@ -1,41 +1,128 @@
 use crate::{
     Agent, DiscoveryContext, Error, Result, Roots, SessionKey,
-    sources::{RawSession, antigravity, cursor, sqlite, valid_id},
+    sources::{RawSession, antigravity, cursor, sqlite, valid_id, value::io},
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self as rfs, AtFlags, FileType, Stat},
+    io::Errno,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::error::Category;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::ErrorKind::{NotADirectory, NotFound},
     path::{Component, Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Inode {
+    dev: u64,
+    ino: u64,
+}
+
+impl Inode {
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    const fn from_stat(stat: &Stat) -> Self {
+        Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        }
+    }
+}
+
+pub(crate) fn same_inode(a: &Stat, b: &Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
+/// A directory entry the exclusion list does not cover. Only [`Exclusions::admit`] makes one.
+pub(crate) struct Admitted(Stat);
+
+impl Admitted {
+    pub(crate) const fn stat(&self) -> &Stat {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ParseErrorStyle {
+    Detailed,
+    Redacted,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Stored")]
+#[serde(try_from = "Stored", into = "Stored")]
 pub struct Exclusions {
     sessions: BTreeSet<SessionKey>,
     paths: BTreeSet<PathBuf>,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     aliases: BTreeSet<(PathBuf, PathBuf)>,
+    identities: BTreeMap<Inode, BTreeSet<PathBuf>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     sessions: BTreeSet<SessionKey>,
     paths: BTreeSet<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     aliases: BTreeSet<(PathBuf, PathBuf)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    identities: BTreeSet<(PathBuf, u64, u64)>,
+}
+
+impl From<Exclusions> for Stored {
+    fn from(value: Exclusions) -> Self {
+        let identities = value
+            .identities
+            .into_iter()
+            .flat_map(|(inode, targets)| {
+                targets
+                    .into_iter()
+                    .map(move |target| (target, inode.dev, inode.ino))
+            })
+            .collect();
+        Self {
+            sessions: value.sessions,
+            paths: value.paths,
+            aliases: value.aliases,
+            identities,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct List {
-    version: u32,
+struct Document {
+    version: u64,
     sessions: Vec<String>,
+    paths: Vec<String>,
+}
+
+/// A validated exclusion list whose listed paths have not been inspected on the filesystem yet.
+#[derive(Debug)]
+pub(crate) struct ParsedList {
+    sessions: BTreeSet<SessionKey>,
     paths: Vec<PathBuf>,
+}
+
+fn redacted(detail: &str) -> Error {
+    Error::InvalidArgument(format!("invalid exclusion list: {detail}"))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    // Listed session IDs are validated ASCII, so ASCII byte windows align with UTF-8 boundaries.
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn devin_parent(key: &SessionKey) -> Option<SessionKey> {
@@ -49,18 +136,28 @@ fn devin_parent(key: &SessionKey) -> Option<SessionKey> {
     })
 }
 
-fn check_id(key: &SessionKey) -> Result<()> {
-    let valid = match key.id.split_once('/') {
+fn valid_session_key(key: &SessionKey) -> bool {
+    match key.id.split_once('/') {
         Some((parent, agent)) => key.agent == Agent::Devin && valid_id(parent) && valid_id(agent),
         None => valid_id(&key.id),
-    };
-    if !valid {
+    }
+}
+
+fn check_id(key: &SessionKey) -> Result<()> {
+    if !valid_session_key(key) {
         return Err(Error::InvalidArgument("invalid session reference".into()));
     }
     Ok(())
 }
 
+fn has_nul(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
 fn check_path(path: &Path) -> Result<()> {
+    if has_nul(path) {
+        return Err(Error::InvalidArgument("path contains NUL".into()));
+    }
     if path.is_absolute() {
         return Ok(());
     }
@@ -68,6 +165,234 @@ fn check_path(path: &Path) -> Result<()> {
         "path is not absolute: {}",
         path.display()
     )))
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
+    // Rebuilding drops trailing slashes and `.`, which would make a file look missing.
+    path.components().collect()
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
+}
+
+// macOS shows the data volume's folders both at `/` and below this prefix.
+fn without_data_volume(path: PathBuf) -> PathBuf {
+    match path.strip_prefix("/System/Volumes/Data") {
+        Ok(rest) if cfg!(target_os = "macos") => Path::new("/").join(rest),
+        _ => path,
+    }
+}
+
+fn join_suffix(base: PathBuf, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        base
+    } else {
+        base.join(rest)
+    }
+}
+
+fn identify(path: &Path) -> Result<Option<Inode>> {
+    match rfs::stat(path) {
+        Ok(stat) => Ok(Some(Inode::from_stat(&stat))),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(err) => Err(io(path, err.into())),
+    }
+}
+
+// `physical` resolves symlinks before each `..`, as the kernel would.
+fn collapse(path: &Path, physical: bool) -> Result<PathBuf> {
+    let mut collapsed = PathBuf::new();
+    for component in path.components() {
+        if component != Component::ParentDir {
+            collapsed.push(component);
+            continue;
+        }
+        if physical {
+            match fs::canonicalize(&collapsed) {
+                Ok(real) => collapsed = without_data_volume(real),
+                Err(err) if matches!(err.kind(), NotFound | NotADirectory) => (),
+                Err(err) => return Err(io(&collapsed, err)),
+            }
+        }
+        collapsed.pop();
+    }
+    Ok(collapsed)
+}
+
+/// Resolves symlinks in the longest existing prefix, failing on errors such as `PermissionDenied`.
+fn canonical_prefix(path: &Path) -> Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(real) => {
+                let rest = path
+                    .strip_prefix(ancestor)
+                    .unwrap_or_else(|_| Path::new(""));
+                return Ok(without_data_volume(join_suffix(real, rest)));
+            }
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => {}
+            Err(err) => return Err(io(ancestor, err)),
+        }
+    }
+    Ok(without_data_volume(path.to_path_buf()))
+}
+
+fn canonical_best_effort(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|ancestor| {
+        let real = fs::canonicalize(ancestor).ok()?;
+        let rest = path.strip_prefix(ancestor).ok()?;
+        Some(without_data_volume(join_suffix(real, rest)))
+    })
+}
+
+fn record_identity(
+    identities: &mut BTreeMap<Inode, BTreeSet<PathBuf>>,
+    inode: Inode,
+    target: &Path,
+) {
+    identities
+        .entry(inode)
+        .or_default()
+        .insert(target.to_path_buf());
+}
+
+fn add_listed_path(list: &mut Exclusions, path: &Path) -> Result<()> {
+    let clean = normalize_components(path);
+    if let Some(inode) = identify(&clean)? {
+        let target = canonical_prefix(&clean)?;
+        list.paths.insert(target.clone());
+        record_identity(&mut list.identities, inode, &target);
+        if let Ok(link_stat) = rfs::lstat(&clean) {
+            record_identity(&mut list.identities, Inode::from_stat(&link_stat), &target);
+        }
+        if clean != target && !has_parent_dir(&clean) {
+            list.aliases.insert((target.clone(), clean.clone()));
+        }
+        let physical = collapse(&clean, true)?;
+        if physical != target {
+            list.aliases.insert((target.clone(), physical.clone()));
+        }
+        if let (Some(parent), Some(name)) = (physical.parent(), physical.file_name()) {
+            let parent_resolved = canonical_prefix(parent)?.join(name);
+            if parent_resolved != target {
+                list.aliases.insert((target, parent_resolved));
+            }
+        }
+        return Ok(());
+    }
+
+    // The kernel rejects `..` after a missing folder, where the writer may have meant either view.
+    let physical = collapse(&clean, true)?;
+    let target = canonical_prefix(&physical)?;
+    list.paths.insert(target.clone());
+    if let Some(inode) = identify(&physical)? {
+        record_identity(&mut list.identities, inode, &target);
+    }
+    if physical != target {
+        list.aliases.insert((target.clone(), physical.clone()));
+    }
+
+    let lexical = collapse(&clean, false)?;
+    if lexical != physical {
+        let lex_target = canonical_prefix(&lexical)?;
+        if lex_target != target {
+            list.aliases.insert((target.clone(), lex_target.clone()));
+        }
+        if lexical != target && lexical != lex_target {
+            list.aliases.insert((target.clone(), lexical.clone()));
+        }
+        if let Some(inode) = identify(&lexical)? {
+            record_identity(&mut list.identities, inode, &target);
+        }
+    }
+    Ok(())
+}
+
+impl ParsedList {
+    pub(crate) fn load(path: &Path, style: ParseErrorStyle) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|source| io(path, source))?;
+        Self::parse(&bytes, style)
+    }
+
+    pub(crate) fn parse(bytes: &[u8], style: ParseErrorStyle) -> Result<Self> {
+        // serde also reads a struct from an array, which the format does not allow.
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(match style {
+                ParseErrorStyle::Detailed => Error::InvalidArgument("not a JSON object".into()),
+                ParseErrorStyle::Redacted => redacted("expected a JSON object"),
+            });
+        }
+        // serde's own message can quote the file.
+        let document: Document = serde_json::from_slice(bytes).map_err(|err| {
+            let problem = if err.classify() == Category::Data {
+                "expected only version, sessions and paths, each once and of the right type"
+            } else {
+                "not valid JSON"
+            };
+            let (line, column) = (err.line(), err.column());
+            redacted(&format!("{problem} (line {line} column {column})"))
+        })?;
+        if document.version != VERSION {
+            return Err(match style {
+                ParseErrorStyle::Detailed => {
+                    Error::InvalidArgument(format!("unsupported version {}", document.version))
+                }
+                ParseErrorStyle::Redacted => redacted("unsupported version"),
+            });
+        }
+        let sessions = document
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let key = entry.parse::<SessionKey>().ok().filter(valid_session_key);
+                key.ok_or_else(|| match style {
+                    ParseErrorStyle::Detailed => {
+                        Error::InvalidArgument("invalid session reference".into())
+                    }
+                    ParseErrorStyle::Redacted => redacted(&format!(
+                        "sessions[{index}] is not agent:id with a known agent and an id of ASCII \
+                         letters, digits, `-` and `_` (a devin id may add one `/`)"
+                    )),
+                })
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        let paths = document
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let path = Path::new(entry);
+                match style {
+                    ParseErrorStyle::Detailed => {
+                        check_path(path)?;
+                        Ok(normalize_components(path))
+                    }
+                    ParseErrorStyle::Redacted => {
+                        if path.is_absolute() && !entry.contains('\0') {
+                            Ok(normalize_components(path))
+                        } else {
+                            Err(redacted(&format!(
+                                "paths[{index}] is not an absolute path without NUL"
+                            )))
+                        }
+                    }
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { sessions, paths })
+    }
+
+    pub(crate) fn resolve(self) -> Result<Exclusions> {
+        let mut list = Exclusions {
+            sessions: self.sessions,
+            ..Exclusions::empty()
+        };
+        for path in &self.paths {
+            add_listed_path(&mut list, path)?;
+        }
+        Ok(list)
+    }
 }
 
 impl TryFrom<Stored> for Exclusions {
@@ -78,24 +403,34 @@ impl TryFrom<Stored> for Exclusions {
             sessions,
             paths,
             aliases,
+            identities: stored_identities,
         }: Stored,
     ) -> Result<Self> {
         sessions.iter().try_for_each(check_id)?;
         for path in paths.iter().chain(aliases.iter().map(|(_, alias)| alias)) {
             check_path(path)?;
-            if path.components().any(|part| part == Component::ParentDir) {
+            if has_parent_dir(path) {
                 return Err(Error::InvalidArgument(
                     "invalid stored exclusion path".into(),
                 ));
             }
         }
-        if aliases.iter().any(|(target, _)| !paths.contains(target)) {
+        if aliases.iter().any(|(target, _)| !paths.contains(target))
+            || stored_identities
+                .iter()
+                .any(|(target, _, _)| !paths.contains(target))
+        {
             return Err(Error::InvalidArgument("unknown exclusion target".into()));
+        }
+        let mut identities = BTreeMap::new();
+        for (target, dev, ino) in stored_identities {
+            record_identity(&mut identities, Inode { dev, ino }, &target);
         }
         Ok(Self {
             sessions,
             paths,
             aliases,
+            identities,
         })
     }
 }
@@ -106,6 +441,7 @@ impl Exclusions {
             sessions: BTreeSet::new(),
             paths: BTreeSet::new(),
             aliases: BTreeSet::new(),
+            identities: BTreeMap::new(),
         }
     }
 
@@ -135,62 +471,40 @@ impl Exclusions {
         };
         for path in paths {
             check_path(&path)?;
-            let target = source_identity(&path)?;
-            if target != path && !path.components().any(|part| part == Component::ParentDir) {
-                list.aliases.insert((target.clone(), path));
-            }
-            list.paths.insert(target);
+            add_listed_path(&mut list, &path)?;
         }
         Ok(list)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let invalid = Error::InvalidArgument;
-        // serde also reads a struct from an array, which the format does not allow.
-        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(invalid("not a JSON object".into()));
-        }
-        let list: List = serde_json::from_slice(bytes).map_err(|e| {
-            invalid(format!(
-                "invalid exclusion list at line {} column {}",
-                e.line(),
-                e.column()
-            ))
-        })?;
-        if list.version != VERSION {
-            return Err(invalid(format!("unsupported version {}", list.version)));
-        }
-        let sessions = list
-            .sessions
-            .iter()
-            .map(|session| {
-                session
-                    .parse()
-                    .map_err(|_| invalid("invalid session reference".into()))
-            })
-            .collect::<Result<_>>()?;
-        Self::new(sessions, list.paths)
+        ParsedList::parse(bytes, ParseErrorStyle::Detailed)?.resolve()
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).map_err(|source| Error::Io {
-            path: path.into(),
-            source,
-        })?;
-        Self::parse(&bytes)
+        ParsedList::load(path, ParseErrorStyle::Detailed)?.resolve()
     }
 
     #[must_use]
     pub fn union(mut self, other: Self) -> Self {
-        self.sessions.extend(other.sessions);
-        self.paths.extend(other.paths);
-        self.aliases.extend(other.aliases);
+        self.extend(other);
         self
     }
 
     /// Entries in this list that are absent from `other`.
     #[must_use]
     pub fn without(&self, other: &Self) -> Self {
+        let identities = self
+            .identities
+            .iter()
+            .filter_map(|(inode, targets)| {
+                let kept: BTreeSet<_> = targets
+                    .iter()
+                    .filter(|target| !other.paths.contains(*target))
+                    .cloned()
+                    .collect();
+                (!kept.is_empty()).then_some((*inode, kept))
+            })
+            .collect();
         Self {
             sessions: &self.sessions - &other.sessions,
             paths: &self.paths - &other.paths,
@@ -200,6 +514,7 @@ impl Exclusions {
                 .filter(|(target, _)| !other.paths.contains(target))
                 .cloned()
                 .collect(),
+            identities,
         }
     }
 
@@ -209,7 +524,7 @@ impl Exclusions {
 
     /// Whether a stored diagnostic mentions a listed ID or path.
     pub fn mentioned_in(&self, text: &str) -> bool {
-        self.sessions.iter().any(|key| text.contains(&key.id))
+        self.covers_name(text)
             || self
                 .paths
                 .iter()
@@ -225,16 +540,32 @@ impl Exclusions {
         !self.sessions.is_empty()
     }
 
-    /// Whether the list names this session, or the Devin session whose rows hold it.
-    pub fn lists(&self, key: &SessionKey) -> bool {
-        self.sessions.contains(key)
-            || devin_parent(key).is_some_and(|parent| self.sessions.contains(&parent))
+    fn matching_sessions<'a>(
+        &'a self,
+        key: &'a SessionKey,
+    ) -> impl Iterator<Item = &'a SessionKey> {
+        let parent = devin_parent(key);
+        self.sessions.iter().filter(move |listed| {
+            listed.agent == key.agent
+                && (listed.id.eq_ignore_ascii_case(&key.id)
+                    || parent
+                        .as_ref()
+                        .is_some_and(|parent| listed.id.eq_ignore_ascii_case(&parent.id)))
+        })
     }
 
-    fn extend(&mut self, other: &Self) {
-        self.sessions.extend(other.sessions.iter().cloned());
-        self.paths.extend(other.paths.iter().cloned());
-        self.aliases.extend(other.aliases.iter().cloned());
+    /// Whether the list names this session, or the Devin session whose rows hold it.
+    pub fn lists(&self, key: &SessionKey) -> bool {
+        self.matching_sessions(key).next().is_some()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.sessions.extend(other.sessions);
+        self.paths.extend(other.paths);
+        self.aliases.extend(other.aliases);
+        for (inode, targets) in other.identities {
+            self.identities.entry(inode).or_default().extend(targets);
+        }
     }
 
     pub fn entries(&self) -> Vec<String> {
@@ -244,38 +575,83 @@ impl Exclusions {
             .chain(self.paths.iter().map(|path| path.display().to_string()))
             .collect()
     }
+
+    pub(crate) fn covers_name(&self, name: &str) -> bool {
+        self.sessions
+            .iter()
+            .any(|key| contains_ignore_ascii_case(name, &key.id))
+    }
+
+    fn covers_path(&self, path: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let other = twin(path);
+        std::iter::once(path)
+            .chain(other.as_deref())
+            .any(|candidate| {
+                self.paths
+                    .iter()
+                    .chain(self.aliases.iter().map(|(_, alias)| alias))
+                    .any(|listed| candidate.starts_with(listed))
+            })
+    }
+
+    pub(crate) fn covers_identity(&self, stat: &Stat) -> bool {
+        self.identities.contains_key(&Inode::from_stat(stat))
+    }
+
+    /// The root's other spelling, needed only when paths are listed.
+    pub(crate) fn real_root(&self, root: &Path) -> Option<PathBuf> {
+        (!self.paths.is_empty())
+            .then(|| canonical_best_effort(root))
+            .flatten()
+    }
+
+    /// Whether the root is a listed path or lies under one.
+    pub(crate) fn covers_root(&self, root: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let real = self.real_root(root);
+        std::iter::once(root)
+            .chain(real.as_deref())
+            .any(|spelling| {
+                self.covers_path(spelling)
+                    || spelling
+                        .ancestors()
+                        .any(|dir| rfs::stat(dir).is_ok_and(|stat| self.covers_identity(&stat)))
+            })
+    }
+
+    /// Whether a listed path covers `path` below `root`, in either spelling of the root.
+    pub(crate) fn covers_below(&self, path: &Path, root: &Path, real_root: Option<&Path>) -> bool {
+        self.covers_path(path)
+            || real_root
+                .zip(path.strip_prefix(root).ok())
+                .is_some_and(|(real, rest)| self.covers_path(&real.join(rest)))
+    }
+
+    /// Stats an entry without opening it. `None` is an excluded entry.
+    pub(crate) fn admit(
+        &self,
+        parent: &OwnedFd,
+        name: &str,
+        path: &Path,
+        root: &Path,
+        real_root: Option<&Path>,
+    ) -> std::result::Result<Option<Admitted>, Errno> {
+        let stat = rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let excluded = self.covers_below(path, root, real_root)
+            || self.covers_name(name)
+            || self.covers_identity(&stat);
+        Ok((!excluded).then_some(Admitted(stat)))
+    }
 }
 
 pub(crate) fn source_identity(path: &Path) -> Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            component => {
-                resolved.push(component);
-                match fs::canonicalize(&resolved) {
-                    Ok(path) => resolved = path,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || matches!(
-                                e.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::NotADirectory
-                            ) => {}
-                    Err(source) => {
-                        return Err(Error::Io {
-                            path: resolved,
-                            source,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(resolved)
+    let physical = collapse(&normalize_components(path), true)?;
+    canonical_prefix(&physical)
 }
 
 /// Codex replaces an idle `<name>.jsonl` with `<name>.jsonl.zst` and back.
@@ -296,6 +672,7 @@ fn twin(path: &Path) -> Option<PathBuf> {
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
     aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
+    path_identities: BTreeMap<&'a Path, Vec<Inode>>,
     antigravity: Option<Store>,
     archive: Option<Store>,
     cwd: PathBuf,
@@ -323,7 +700,13 @@ impl Store {
 }
 
 fn resolved(path: &Path) -> PathBuf {
-    source_identity(path).unwrap_or_else(|_| path.to_owned())
+    let clean = normalize_components(path);
+    collapse(&clean, true).ok().map_or_else(
+        || without_data_volume(clean),
+        |physical| {
+            canonical_best_effort(&physical).unwrap_or_else(|| without_data_volume(physical))
+        },
+    )
 }
 
 impl<'a> ExclusionMatcher<'a> {
@@ -331,6 +714,7 @@ impl<'a> ExclusionMatcher<'a> {
         let mut matcher = Self {
             exclusions,
             aliases: BTreeMap::new(),
+            path_identities: BTreeMap::new(),
             antigravity: None,
             archive: None,
             cwd: cwd.into(),
@@ -340,6 +724,15 @@ impl<'a> ExclusionMatcher<'a> {
         };
         for (target, alias) in &exclusions.aliases {
             matcher.aliases.entry(alias).or_default().push(target);
+        }
+        for (inode, targets) in &exclusions.identities {
+            for target in targets {
+                matcher
+                    .path_identities
+                    .entry(target)
+                    .or_default()
+                    .push(*inode);
+            }
         }
         if !exclusions.is_empty() {
             matcher.antigravity = Store::new(&roots.antigravity_data, cwd);
@@ -387,11 +780,18 @@ impl<'a> ExclusionMatcher<'a> {
     fn spellings(&self, path: &Path) -> Vec<PathBuf> {
         let absolute = self.cwd.join(path);
         let parent_resolved = self.with_resolved_parent(&absolute);
-        let canonical = fs::canonicalize(&absolute).ok();
-        [absolute, parent_resolved]
-            .into_iter()
-            .chain(canonical)
-            .collect()
+        let canonical = fs::canonicalize(&absolute).ok().map(without_data_volume);
+        let mut spellings = Vec::with_capacity(3);
+        spellings.push(absolute);
+        if parent_resolved != spellings[0] {
+            spellings.push(parent_resolved);
+        }
+        if let Some(canonical) = canonical
+            && !spellings.contains(&canonical)
+        {
+            spellings.push(canonical);
+        }
+        spellings
     }
 
     fn match_path(&self, path: &Path, matched: &mut Exclusions) {
@@ -402,6 +802,32 @@ impl<'a> ExclusionMatcher<'a> {
             matched
                 .paths
                 .extend(targets.iter().map(|target| target.to_path_buf()));
+        }
+    }
+
+    fn match_identity(&self, path: &Path, matched: &mut Exclusions) {
+        if let Ok(stat) = rfs::lstat(path) {
+            if let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat)) {
+                matched.paths.extend(targets.iter().cloned());
+            }
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                && let Ok(target_stat) = rfs::stat(path)
+                && let Some(targets) = self
+                    .exclusions
+                    .identities
+                    .get(&Inode::from_stat(&target_stat))
+            {
+                matched.paths.extend(targets.iter().cloned());
+            }
+        }
+    }
+
+    fn match_identities(&self, path: &Path, matched: &mut Exclusions) {
+        if self.exclusions.identities.is_empty() {
+            return;
+        }
+        for candidate in path.ancestors() {
+            self.match_identity(candidate, matched);
         }
     }
 
@@ -429,8 +855,11 @@ impl<'a> ExclusionMatcher<'a> {
             for spelling in &self.spellings(&path) {
                 self.match_path(spelling, &mut matched);
             }
+            if !self.exclusions.identities.is_empty() {
+                self.match_identity(&path, &mut matched);
+            }
         }
-        self.restore_aliases(&mut matched);
+        self.restore_metadata(&mut matched);
         matched
     }
 
@@ -442,7 +871,7 @@ impl<'a> ExclusionMatcher<'a> {
             .into_iter()
             .chain(sqlite::dependencies(&chat.join("store.db")))
         {
-            matched.extend(&self.matching_path(&companion));
+            matched.extend(self.matching_path(&companion));
         }
         matched
     }
@@ -454,57 +883,67 @@ impl<'a> ExclusionMatcher<'a> {
         if self.exclusions.is_empty() {
             return matched;
         }
-        for candidate in &self.spellings(path) {
-            for suffix in self
-                .roots
-                .iter()
-                .filter_map(|root| candidate.strip_prefix(root).ok())
-            {
-                for name in suffix {
-                    let name = name.to_string_lossy();
-                    matched.sessions.extend(
-                        self.exclusions
-                            .sessions
-                            .iter()
-                            .filter(|key| name.contains(&key.id))
-                            .cloned(),
-                    );
+        let spellings = self.spellings(path);
+        for candidate in &spellings {
+            if !self.exclusions.sessions.is_empty() {
+                for suffix in self
+                    .roots
+                    .iter()
+                    .filter_map(|root| candidate.strip_prefix(root).ok())
+                {
+                    for name in suffix {
+                        let name = name.to_string_lossy();
+                        matched.sessions.extend(
+                            self.exclusions
+                                .sessions
+                                .iter()
+                                .filter(|key| contains_ignore_ascii_case(&name, &key.id))
+                                .cloned(),
+                        );
+                    }
                 }
             }
             if !self.exclusions.paths.is_empty() {
                 let other = twin(candidate);
-                for path in candidate.ancestors().chain(other.as_deref()) {
-                    self.match_path(path, &mut matched);
+                for ancestor in candidate.ancestors().chain(other.as_deref()) {
+                    self.match_path(ancestor, &mut matched);
                 }
             }
+            self.match_identities(candidate, &mut matched);
         }
-        self.restore_aliases(&mut matched);
+        self.restore_metadata(&mut matched);
         matched
     }
 
-    fn restore_aliases(&self, matched: &mut Exclusions) {
-        if self.exclusions.aliases.is_empty() {
+    fn restore_metadata(&self, matched: &mut Exclusions) {
+        if matched.paths.is_empty() {
             return;
         }
-        for path in &matched.paths {
-            matched.aliases.extend(
-                self.exclusions
-                    .aliases
-                    .range((path.clone(), PathBuf::new())..)
-                    .take_while(|(target, _)| target == path)
-                    .cloned(),
-            );
+        if !self.exclusions.aliases.is_empty() {
+            for path in &matched.paths {
+                matched.aliases.extend(
+                    self.exclusions
+                        .aliases
+                        .range((path.clone(), PathBuf::new())..)
+                        .take_while(|(target, _)| target == path)
+                        .cloned(),
+                );
+            }
+        }
+        if !self.path_identities.is_empty() {
+            for path in &matched.paths {
+                if let Some(inodes) = self.path_identities.get(path.as_path()) {
+                    for inode in inodes {
+                        record_identity(&mut matched.identities, *inode, path);
+                    }
+                }
+            }
         }
     }
 
     fn naming(&self, key: &SessionKey) -> Exclusions {
-        let parent = devin_parent(key);
         Exclusions {
-            sessions: std::iter::once(key)
-                .chain(parent.as_ref())
-                .filter(|key| self.exclusions.sessions.contains(*key))
-                .cloned()
-                .collect(),
+            sessions: self.exclusions.matching_sessions(key).cloned().collect(),
             ..Exclusions::empty()
         }
     }
@@ -525,35 +964,43 @@ impl<'a> ExclusionMatcher<'a> {
         }
         let mut matched = self.naming(key);
         for path in dependencies {
-            matched.extend(&self.matching_path(path));
+            matched.extend(self.matching_path(path));
         }
         let source = dependencies.first();
         if let Some(path) = source.filter(|path| self.within(path, self.archive.as_ref())) {
-            matched.extend(&self.archive_companions(path));
+            matched.extend(self.archive_companions(path));
         }
         if key.agent == Agent::Antigravity {
-            matched.extend(&self.listed_companions(&key.id));
+            matched.extend(self.listed_companions(&key.id));
             if source.is_none_or(|path| self.within(path, self.antigravity.as_ref())) {
                 for path in self.antigravity_companions(&key.id) {
-                    matched.extend(&self.matching_path(&path));
+                    matched.extend(self.matching_path(&path));
                 }
             }
         }
         if key.agent == Agent::Cursor && !self.exclusions.paths.is_empty() {
             let parent = dependencies.first().and_then(|path| cursor::parent(path));
+            let matches_chat = |listed: &Path| {
+                self.holds_chat(listed, &key.id)
+                    || parent
+                        .as_deref()
+                        .is_some_and(|id| self.holds_chat(listed, id))
+            };
             matched.paths.extend(
                 self.exclusions
                     .paths
                     .iter()
-                    .filter(|listed| {
-                        self.holds_chat(listed, &key.id)
-                            || parent
-                                .as_deref()
-                                .is_some_and(|id| self.holds_chat(listed, id))
-                    })
+                    .filter(|listed| matches_chat(listed))
                     .cloned(),
             );
-            self.restore_aliases(&mut matched);
+            matched.paths.extend(
+                self.exclusions
+                    .aliases
+                    .iter()
+                    .filter(|(_, alias)| matches_chat(alias))
+                    .map(|(target, _)| target.clone()),
+            );
+            self.restore_metadata(&mut matched);
         }
         matched
     }
@@ -623,9 +1070,7 @@ impl<'a> Guard<'a> {
             return false;
         }
         let mut met = self.met.borrow_mut();
-        met.entries.sessions.extend(entries.sessions);
-        met.entries.paths.extend(entries.paths);
-        met.entries.aliases.extend(entries.aliases);
+        met.entries.extend(entries);
         met.left_out = true;
         true
     }
@@ -748,13 +1193,36 @@ mod tests {
             r#"{"version":1,"sessions":[]}"#,
             r#"{"version":1,"sessions":[],"paths":[],"other":true}"#,
             r#"{"version":1,"sessions":[],"paths":["relative"]}"#,
+            r#"{"version":1,"sessions":[],"paths":["/a\u0000b"]}"#,
             r#"{"version":2,"sessions":[],"paths":[]}"#,
             r#"{"version":1,"sessions":["codex:x/y"],"paths":[]}"#,
             r#"{"version":1,"sessions":["devin:x/y/z"],"paths":[]}"#,
             r#"{"version":1,"sessions":["pi: "],"paths":[]}"#,
         ] {
-            assert!(Exclusions::parse(invalid.as_bytes()).is_err());
+            assert!(
+                matches!(
+                    Exclusions::parse(invalid.as_bytes()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{invalid}"
+            );
         }
+        assert!(matches!(
+            Exclusions::new(BTreeSet::new(), [PathBuf::from("/a\0b")]),
+            Err(Error::InvalidArgument(_))
+        ));
+        let relative = br#"{"version":1,"sessions":[],"paths":["PRIVATE/relative"]}"#;
+        assert!(
+            Exclusions::parse(relative)
+                .unwrap_err()
+                .to_string()
+                .contains("path is not absolute: PRIVATE/relative")
+        );
+        let redacted_err = ParsedList::parse(relative, ParseErrorStyle::Redacted)
+            .unwrap_err()
+            .to_string();
+        assert!(redacted_err.contains("paths[0] is not an absolute path without NUL"));
+        assert!(!redacted_err.contains("PRIVATE"));
         let dir = tempfile::tempdir().unwrap();
         let ctx = DiscoveryContext::new(resolve_roots(dir.path(), &BTreeMap::new()).unwrap(), 1);
         let bound = ctx
@@ -825,13 +1293,12 @@ mod tests {
             assert_eq!(matcher.matching(&key, &[path.into()]), exclusions);
         }
         let archive = roots.archive.as_ref().unwrap();
-        assert_eq!(
-            matcher.matching(&key, &[archive.join("roll/A.jsonl")]),
-            named
-        );
+        for path in [archive.join("roll/A.jsonl"), archive.join("Roll/a")] {
+            assert_eq!(matcher.matching(&key, &[path]), named);
+        }
         assert!(
             matcher
-                .matching(&key, &[archive.join("Roll/a"), dir.path().join("roll-A")])
+                .matching(&key, &[dir.path().join("roll-A")])
                 .is_empty()
         );
     }

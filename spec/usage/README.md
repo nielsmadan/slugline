@@ -133,7 +133,8 @@ Nothing is opened to match.
 - A path covers itself and everything under it, up to a whole root. It is compared as written, with
   its symlinks resolved, and by file identity (device and inode), so a symlink, another letter case,
   another mount point of the same folder, the macOS `/System/Volumes/Data` spelling or a hard link
-  does not get past it. A trailing slash changes nothing.
+  does not get past it. A trailing slash changes nothing. Either Codex rollout spelling (`.jsonl`
+  or `.jsonl.zst`) covers both.
 
 Each skipped file or folder is reported as an `EXCLUDED` diagnostic with its path, and the read is
 not `complete`. A skipped folder is reported once and its contents are not listed. Nothing from a
@@ -181,7 +182,8 @@ batch refused for its admissions still reads and validates the list but looks at
   path nor its identity.
 - File identity is recorded when the list is loaded. Do not move or rewrite listed files while a read
   is running.
-- Only the usage read honours the list. Discovery, listing and transcript reads ignore it.
+- In Python, only `read_usage` takes `exclude_file`; in Rust, transcript reads apply the same
+  exclusion list through `DiscoveryContext::with_exclusions`.
 
 ## Interpreting facts
 
