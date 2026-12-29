@@ -653,7 +653,7 @@
             {
               "code": "unsupported_transcript",
               "source": "{home}/.gemini/antigravity-cli/conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db",
-              "message": "2 Antigravity native steps could not be fully verified"
+              "message": "2 Antigravity native steps could not be fully verified: 1 unknown step type (999), 1 no matching export"
             }
           ],
           "entries": [
@@ -820,7 +820,7 @@
             {
               "code": "unsupported_transcript",
               "source": "{home}/.gemini/antigravity-cli/conversations/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.db",
-              "message": "1 Antigravity native steps could not be fully verified"
+              "message": "1 Antigravity native steps could not be fully verified: 1 ambiguous export"
             }
           ],
           "entries": [
@@ -896,7 +896,7 @@
             {
               "code": "unsupported_transcript",
               "source": "{home}/.gemini/antigravity-cli/conversations/12121212-1212-4121-8121-121212121212.db",
-              "message": "1 Antigravity native steps could not be fully verified"
+              "message": "1 Antigravity native steps could not be fully verified: 1 uncorroborated export"
             }
           ],
           "entries": [

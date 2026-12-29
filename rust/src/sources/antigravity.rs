@@ -584,17 +584,15 @@ impl Antigravity {
         let read = native::read(&transaction, &mut logs, &mut |step| {
             emitter.step(&mut session, step, self.bound.indexing, emit)
         })?;
-        if read.malformed != 0 {
+        let malformed = read.malformed.total();
+        if malformed != 0 {
+            let details = read.malformed.summary();
             let message = if self.bound.indexing {
                 format!(
-                    "Could not decode {} malformed Antigravity native steps",
-                    read.malformed
+                    "Could not decode {malformed} malformed Antigravity native steps: {details}"
                 )
             } else {
-                format!(
-                    "{} Antigravity native steps could not be decoded",
-                    read.malformed
-                )
+                format!("{malformed} Antigravity native steps could not be decoded: {details}")
             };
             diagnostics.push(malformed_records(database, &message));
         }
@@ -607,16 +605,14 @@ impl Antigravity {
                 ),
             ));
         }
-        if read.unverified != 0 {
+        let unverified = read.unverified.total();
+        if unverified != 0 {
+            let details = read.unverified.summary();
             let message = if self.bound.indexing {
-                format!(
-                    "Could not fully verify {} Antigravity native steps",
-                    read.unverified
-                )
+                format!("Could not fully verify {unverified} Antigravity native steps: {details}")
             } else {
                 format!(
-                    "{} Antigravity native steps could not be fully verified",
-                    read.unverified
+                    "{unverified} Antigravity native steps could not be fully verified: {details}"
                 )
             };
             diagnostics.push(unsupported_transcript(database, &message));
@@ -637,7 +633,7 @@ impl Antigravity {
             logs.recheck() || recheck,
             Counts {
                 entries: emitter.index,
-                malformed: read.malformed + logs.malformed(),
+                malformed: malformed + logs.malformed(),
             },
         ))
     }
