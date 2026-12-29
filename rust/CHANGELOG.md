@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 - 2026-12-29
+
+### Features
+
+- Report matched and unmatched exclusions in usage reads (#26)
+
+### Fixes
+
+- Apply the exclusion list the same way in transcript and usage reads (#25)
+- Match exclusion paths much faster (#27)
+- Skip listed Codex session index rows before reading titles (#28)
+- Allow reading active Antigravity sessions during writes (#29)
+
 ## 0.6.1 - 2026-12-28
 
 ### Fixes
