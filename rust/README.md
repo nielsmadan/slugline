@@ -134,6 +134,11 @@ Pass `None` for the key to scan the agent or `Some(&key)` to return only that se
 signals a skipped directory.
 Use `Exclusions::union` and `without` to report unmatched entries for stores actually visited.
 A skipped folder can contain further matches.
+For usage reads, `usage::read_usage_with_exclusions` returns `UsageExclusionRead` (`read`,
+`matches: ExclusionMatches`, and `unmatched: Option<Exclusions>`), keeping list entries out of
+serialized `UsageRead` results; `unmatched` is `None` on an admission-refused batch and is
+conclusive only when every source was scanned without skipping directories (`!matches.folders`) or
+hitting a scan-limiting diagnostic.
 
 ## Cache reuse
 

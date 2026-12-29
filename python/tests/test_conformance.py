@@ -30,12 +30,15 @@ from slugline import (
     resolve_roots,
 )
 from slugline.usage import (
+    ExclusionMatches,
     UsageAdmission,
     UsageCode,
+    UsageExclusionRead,
     UsageKind,
     UsageRead,
     UsageSource,
     read_usage,
+    read_usage_with_exclusions,
 )
 
 
@@ -167,13 +170,69 @@ def test_usage_exclusion_fixture(tmp_path: Path) -> None:
         # Any attempt to open a mode-0 entry would add a source_unavailable diagnostic.
         with _unopenable(held):
             result = read_usage(sources, exclude_file=exclude_file)
+            report = read_usage_with_exclusions(sources, exclude_file)
             unlisted = read_usage(sources)
+        assert report.read == result, name
+        expected_unmatched = sorted(
+            entry.replace("{home}", str(home)) for entry in case.get("unmatched", [])
+        )
+        assert report.unmatched is not None, name
+        assert sorted(report.unmatched) == expected_unmatched, name
+        assert report.matches.left_out is bool(excluded), name
+        assert set(asdict(report.read)) == {"facts", "coverage", "complete"}, name
         assert _diagnostics(result) == _noted(UsageCode.EXCLUDED, excluded), name
         assert {fact.source for fact in result.facts} == expected, name
         assert result.complete is not bool(excluded), name
         assert _diagnostics(unlisted) == _noted(UsageCode.SOURCE_UNAVAILABLE, held), (
             f"{name}: permission checks need a non-root user"
         )
+
+
+def test_usage_exclusion_report_moved_path_and_refused_batch(tmp_path: Path) -> None:
+    home = tmp_path.resolve()
+    rollout = "rollout-2026-12-20T23-58-00-11111111-1111-4111-8111-111111111111.jsonl"
+    content = [
+        {"type": "session_meta", "payload": {"id": "native-thread"}},
+        {
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 4}}},
+        },
+    ]
+    _write_files(home, {f"codex/sessions/2026/12/20/{rollout}": content})
+    original = home / "codex/sessions/2026/12/20" / rollout
+    moved = home / "codex/archived_sessions" / rollout
+    exclude_file = home / "exclude.json"
+    exclude_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": ["codex:PRIVATE-absent-id"],
+                "paths": [str(original)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    moved.parent.mkdir(parents=True, exist_ok=True)
+    original.rename(moved)
+
+    sources = [UsageSource(Agent.CODEX, home / "codex", UsageAdmission.EXCLUSIVE)]
+    report = read_usage_with_exclusions(sources, exclude_file)
+    assert isinstance(report, UsageExclusionRead)
+    assert report.read.complete is True
+    assert len(report.read.facts) == 1
+    assert report.read.facts[0].source == moved
+    assert report.matches == ExclusionMatches(entries=(), folders=False, left_out=False)
+    assert report.unmatched == ("codex:PRIVATE-absent-id", str(original))
+    assert "PRIVATE" not in json.dumps(asdict(report.read), default=str)
+
+    refused = read_usage_with_exclusions(
+        [*sources, UsageSource(Agent.CODEX, home / "mixed", UsageAdmission.MIXED_OR_UNKNOWN)],
+        exclude_file,
+    )
+    assert refused.read.complete is False
+    assert refused.matches == ExclusionMatches(entries=(), folders=False, left_out=False)
+    assert refused.unmatched is None
 
 
 def test_invalid_exclusion_lists_raise(tmp_path: Path) -> None:

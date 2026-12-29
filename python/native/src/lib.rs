@@ -307,6 +307,14 @@ fn read_from_offset(
     })
 }
 
+#[derive(Serialize)]
+struct UsageExclusionReport {
+    entries: Vec<String>,
+    folders: bool,
+    left_out: bool,
+    unmatched: Option<Vec<String>>,
+}
+
 #[pyfunction]
 #[pyo3(signature = (sources_json, exclude_file))]
 fn read_usage(
@@ -326,6 +334,34 @@ fn read_usage(
     })
 }
 
+#[pyfunction]
+#[pyo3(signature = (sources_json, exclude_file))]
+fn read_usage_with_exclusions(
+    py: Python<'_>,
+    sources_json: String,
+    exclude_file: PathBuf,
+) -> PyResult<(String, String)> {
+    run_detached(py, move || {
+        let sources: Vec<slugline::usage::UsageSource> = serde_json::from_str(&sources_json)
+            .map_err(|_| Error::InvalidArgument("invalid usage source specification".into()))?;
+        let outcome = slugline::usage::read_usage_with_exclusions(&sources, &exclude_file)?;
+        let report = UsageExclusionReport {
+            entries: outcome.matches.entries.entries(),
+            folders: outcome.matches.folders,
+            left_out: outcome.matches.left_out,
+            unmatched: outcome
+                .unmatched
+                .as_ref()
+                .map(slugline::Exclusions::entries),
+        };
+        let read_json = to_json(&outcome.read)
+            .map_err(|_| Error::InvalidArgument("usage result could not be serialized".into()))?;
+        let report_json = to_json(&report)
+            .map_err(|_| Error::InvalidArgument("usage result could not be serialized".into()))?;
+        Ok((read_json, report_json))
+    })
+}
+
 #[pymodule(name = "_native")]
 fn native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", py.get_type::<NativeError>())?;
@@ -341,5 +377,6 @@ fn native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_raw, module)?)?;
     module.add_function(wrap_pyfunction!(read_from_offset, module)?)?;
     module.add_function(wrap_pyfunction!(read_usage, module)?)?;
+    module.add_function(wrap_pyfunction!(read_usage_with_exclusions, module)?)?;
     Ok(())
 }

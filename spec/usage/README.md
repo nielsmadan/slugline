@@ -99,10 +99,21 @@ prefix. A rewrite between those samples can escape detection when accompanied by
 
 ## Exclusion list
 
-Python: `read_usage(sources, exclude_file=PATH)`. Rust:
-`slugline::usage::read_usage_excluding(&sources, path) -> Result<UsageRead>`. The reader never opens
-what the list names, for files that must stay unread, such as a transcript holding a leaked
-credential.
+Python: `read_usage(sources, exclude_file=PATH)` and
+`read_usage_with_exclusions(sources, exclude_file) -> UsageExclusionRead`. Rust:
+`slugline::usage::read_usage_excluding(&sources, path) -> Result<UsageRead>` and
+`slugline::usage::read_usage_with_exclusions(&sources, path) -> Result<UsageExclusionRead>`. The
+reader never opens what the list names, for files that must stay unread, such as a transcript
+holding a leaked credential.
+
+`UsageExclusionRead` keeps `read` (`UsageRead`) separate from `matches` (`ExclusionMatches`) and
+`unmatched` so serialized `UsageRead` results never include exclusion list entries by default.
+`matches.entries` holds the entries that matched, `matches.left_out` reports whether anything was
+omitted, and `matches.folders` reports whether a directory was skipped. `unmatched` holds the entries that matched nothing (`None` when the batch was refused by
+admission without inspecting listed paths on disk). `unmatched` is conclusive only when every
+source was scanned without skipping directories (`!matches.folders`) or hitting a scan-limiting
+diagnostic (note that `EXCLUDED` itself makes `read.complete` false, while a skipped folder or an
+unreadable/conflicting source can leave entries unvisited).
 
 ```json
 {"version": 1, "sessions": ["claude:<full id>", "codex:<full id>"], "paths": ["/abs/file-or-folder"]}
@@ -176,14 +187,16 @@ batch refused for its admissions still reads and validates the list but looks at
   case or a symlink to it does not.
 - A source root's own name is not matched against ids. List the root by path.
 - Symlinks inside a listed folder are not followed. List their targets too.
-- A short or partial id matches more names than intended. A misspelled id or path matches nothing
-  and is not reported.
+- A short or partial id matches more names than intended. A misspelled id or path matches nothing;
+  `read_usage` / `read_usage_excluding` does not report it, while `read_usage_with_exclusions`
+  returns it in `unmatched`.
 - A copy of an excluded file, or a separate mount of only part of an excluded folder, has neither its
   path nor its identity.
 - File identity is recorded when the list is loaded. Do not move or rewrite listed files while a read
   is running.
-- In Python, only `read_usage` takes `exclude_file`; in Rust, transcript reads apply the same
-  exclusion list through `DiscoveryContext::with_exclusions`.
+- In Python, only the usage readers (`read_usage` and `read_usage_with_exclusions`) take
+  `exclude_file`; in Rust, transcript reads apply the same exclusion list through
+  `DiscoveryContext::with_exclusions`.
 
 ## Interpreting facts
 
@@ -291,5 +304,7 @@ content used by these tests is synthetic.
 stores (`links` maps a symlink to its target), `sources` lists the batch and `readable` the files an
 empty list reads. Each `valid` case gives a `list`, with `{home}` standing for the temporary root,
 and the paths it must report as `excluded`. A case's optional `unread` names files that are skipped
-without a diagnostic of their own; every other readable file is still read. Each `invalid` case is
-the raw text of a list that must be refused. Rust and Python run all of them.
+without a diagnostic of their own; every other readable file is still read. A case's optional
+`unmatched` lists the normalized entries expected in `UsageExclusionRead.unmatched` (defaulting to
+none). Each `invalid` case is the raw text of a list that must be refused. Rust and Python run all
+of them.

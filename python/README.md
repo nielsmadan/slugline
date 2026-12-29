@@ -64,7 +64,11 @@ incomplete and skipped before discovery.
 
 `read_usage(sources, exclude_file=PATH)` never opens the sessions and paths named in a JSON list,
 reports each skipped entry as `EXCLUDED`, and raises on a missing or invalid list before any store
-is opened. `None`, the default, excludes nothing. The [exclusion list
+is opened. `None`, the default, excludes nothing. `read_usage_with_exclusions(sources, PATH)`
+returns `UsageExclusionRead(read, matches, unmatched)` so callers can inspect matched and unmatched
+entries without adding list entries to `UsageRead`; `unmatched` is `None` on an admission-refused
+batch and is conclusive only when every source was scanned without skipping directories
+(`not matches.folders`) or hitting a scan-limiting diagnostic. The [exclusion list
 contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md#exclusion-list)
 gives the format, matching rules and limits. See the [usage contract](https://github.com/nielsmadan/slugline/blob/main/spec/usage/README.md)
 for root layouts, incomplete coverage, and the distinction between an observation and a billable

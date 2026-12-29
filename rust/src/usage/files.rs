@@ -1,6 +1,6 @@
 use super::{Access, Observe, UsageCode, UsageCoverage, UsageFact, UsageSource, records};
 use crate::{
-    Agent,
+    Agent, ExclusionMatches,
     exclude::{Admitted, Exclusions, same_inode},
 };
 use rustix::{
@@ -238,9 +238,10 @@ pub(super) fn metadata_staging(
 pub(super) fn prepare(
     path: &Path,
     excluded: &Exclusions,
+    matches: &mut ExclusionMatches,
     observe: &mut Observe<'_>,
 ) -> Result<AdmittedRoot, UsageCode> {
-    if excluded.covers_root(path) {
+    if excluded.match_root(path, matches) {
         return Err(UsageCode::Excluded);
     }
     observe(Access::OpenRoot, path);
@@ -257,10 +258,11 @@ pub(super) fn prepare(
         ancestors.push(parent);
     }
     // A listed folder can take the root's place between the check above and the open.
-    if std::iter::once(&root)
-        .chain(&ancestors)
-        .any(|directory| excluded.covers_identity(&directory.stat))
-    {
+    let mut matched_root = false;
+    for directory in std::iter::once(&root).chain(&ancestors) {
+        matched_root |= excluded.match_identity(&directory.stat, true, matches);
+    }
+    if matched_root {
         return Err(UsageCode::Excluded);
     }
     Ok(AdmittedRoot {
@@ -333,6 +335,7 @@ struct Walk<'a, 'observer> {
     facts: &'a mut Vec<UsageFact>,
     observe: &'a mut Observe<'observer>,
     excluded: &'a Exclusions,
+    matches: &'a mut ExclusionMatches,
     root: &'a Path,
     real_root: Option<PathBuf>,
     staging: Option<Result<PathBuf, UsageCode>>,
@@ -355,7 +358,7 @@ impl Walk<'_, '_> {
         let real_root = self.real_root.as_deref();
         let entry = self
             .excluded
-            .admit(parent, name, path, self.root, real_root)?;
+            .admit(parent, name, path, self.root, real_root, self.matches)?;
         if entry.is_none() {
             self.note(UsageCode::Excluded, path);
         }
@@ -728,10 +731,11 @@ impl Walk<'_, '_> {
                 // A listed transcript that is gone still rules out the other one.
                 Err(Errno::NOENT)
                     if filename == "transcript_full.jsonl"
-                        && self.excluded.covers_below(
+                        && self.excluded.match_below(
                             &file_path,
                             self.root,
                             self.real_root.as_deref(),
+                            self.matches,
                         ) =>
                 {
                     self.note(UsageCode::Excluded, &file_path);
@@ -747,11 +751,13 @@ impl Walk<'_, '_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read(
     input: &UsageSource,
     admitted: &AdmittedRoot,
     roots: &[Option<AdmittedRoot>],
     excluded: &Exclusions,
+    matches: &mut ExclusionMatches,
     coverage: &mut UsageCoverage,
     facts: &mut Vec<UsageFact>,
     observe: &mut Observe<'_>,
@@ -762,6 +768,7 @@ pub(super) fn read(
         facts,
         observe,
         excluded,
+        matches,
         root: &input.root,
         real_root: admitted.real_path.clone(),
         staging: (input.agent == Agent::Antigravity)

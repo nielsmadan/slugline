@@ -1,4 +1,7 @@
-use super::{Access, UsageAdmission, UsageCode, UsageRead, UsageSource, read, read_excluding};
+use super::{
+    Access, UsageAdmission, UsageCode, UsageRead, UsageSource, read, read_excluding,
+    read_usage_excluding, read_usage_with_exclusions,
+};
 use crate::{Agent, Error, Exclusions};
 use serde_json::Value;
 use std::{
@@ -34,7 +37,8 @@ fn probe(sources: &[UsageSource]) -> (UsageRead, Vec<(Access, PathBuf)>) {
     let mut access = Vec::new();
     let result = read(sources, &Exclusions::default(), &mut |action, path| {
         access.push((action, path.to_path_buf()));
-    });
+    })
+    .read;
     (result, access)
 }
 
@@ -58,6 +62,7 @@ fn read_live_rollout(tail: &str, change: impl FnOnce(&Path)) -> UsageRead {
             change.take().unwrap()(path);
         }
     })
+    .read
 }
 
 fn append(path: &Path, text: &str) {
@@ -430,7 +435,8 @@ fn no_follow_holds_if_a_candidate_changes_after_inspection() {
             fs::remove_file(path).unwrap();
             symlink(&outside, path).unwrap();
         }
-    });
+    })
+    .read;
     assert!(output.facts.is_empty());
     assert_eq!(
         output.coverage[0].diagnostics[0].code,
@@ -647,7 +653,8 @@ impl ExclusionSetup {
             during(action, path);
             access.push((action, path.to_path_buf()));
         })
-        .unwrap();
+        .unwrap()
+        .read;
         (result, access)
     }
 }
@@ -733,7 +740,34 @@ fn nothing_excluded_by_a_shared_case_is_ever_opened() {
             .chain(unread)
             .map(|relative| setup.home.join(relative))
             .collect();
-        let (_, access) = setup.probe(&mut |_, _| {});
+        let (report, access) = {
+            let mut access = Vec::new();
+            let report = read_excluding(&setup.sources, &setup.list, &mut |action, path| {
+                access.push((action, path.to_path_buf()));
+            })
+            .unwrap();
+            (report, access)
+        };
+        let expected_unmatched: BTreeSet<String> = case
+            .get("unmatched")
+            .into_iter()
+            .flat_map(entries)
+            .map(|entry| entry.replace("{home}", setup.home.to_str().unwrap()))
+            .collect();
+        let actual_unmatched: BTreeSet<String> = report
+            .unmatched
+            .as_ref()
+            .unwrap()
+            .entries()
+            .into_iter()
+            .collect();
+        assert_eq!(actual_unmatched, expected_unmatched, "{}", case["name"]);
+        assert_eq!(
+            report.matches.left_out,
+            !case["excluded"].as_array().unwrap().is_empty(),
+            "{}",
+            case["name"]
+        );
         for (event, path) in &access {
             assert!(
                 !excluded.iter().any(|e| path.starts_with(e)),
@@ -834,7 +868,8 @@ fn a_listed_path_that_cannot_be_checked_fails_unless_nothing_would_be_read() {
         "permission checks need a non-root user"
     );
     assert_eq!(access, []);
-    assert!(!refused.unwrap().complete);
+    assert!(!refused.as_ref().unwrap().read.complete);
+    assert!(refused.unwrap().unmatched.is_none());
 }
 
 #[test]
@@ -1082,7 +1117,8 @@ fn a_root_and_a_listed_folder_on_either_side_of_the_data_volume_match() {
         let result = read_excluding(&sources, &setup.list, &mut |action, path| {
             access.push((action, path.to_path_buf()));
         })
-        .unwrap();
+        .unwrap()
+        .read;
         assert_eq!(access, [], "{}", listed.display());
         assert_eq!(skipped(&result), [&spelled], "{}", listed.display());
     }
@@ -1710,8 +1746,17 @@ fn antigravity_usage_keeps_staging_outside_each_admitted_store() {
     fs::create_dir_all(&staging).unwrap();
     fs::create_dir(home.join("ag")).unwrap();
     let excluded = Exclusions::default();
-    let roots = [home.join("ag"), other]
-        .map(|root| Some(super::files::prepare(&root, &excluded, &mut |_, _| {}).unwrap()));
+    let roots = [home.join("ag"), other].map(|root| {
+        Some(
+            super::files::prepare(
+                &root,
+                &excluded,
+                &mut crate::ExclusionMatches::default(),
+                &mut |_, _| {},
+            )
+            .unwrap(),
+        )
+    });
     let check = |path: &Path| super::files::metadata_staging(path, &roots, &excluded);
     assert_eq!(check(&home).unwrap(), home);
     assert_eq!(check(&staging), Err(UsageCode::UnsafePath));
@@ -1947,7 +1992,8 @@ fn claude_workflow_usage_does_not_open_an_excluded_parent_or_path() {
                 "{event:?}: {path:?}"
             );
         })
-        .unwrap();
+        .unwrap()
+        .read;
         let diagnostics: Vec<_> = output.coverage[0]
             .diagnostics
             .iter()
@@ -2231,7 +2277,7 @@ fn a_session_store_with_only_excluded_sessions_reports_just_those() {
             name,
             UsageAdmission::Exclusive,
         )];
-        let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap();
+        let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap().read;
         let diagnostics: Vec<_> = result.coverage[0]
             .diagnostics
             .iter()
@@ -2266,7 +2312,7 @@ fn other_gaps_do_not_hide_that_a_root_is_not_the_session_store() {
         "claude-home",
         UsageAdmission::Exclusive,
     )];
-    let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap();
+    let result = read_excluding(&inputs, &list, &mut |_, _| {}).unwrap().read;
     let diagnostics: Vec<_> = result.coverage[0]
         .diagnostics
         .iter()
@@ -2308,4 +2354,133 @@ fn a_listed_jsonl_or_zst_path_excludes_its_twin_in_usage_reads() {
     assert_eq!(result.coverage[0].diagnostics.len(), 1);
     assert_eq!(result.coverage[0].diagnostics[0].code, UsageCode::Excluded);
     assert_eq!(opened(&access), BTreeSet::new());
+}
+
+#[test]
+fn usage_exclusion_report_tracks_matched_and_unmatched_ids_and_paths() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let archived = "codex/archived_sessions/rollout-2026-12-19T23-58-00-22222222-2222-4222-8222-222222222222.jsonl";
+    let setup = ExclusionSetup::new(&[&relative, archived]);
+    let matched_path = setup.home.join(archived);
+    let unmatched_path = setup
+        .home
+        .join("codex/sessions/2026/12/20/PRIVATE-missing.jsonl");
+    setup.write_list(
+        &[
+            "codex:11111111-1111-4111-8111-111111111111",
+            "codex:PRIVATE-absent-id",
+        ],
+        &[&matched_path, &unmatched_path],
+    );
+
+    let report = read_usage_with_exclusions(&setup.sources, &setup.list).unwrap();
+    assert!(!report.read.complete);
+    assert!(report.read.facts.is_empty());
+    assert!(report.matches.left_out);
+    assert!(!report.matches.folders);
+    assert_eq!(
+        report.matches.entries.entries(),
+        vec![
+            "codex:11111111-1111-4111-8111-111111111111".to_owned(),
+            matched_path.display().to_string(),
+        ]
+    );
+    assert_eq!(
+        report.unmatched.as_ref().unwrap().entries(),
+        vec![
+            "codex:PRIVATE-absent-id".to_owned(),
+            unmatched_path.display().to_string(),
+        ]
+    );
+
+    let serialized = serde_json::to_string(&report.read).unwrap();
+    assert!(!serialized.contains("PRIVATE"));
+    let plain = read_usage_excluding(&setup.sources, &setup.list).unwrap();
+    assert_eq!(serde_json::to_string(&plain).unwrap(), serialized);
+
+    // Skipping a folder sets `matches.folders`.
+    let day = setup.home.join("codex/sessions/2026/12/20");
+    setup.write_list(&[], &[&day]);
+    let folder_report = read_usage_with_exclusions(&setup.sources, &setup.list).unwrap();
+    assert!(folder_report.matches.left_out);
+    assert!(folder_report.matches.folders);
+    assert_eq!(
+        folder_report.matches.entries.entries(),
+        vec![day.display().to_string()]
+    );
+    assert!(folder_report.unmatched.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn moved_excluded_path_is_reported_as_unmatched() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let setup = ExclusionSetup::new(&[&relative]);
+    let original = setup.home.join(&relative);
+    let moved = setup
+        .home
+        .join(format!("codex/archived_sessions/{ROLLOUT}"));
+    setup.write_list(&[], &[&original]);
+
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&original, &moved).unwrap();
+
+    let report = read_usage_with_exclusions(&setup.sources, &setup.list).unwrap();
+    assert!(report.read.complete);
+    assert_eq!(report.read.facts.len(), 1);
+    assert_eq!(report.read.facts[0].source, moved);
+    assert!(!report.matches.left_out);
+    assert!(!report.matches.folders);
+    assert!(report.matches.entries.is_empty());
+    assert_eq!(
+        report.unmatched.as_ref().unwrap().entries(),
+        vec![original.display().to_string()]
+    );
+}
+
+#[test]
+fn refused_batch_reports_unmatched_as_none() {
+    let relative = format!("codex/sessions/2026/12/20/{ROLLOUT}");
+    let mut setup = ExclusionSetup::new(&[&relative]);
+    let original = setup.home.join(&relative);
+    setup.write_list(
+        &["codex:11111111-1111-4111-8111-111111111111"],
+        &[&original],
+    );
+    setup.sources.push(source(
+        Agent::Codex,
+        &setup.home,
+        "mixed",
+        UsageAdmission::MixedOrUnknown,
+    ));
+
+    let report = read_usage_with_exclusions(&setup.sources, &setup.list).unwrap();
+    assert!(!report.read.complete);
+    assert!(report.read.facts.is_empty());
+    assert!(!report.matches.left_out);
+    assert!(!report.matches.folders);
+    assert!(report.matches.entries.is_empty());
+    assert!(report.unmatched.is_none());
+}
+
+#[test]
+fn antigravity_descendant_exclusion_records_matched_ancestor_id() {
+    let setup = ag_usage();
+    let root = &setup.sources[0].root;
+    ag_metadata(root, AG_LEAF, &ag_links(AG_TOP, AG_MIDDLE));
+    fs::remove_dir_all(root.join("brain").join(AG_TOP)).unwrap();
+    let top = format!("antigravity:{AG_TOP}");
+    let middle = format!("antigravity:{AG_MIDDLE}");
+    let absent = "antigravity:absent-conversation";
+    setup.write_list(&[&top, &middle, absent], &[]);
+
+    let report = read_usage_with_exclusions(&setup.sources, &setup.list).unwrap();
+    assert!(!report.read.complete);
+    assert!(report.read.facts.is_empty());
+    assert!(report.matches.left_out);
+    assert!(!report.matches.folders);
+    assert_eq!(report.matches.entries.entries(), vec![top, middle]);
+    assert_eq!(
+        report.unmatched.as_ref().unwrap().entries(),
+        vec![absent.to_owned()]
+    );
 }
