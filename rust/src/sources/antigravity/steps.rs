@@ -151,6 +151,17 @@ impl Step {
         self.thinking.as_deref().unwrap_or_default()
     }
 
+    pub(super) fn has_content(&self) -> bool {
+        !self.text().trim().is_empty()
+            || !self.reasoning().trim().is_empty()
+            || !self.calls().is_empty()
+            || self
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.trim().is_empty())
+            || matches!(self.status.as_str(), "ERROR" | "CANCELED")
+    }
+
     pub(super) fn user_match(&self, native: &str) -> Option<UserMatch> {
         if self.text().trim() == native.trim() {
             return Some(UserMatch::Bare);

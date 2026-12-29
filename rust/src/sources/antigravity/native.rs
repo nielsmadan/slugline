@@ -143,6 +143,7 @@ struct Decoded {
     step: Step,
     witness: Vec<String>,
     complete: bool,
+    empty_running: bool,
     malformed_tool_metadata: bool,
 }
 
@@ -277,12 +278,31 @@ fn system_text(name: &str, body: &Message<'_>) -> DecodeResult<Option<Vec<String
 }
 
 impl Decoded {
+    const fn empty_running(step: Step, malformed_tool_metadata: bool) -> Self {
+        Self {
+            step,
+            witness: Vec::new(),
+            complete: true,
+            empty_running: true,
+            malformed_tool_metadata,
+        }
+    }
+
     fn decode(row: &NativeRow<'_>) -> DecodeResult<Self> {
         if row.format.is_some_and(|format| format != 0) {
             return Err(DecodeError::Unsupported);
         }
         let spec = spec(row.kind).ok_or(DecodeError::Unsupported)?;
-        let payload = Message::parse(row.payload.ok_or(DecodeError::Unsupported)?)?;
+        let can_be_empty_running =
+            status(row.status) == Some(RUNNING) && spec.name != USER_INPUT && row.error.is_none();
+        let Some(payload_bytes) = row.payload else {
+            if can_be_empty_running {
+                let (step, malformed_tool_metadata) = row.stub()?;
+                return Ok(Self::empty_running(step, malformed_tool_metadata));
+            }
+            return Err(DecodeError::Unsupported);
+        };
+        let payload = Message::parse(payload_bytes)?;
         if payload.integer(1)? != Some(row.kind) || payload.integer(4)? != Some(row.status) {
             return Err(DecodeError::Malformed);
         }
@@ -290,9 +310,20 @@ impl Decoded {
         if let Some(meta) = payload.message(5)? {
             malformed_tool_metadata |= fill_metadata(&mut step, &meta)?;
         }
-        let body = payload
-            .message(spec.field)?
-            .ok_or(DecodeError::Unsupported)?;
+        let body = match payload.message(spec.field)? {
+            Some(body) if !body.is_empty() => body,
+            Some(_)
+                if can_be_empty_running && !payload.has_other_fields(&[1, 4, 5, spec.field]) =>
+            {
+                return Ok(Self::empty_running(step, malformed_tool_metadata));
+            }
+            Some(_) if status(row.status) == Some(RUNNING) => return Err(DecodeError::Unsupported),
+            None if can_be_empty_running && !payload.has_other_fields(&[1, 4, 5]) => {
+                return Ok(Self::empty_running(step, malformed_tool_metadata));
+            }
+            Some(body) => body,
+            None => return Err(DecodeError::Unsupported),
+        };
         let mut complete = status(row.status).is_some();
         let witness = match spec.name {
             USER_INPUT => {
@@ -334,6 +365,7 @@ impl Decoded {
             step,
             witness,
             complete,
+            empty_running: false,
             malformed_tool_metadata,
         })
     }
@@ -366,6 +398,18 @@ impl Decoded {
     }
 
     fn reconcile(mut self, logs: &mut Logs) -> Result<(Step, bool)> {
+        if self.empty_running {
+            let mut has_export_content = false;
+            logs.visit_candidates(self.step.index, &mut |candidate, _| {
+                if (self.step.kind.is_empty() || self.step.kind == candidate.kind)
+                    && (candidate.has_content() || candidate.truncated())
+                {
+                    has_export_content = true;
+                }
+                Ok(())
+            })?;
+            return Ok((self.step, !has_export_content));
+        }
         if self.complete && self.step.kind != USER_INPUT {
             return Ok((self.step, true));
         }

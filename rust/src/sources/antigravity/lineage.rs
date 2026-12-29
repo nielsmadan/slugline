@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 pub(super) const MAX_LINEAGE: usize = 64;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Lineage {
     pub(crate) parent: Option<String>,
     pub(crate) root: Option<String>,

@@ -64,15 +64,22 @@ struct Captured {
     stamp: Option<[i128; 7]>,
 }
 
+const CHANGED_CAPTURE: &str = "SQLite source changed during capture";
+const CHANGED_COPY: &str = "SQLite source changed during copy";
+
 fn capture(path: &Path) -> Result<Captured> {
     let before = regular(path)?.map(|m| stamp(&m));
     let file = if before.is_some() {
-        let file = File::open(path).map_err(|e| io(path, e))?;
+        let file = File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::InvalidArgument(CHANGED_CAPTURE.into())
+            } else {
+                io(path, e)
+            }
+        })?;
         let meta = file.metadata().map_err(|e| io(path, e))?;
         if !meta.is_file() || Some(stamp(&meta)) != before {
-            return Err(Error::InvalidArgument(
-                "SQLite source changed during capture".into(),
-            ));
+            return Err(Error::InvalidArgument(CHANGED_CAPTURE.into()));
         }
         Some(file)
     } else {
@@ -116,12 +123,16 @@ pub(crate) fn copy_captured(
     } else {
         fs::copy(source, target)
     }
-    .map_err(|e| io(target, e))?;
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::InvalidArgument(CHANGED_COPY.into())
+        } else {
+            io(target, e)
+        }
+    })?;
     fs::set_permissions(target, fs::Permissions::from_mode(0o600)).map_err(|e| io(target, e))?;
     if count != length {
-        return Err(Error::InvalidArgument(
-            "SQLite source changed during copy".into(),
-        ));
+        return Err(Error::InvalidArgument(CHANGED_COPY.into()));
     }
     Ok(())
 }
@@ -182,9 +193,7 @@ fn attempt(
         ));
     }
     if fingerprint(&paths)? != before {
-        return Err(Error::InvalidArgument(
-            "SQLite source changed during capture".into(),
-        ));
+        return Err(Error::InvalidArgument(CHANGED_CAPTURE.into()));
     }
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix);
@@ -215,9 +224,7 @@ fn attempt(
         || fingerprint(&paths)? != before
         || snapshot_prefix(database)? != prefix
     {
-        return Err(Error::InvalidArgument(
-            "SQLite source changed during copy".into(),
-        ));
+        return Err(Error::InvalidArgument(CHANGED_COPY.into()));
     }
     Ok((Arc::new(snapshot), before))
 }
@@ -256,6 +263,14 @@ fn check_staging(staging: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn transient_change(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::InvalidArgument(message)
+            if message == CHANGED_CAPTURE || message == CHANGED_COPY
+    )
 }
 
 pub(crate) fn guarded_snapshot(

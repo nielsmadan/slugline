@@ -119,4 +119,14 @@ impl<'a> Message<'a> {
             .map(|value| std::str::from_utf8(value?).map_err(|_| Malformed))
             .collect()
     }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    pub(super) fn has_other_fields(&self, allowed: &[u32]) -> bool {
+        self.fields
+            .iter()
+            .any(|(number, _)| !allowed.contains(number))
+    }
 }

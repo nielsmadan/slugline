@@ -1997,3 +1997,440 @@ fn native_failures_command_search_and_tool_metadata_survive_a_gap() {
     assert_eq!(read.entries[6].subtype.as_deref(), Some("compaction"));
     assert_eq!(read.entries[6].source_id, "step:8:0");
 }
+
+#[test]
+fn active_native_session_ahead_of_summary_and_empty_running_step_are_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, summaries) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    native(root, "child");
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO steps VALUES
+            (1,15,3,NULL,NULL,X'080f20032a080a0608a1c2e6d306a2010b0a09617373697374616e74',0),
+            (2,21,2,X'0a0608a2c2e6d306220d120b72756e5f636f6d6d616e64',NULL,X'081520022a080a0608a2c2e6d306',0);",
+    )
+    .unwrap();
+    let read = child_transcript(&ctx);
+    assert!(read.complete, "{:?}", read.diagnostics);
+    assert_eq!(
+        read.entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["native prompt", "assistant"]
+    );
+
+    db.execute("UPDATE steps SET step_payload=NULL WHERE idx=2", [])
+        .unwrap();
+    let read = child_transcript(&ctx);
+    assert!(read.complete, "{:?}", read.diagnostics);
+    assert_eq!(read.entries.len(), 2);
+
+    let assert_incomplete = || {
+        let read = child_transcript(&ctx);
+        assert!(!read.complete);
+        assert_eq!(read.diagnostics[0].code, "unsupported_transcript");
+    };
+
+    let running_export = concat!(
+        r#"{"step_index":2,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","#,
+        r#""created_at":"2026-08-10T10:00:02Z","content":"ls output"}"#,
+        "\n"
+    );
+    write(&log(root), running_export);
+    db.execute(
+        "UPDATE steps SET metadata=X'0a0b08a2c2e6d3061080c0d23a' WHERE idx=2",
+        [],
+    )
+    .unwrap();
+    assert_incomplete();
+
+    let compact = log(root).with_file_name("transcript.jsonl");
+    fs::remove_file(log(root)).unwrap();
+    write(&compact, running_export);
+    assert_incomplete();
+
+    db.execute(
+        "UPDATE steps SET step_payload=X'081520022a080a0608a2c2e6d306e20100' WHERE idx=2",
+        [],
+    )
+    .unwrap();
+    assert_incomplete();
+
+    write(
+        &compact,
+        concat!(
+            r#"{"step_index":2,"type":"RUN_COMMAND","source":"MODEL","status":"CANCELED","#,
+            r#""created_at":"2026-08-10T10:00:02Z","content":""}"#,
+            "\n"
+        ),
+    );
+    assert_incomplete();
+    fs::remove_file(&compact).unwrap();
+
+    for sql in [
+        "UPDATE steps SET step_type=14, status=2, step_payload=NULL WHERE idx=2",
+        "UPDATE steps SET step_type=21, status=2, error_details=X'0a03657272', step_payload=NULL WHERE idx=2",
+        "UPDATE steps SET error_details=NULL, step_payload=X'081520022a080a0608a2c2e6d3069a0603616263' WHERE idx=2",
+        "UPDATE steps SET step_payload=X'081520022a080a0608a2c2e6d306e201009a0603616263' WHERE idx=2",
+        "UPDATE steps SET status=3, step_payload=X'081520032a080a0608a2c2e6d306' WHERE idx=2",
+    ] {
+        db.execute(sql, []).unwrap();
+        assert_incomplete();
+    }
+
+    db.execute("DELETE FROM steps WHERE idx=2", []).unwrap();
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=5 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    assert_incomplete();
+}
+
+#[test]
+fn native_parse_allows_live_writes_and_rejects_metadata_or_log_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, summaries) = fixture(dir.path());
+    let ctx = base.with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    let root = &ctx.roots.antigravity_data;
+    summaries
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             UPDATE conversation_summaries SET workspace_uris='[\"file:///fixture/project\"]' WHERE conversation_id='child';
+             DELETE FROM conversation_parents;",
+        )
+        .unwrap();
+    native(root, "child");
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);",
+    )
+    .unwrap();
+    let full = log(root);
+    write(&full, STEP);
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let raw = find(&found, "child");
+
+    let mut emitted = Vec::new();
+    let parsed = source
+        .parse(raw, &ParseOptions::default(), None, &mut |entry| {
+            emitted.push(entry.text);
+            db.execute(
+                "INSERT INTO steps VALUES(1,15,3,NULL,NULL,X'080f20032a080a0608a1c2e6d306a201050a036e6577',0)",
+                [],
+            )
+            .unwrap();
+            let next = STEP
+                .replace("index\":0", "index\":1")
+                .replace("visible prompt", "later");
+            let mut file = fs::OpenOptions::new().append(true).open(&full).unwrap();
+            std::io::Write::write_all(&mut file, next.as_bytes()).unwrap();
+            summaries
+                .execute(
+                    "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+                    [],
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(parsed.complete, "{:?}", parsed.diagnostics);
+    assert_eq!(emitted, ["native prompt"]);
+
+    let parse_with = |mutate: &dyn Fn()| {
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        source.parse(
+            find(&found, "child"),
+            &ParseOptions::default(),
+            None,
+            &mut |_| {
+                mutate();
+                Ok(())
+            },
+        )
+    };
+
+    assert!(matches!(
+        parse_with(&|| {
+            summaries
+                .execute(
+                    "UPDATE conversation_summaries SET workspace_uris='[\"file:///fixture/other\"]' WHERE conversation_id='child'",
+                    [],
+                )
+                .unwrap();
+        }),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        parse_with(&|| write(&root.join("annotations/child.pbtxt"), "title:\"Renamed\"")),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        parse_with(&|| write(&full, "")),
+        Err(Error::InvalidArgument(_))
+    ));
+    write(&full, STEP);
+    let same_len_rewrite = STEP.replace("visible prompt", "altered prompt");
+    assert_eq!(same_len_rewrite.len(), STEP.len());
+    assert!(matches!(
+        parse_with(&|| {
+            let mut file = fs::OpenOptions::new().write(true).open(&full).unwrap();
+            std::io::Write::write_all(&mut file, same_len_rewrite.as_bytes()).unwrap();
+        }),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn native_parse_rechecks_current_exclusions_after_live_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, summaries) = fixture(dir.path());
+    let ctx = base.with_exclusions(Exclusions::new(BTreeSet::from([key("top")]), []).unwrap());
+    let root = &ctx.roots.antigravity_data;
+    summaries
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             UPDATE conversation_summaries SET workspace_uris='[\"file:///fixture/project\"]' WHERE conversation_id='child';
+             DELETE FROM conversation_parents;",
+        )
+        .unwrap();
+    native(root, "child");
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);",
+    )
+    .unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let result = source.parse(
+        find(&found, "child"),
+        &ParseOptions::default(),
+        None,
+        &mut |_| {
+            summaries
+                .execute("INSERT INTO conversation_parents VALUES('child','top')", [])
+                .unwrap();
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+    summaries
+        .execute("DELETE FROM conversation_parents", [])
+        .unwrap();
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let result = source.parse(
+        find(&found, "child"),
+        &ParseOptions::default(),
+        None,
+        &mut |_| {
+            db.execute(
+                "INSERT OR REPLACE INTO trajectory_metadata_blob VALUES('main', X'3203746f70')",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+
+    db.execute("DELETE FROM trajectory_metadata_blob", [])
+        .unwrap();
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let raw = find(&found, "child");
+    db.execute("INSERT INTO steps VALUES(1,21,2,NULL,NULL,NULL,0)", [])
+        .unwrap();
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET step_count=2 WHERE conversation_id='child'",
+            [],
+        )
+        .unwrap();
+    let read = source
+        .parse(raw, &ParseOptions::default(), None, &mut |_| Ok(()))
+        .unwrap();
+    assert!(read.complete);
+    assert_eq!(read.diagnostics, []);
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let raw = find(&found, "child");
+    db.execute(
+        "INSERT OR REPLACE INTO trajectory_metadata_blob VALUES('main', X'3203746f70')",
+        [],
+    )
+    .unwrap();
+    let result = source.parse(raw, &ParseOptions::default(), None, &mut |_| {
+        panic!("emitted after listed parent appeared before parse")
+    });
+    assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+}
+
+#[test]
+fn native_parse_rechecks_native_workspace_even_with_fallback_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, summaries) = fixture(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    summaries
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             UPDATE conversation_summaries SET workspace_uris=NULL WHERE conversation_id='child';
+             DELETE FROM conversation_parents;",
+        )
+        .unwrap();
+    write(
+        &root.join("history.jsonl"),
+        "{\"conversationId\":\"child\",\"workspace\":\"/fixture/fallback\"}\n",
+    );
+    let mut uri_a = vec![0x3a, 17];
+    uri_a.extend_from_slice(b"file:///fixture/a");
+    let mut uri_b = vec![0x3a, 17];
+    uri_b.extend_from_slice(b"file:///fixture/b");
+    trajectory(root, "child", &uri_a);
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let parsed = source
+        .parse(
+            find(&found, "child"),
+            &ParseOptions::default(),
+            None,
+            &mut |_| {
+                db.execute("INSERT INTO steps VALUES(1,21,2,NULL,NULL,NULL,0)", [])
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(parsed.complete, "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.session.cwd.as_deref(), Some(Path::new("/fixture/a")));
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let rejected = source.parse(
+        find(&found, "child"),
+        &ParseOptions::default(),
+        None,
+        &mut |_| {
+            db.execute(
+                "UPDATE trajectory_metadata_blob SET data=?1 WHERE id='main'",
+                [&uri_b],
+            )
+            .unwrap();
+            Ok(())
+        },
+    );
+    assert!(matches!(rejected, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn native_parse_rejects_directory_swapped_for_link_into_listed_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let held = dir.path().join("held");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&held).unwrap();
+    let (base, summaries) = fixture(&store);
+    let ctx = exclude(&base, [held.clone()]);
+    let root = &ctx.roots.antigravity_data;
+    summaries
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             UPDATE conversation_summaries SET workspace_uris='[\"file:///fixture/project\"]' WHERE conversation_id='child';
+             DELETE FROM conversation_parents;",
+        )
+        .unwrap();
+    native(root, "child");
+    write(&log(root), STEP);
+    let db = Connection::open(root.join("conversations/child.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let source = source_for(&ctx, AGENT).unwrap();
+    let swap = |from: &Path, to: &Path| {
+        fs::rename(from, to).unwrap();
+        symlink(to, from).unwrap();
+    };
+    let restore = |from: &Path, to: &Path| {
+        fs::remove_file(from).unwrap();
+        fs::rename(to, from).unwrap();
+    };
+
+    let moved_store = held.join("store");
+    for step in [None, Some(1)] {
+        let found = source.locate(&ctx, &key("child")).unwrap();
+        let result = source.parse(
+            find(&found, "child"),
+            &ParseOptions::default(),
+            None,
+            &mut |_| {
+                if let Some(idx) = step {
+                    db.execute("INSERT INTO steps VALUES(?1,21,2,NULL,NULL,NULL,0)", [idx])
+                        .unwrap();
+                }
+                swap(&store, &moved_store);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+        restore(&store, &moved_store);
+    }
+
+    let brain_child = root.join("brain/child");
+    let moved_brain = held.join("child");
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let result = source.parse(
+        find(&found, "child"),
+        &ParseOptions::default(),
+        None,
+        &mut |_| {
+            db.execute("INSERT INTO steps VALUES(2,21,2,NULL,NULL,NULL,0)", [])
+                .unwrap();
+            swap(&brain_child, &moved_brain);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+    restore(&brain_child, &moved_brain);
+
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let raw = find(&found, "child");
+    swap(&store, &moved_store);
+    let result = source.parse(raw, &ParseOptions::default(), None, &mut |_| {
+        panic!("emitted after directory swap into listed path")
+    });
+    assert!(matches!(result, Err(Error::Excluded(_))), "{result:?}");
+    assert!(matches!(read_raw(&ctx, raw), Err(Error::Excluded(_))));
+    restore(&store, &moved_store);
+
+    summaries
+        .execute("INSERT INTO conversation_parents VALUES('child','mid')", [])
+        .unwrap();
+    write(
+        &root.join("brain/mid/.system_generated/logs/transcript_full.jsonl"),
+        STEP,
+    );
+    let brain_mid = root.join("brain/mid");
+    let moved_mid = held.join("mid");
+    let found = source.locate(&ctx, &key("child")).unwrap();
+    let result = source.parse(
+        find(&found, "child"),
+        &ParseOptions::default(),
+        None,
+        &mut |_| {
+            db.execute("INSERT INTO steps VALUES(3,21,2,NULL,NULL,NULL,0)", [])
+                .unwrap();
+            swap(&brain_mid, &moved_mid);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "{result:?}"
+    );
+}
