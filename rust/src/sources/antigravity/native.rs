@@ -13,15 +13,41 @@ use rusqlite::{Connection, Row, types::ValueRef};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::PathBuf};
 
+const MAX_REPORTED_VALUES: usize = 8;
+
+#[derive(Clone, Copy)]
+enum MalformedReason {
+    InvalidRow,
+    InvalidProtobuf,
+    PayloadHeaderMismatch,
+    MissingUserPrompt,
+}
+
+#[derive(Clone, Copy)]
+enum UnverifiedReason {
+    UnknownStepFormat(u64),
+    UnknownStepType(u64),
+    MissingPayload,
+    InvalidTimestamp,
+    EmptyRunningStepBody,
+    MissingStepBody,
+    UnnamedToolCall,
+    EmptyRunningStepHasExportContent,
+    AmbiguousExport,
+    UncorroboratedExport,
+    UnknownStepStatus,
+    NoMatchingExport,
+}
+
 #[derive(Clone, Copy)]
 enum DecodeError {
-    Malformed,
-    Unsupported,
+    Malformed(MalformedReason),
+    Unsupported(UnverifiedReason),
 }
 
 impl From<Malformed> for DecodeError {
     fn from(_: Malformed) -> Self {
-        Self::Malformed
+        Self::Malformed(MalformedReason::InvalidProtobuf)
     }
 }
 
@@ -43,10 +69,10 @@ fn time(metadata: &Message<'_>) -> DecodeResult<Option<jiff::Timestamp>> {
     };
     let seconds = i64::from_ne_bytes(stamp.integer(1)?.unwrap_or_default().to_ne_bytes());
     let nanos = i32::try_from(stamp.integer(2)?.unwrap_or_default())
-        .map_err(|_| DecodeError::Unsupported)?;
+        .map_err(|_| DecodeError::Unsupported(UnverifiedReason::InvalidTimestamp))?;
     jiff::Timestamp::new(seconds, nanos)
         .map(Some)
-        .map_err(|_| DecodeError::Unsupported)
+        .map_err(|_| DecodeError::Unsupported(UnverifiedReason::InvalidTimestamp))
 }
 
 fn text_fields(message: &Message<'_>, fields: &[u32]) -> DecodeResult<Vec<String>> {
@@ -178,7 +204,7 @@ fn planner(body: &Message<'_>, mut step: Step) -> DecodeResult<Step> {
                     .text(2)?
                     .or(call.text(9)?)
                     .filter(|name| !name.is_empty())
-                    .ok_or(DecodeError::Unsupported)?;
+                    .ok_or(DecodeError::Unsupported(UnverifiedReason::UnnamedToolCall))?;
                 let args = call
                     .text(3)?
                     .map_or(Value::Null, |args| Value::String(args.into()));
@@ -234,7 +260,7 @@ fn question_text(body: &Message<'_>) -> DecodeResult<Vec<String>> {
         .collect::<Vec<_>>())
 }
 
-fn tool_content(kind: &str, body: &Message<'_>) -> DecodeResult<(Vec<String>, bool)> {
+fn tool_content(kind: &str, code: u64, body: &Message<'_>) -> DecodeResult<(Vec<String>, bool)> {
     let mut texts = match kind {
         GENERIC => nested_text(body, 2, &[1])?,
         RUN_COMMAND => [text_fields(body, &[2])?, nested_text(body, 21, &[1])?]
@@ -248,7 +274,11 @@ fn tool_content(kind: &str, body: &Message<'_>) -> DecodeResult<(Vec<String>, bo
         CODE_ACTION => code_action_text(body)?,
         ASK_QUESTION => question_text(body)?,
         TOOL_ERROR => Vec::new(),
-        _ => return Err(DecodeError::Unsupported),
+        _ => {
+            return Err(DecodeError::Unsupported(UnverifiedReason::UnknownStepType(
+                code,
+            )));
+        }
     };
     // A completed `CODE_ACTION` needs a corroborated export because we decode only part of the edit.
     let complete = kind != CODE_ACTION
@@ -289,10 +319,14 @@ impl Decoded {
     }
 
     fn decode(row: &NativeRow<'_>) -> DecodeResult<Self> {
-        if row.format.is_some_and(|format| format != 0) {
-            return Err(DecodeError::Unsupported);
+        if let Some(format) = row.format.filter(|&format| format != 0) {
+            return Err(DecodeError::Unsupported(
+                UnverifiedReason::UnknownStepFormat(format),
+            ));
         }
-        let spec = spec(row.kind).ok_or(DecodeError::Unsupported)?;
+        let spec = spec(row.kind).ok_or(DecodeError::Unsupported(
+            UnverifiedReason::UnknownStepType(row.kind),
+        ))?;
         let can_be_empty_running =
             status(row.status) == Some(RUNNING) && spec.name != USER_INPUT && row.error.is_none();
         let Some(payload_bytes) = row.payload else {
@@ -300,11 +334,13 @@ impl Decoded {
                 let (step, malformed_tool_metadata) = row.stub()?;
                 return Ok(Self::empty_running(step, malformed_tool_metadata));
             }
-            return Err(DecodeError::Unsupported);
+            return Err(DecodeError::Unsupported(UnverifiedReason::MissingPayload));
         };
         let payload = Message::parse(payload_bytes)?;
         if payload.integer(1)? != Some(row.kind) || payload.integer(4)? != Some(row.status) {
-            return Err(DecodeError::Malformed);
+            return Err(DecodeError::Malformed(
+                MalformedReason::PayloadHeaderMismatch,
+            ));
         }
         let (mut step, mut malformed_tool_metadata) = row.stub()?;
         if let Some(meta) = payload.message(5)? {
@@ -317,17 +353,25 @@ impl Decoded {
             {
                 return Ok(Self::empty_running(step, malformed_tool_metadata));
             }
-            Some(_) if status(row.status) == Some(RUNNING) => return Err(DecodeError::Unsupported),
+            Some(_) if status(row.status) == Some(RUNNING) => {
+                return Err(DecodeError::Unsupported(
+                    UnverifiedReason::EmptyRunningStepBody,
+                ));
+            }
             None if can_be_empty_running && !payload.has_other_fields(&[1, 4, 5]) => {
                 return Ok(Self::empty_running(step, malformed_tool_metadata));
             }
             Some(body) => body,
-            None => return Err(DecodeError::Unsupported),
+            None => {
+                return Err(DecodeError::Unsupported(UnverifiedReason::MissingStepBody));
+            }
         };
         let mut complete = status(row.status).is_some();
         let witness = match spec.name {
             USER_INPUT => {
-                let prompt = body.text(2)?.ok_or(DecodeError::Malformed)?;
+                let prompt = body
+                    .text(2)?
+                    .ok_or(DecodeError::Malformed(MalformedReason::MissingUserPrompt))?;
                 step.content = Some(prompt.to_owned());
                 step.native_request = Some(UserMatch::Bare);
                 Vec::new()
@@ -340,7 +384,7 @@ impl Decoded {
                 if let Some(text) = system_text(name, &body)? {
                     text
                 } else {
-                    let (text, recovered) = tool_content(name, &body)?;
+                    let (text, recovered) = tool_content(name, row.kind, &body)?;
                     step.mixed_tool = name == RUN_COMMAND && body.text(2)?.is_some();
                     complete &=
                         recovered || matches!(step.status.as_str(), RUNNING | CANCELED | ERROR);
@@ -397,7 +441,7 @@ impl Decoded {
         }
     }
 
-    fn reconcile(mut self, logs: &mut Logs) -> Result<(Step, bool)> {
+    fn reconcile(mut self, logs: &mut Logs) -> Result<(Step, Option<UnverifiedReason>)> {
         if self.empty_running {
             let mut has_export_content = false;
             logs.visit_candidates(self.step.index, &mut |candidate, _| {
@@ -408,36 +452,59 @@ impl Decoded {
                 }
                 Ok(())
             })?;
-            return Ok((self.step, !has_export_content));
+            let reason =
+                has_export_content.then_some(UnverifiedReason::EmptyRunningStepHasExportContent);
+            return Ok((self.step, reason));
         }
         if self.complete && self.step.kind != USER_INPUT {
-            return Ok((self.step, true));
+            return Ok((self.step, None));
         }
         let selection = select_export(logs, &self.step, |candidate| {
             self.matches_content(candidate)
         })?;
         if selection.ambiguous {
-            return Ok((self.step, false));
+            return Ok((self.step, Some(UnverifiedReason::AmbiguousExport)));
         }
         let Some(export) = selection.step else {
-            return Ok((self.step, self.complete));
+            let reason = (!self.complete).then_some(if self.step.status.is_empty() {
+                UnverifiedReason::UnknownStepStatus
+            } else {
+                UnverifiedReason::NoMatchingExport
+            });
+            return Ok((self.step, reason));
         };
         if self.step.kind == USER_INPUT {
             let matched = export.user_match(self.step.text());
             if !matches!(matched, Some(UserMatch::Wrapped(_))) {
-                return Ok((self.step, self.complete));
+                return Ok((
+                    self.step,
+                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus),
+                ));
             }
             if selection.corroborated {
                 self.step.native_request = matched;
                 self.step.content = export.content;
-                return Ok((self.step, self.complete));
+                return Ok((
+                    self.step,
+                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus),
+                ));
             }
-            return Ok((self.step, false));
+            let reason = if self.step.status.is_empty() {
+                UnverifiedReason::UnknownStepStatus
+            } else {
+                UnverifiedReason::UncorroboratedExport
+            };
+            return Ok((self.step, Some(reason)));
         }
         if selection.corroborated && !self.step.status.is_empty() {
-            return Ok((enrich(export, &self.step), true));
+            return Ok((enrich(export, &self.step), None));
         }
-        Ok((self.step, false))
+        let reason = if self.step.status.is_empty() {
+            UnverifiedReason::UnknownStepStatus
+        } else {
+            UnverifiedReason::UncorroboratedExport
+        };
+        Ok((self.step, Some(reason)))
     }
 }
 
@@ -539,10 +606,163 @@ fn enrich(export: Step, native: &Step) -> Step {
     }
 }
 
+fn format_values(values: &BTreeSet<u64>) -> String {
+    let mut parts = values
+        .iter()
+        .take(MAX_REPORTED_VALUES)
+        .map(u64::to_string)
+        .collect::<Vec<_>>();
+    if let Some(extra) = values.len().checked_sub(MAX_REPORTED_VALUES)
+        && extra > 0
+    {
+        parts.push(format!("+{extra} more"));
+    }
+    parts.join(", ")
+}
+
+#[derive(Default)]
+pub(super) struct MalformedBreakdown {
+    invalid_row: u64,
+    invalid_protobuf: u64,
+    payload_header_mismatch: u64,
+    missing_user_prompt: u64,
+}
+
+impl MalformedBreakdown {
+    const fn record(&mut self, reason: MalformedReason) {
+        match reason {
+            MalformedReason::InvalidRow => self.invalid_row += 1,
+            MalformedReason::InvalidProtobuf => self.invalid_protobuf += 1,
+            MalformedReason::PayloadHeaderMismatch => self.payload_header_mismatch += 1,
+            MalformedReason::MissingUserPrompt => self.missing_user_prompt += 1,
+        }
+    }
+
+    pub(super) const fn total(&self) -> u64 {
+        self.invalid_row
+            + self.invalid_protobuf
+            + self.payload_header_mismatch
+            + self.missing_user_prompt
+    }
+
+    pub(super) fn summary(&self) -> String {
+        [
+            (self.invalid_row, "invalid row"),
+            (self.invalid_protobuf, "invalid protobuf"),
+            (self.payload_header_mismatch, "payload header mismatch"),
+            (self.missing_user_prompt, "missing user prompt"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UnverifiedBreakdown {
+    unknown_step_format: u64,
+    unknown_step_formats: BTreeSet<u64>,
+    unknown_step_type: u64,
+    unknown_step_types: BTreeSet<u64>,
+    missing_payload: u64,
+    invalid_timestamp: u64,
+    empty_running_step_body: u64,
+    missing_step_body: u64,
+    unnamed_tool_call: u64,
+    empty_running_step_has_export_content: u64,
+    ambiguous_export: u64,
+    uncorroborated_export: u64,
+    unknown_step_status: u64,
+    no_matching_export: u64,
+}
+
+impl UnverifiedBreakdown {
+    fn record(&mut self, reason: UnverifiedReason) {
+        match reason {
+            UnverifiedReason::UnknownStepFormat(format) => {
+                self.unknown_step_format += 1;
+                self.unknown_step_formats.insert(format);
+            }
+            UnverifiedReason::UnknownStepType(kind) => {
+                self.unknown_step_type += 1;
+                self.unknown_step_types.insert(kind);
+            }
+            UnverifiedReason::MissingPayload => self.missing_payload += 1,
+            UnverifiedReason::InvalidTimestamp => self.invalid_timestamp += 1,
+            UnverifiedReason::EmptyRunningStepBody => self.empty_running_step_body += 1,
+            UnverifiedReason::MissingStepBody => self.missing_step_body += 1,
+            UnverifiedReason::UnnamedToolCall => self.unnamed_tool_call += 1,
+            UnverifiedReason::EmptyRunningStepHasExportContent => {
+                self.empty_running_step_has_export_content += 1;
+            }
+            UnverifiedReason::AmbiguousExport => self.ambiguous_export += 1,
+            UnverifiedReason::UncorroboratedExport => self.uncorroborated_export += 1,
+            UnverifiedReason::UnknownStepStatus => self.unknown_step_status += 1,
+            UnverifiedReason::NoMatchingExport => self.no_matching_export += 1,
+        }
+    }
+
+    pub(super) const fn total(&self) -> u64 {
+        self.unknown_step_format
+            + self.unknown_step_type
+            + self.missing_payload
+            + self.invalid_timestamp
+            + self.empty_running_step_body
+            + self.missing_step_body
+            + self.unnamed_tool_call
+            + self.empty_running_step_has_export_content
+            + self.ambiguous_export
+            + self.uncorroborated_export
+            + self.unknown_step_status
+            + self.no_matching_export
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.unknown_step_format > 0 {
+            parts.push(format!(
+                "{} unknown step format ({})",
+                self.unknown_step_format,
+                format_values(&self.unknown_step_formats)
+            ));
+        }
+        if self.unknown_step_type > 0 {
+            parts.push(format!(
+                "{} unknown step type ({})",
+                self.unknown_step_type,
+                format_values(&self.unknown_step_types)
+            ));
+        }
+        parts.extend(
+            [
+                (self.missing_payload, "missing payload"),
+                (self.invalid_timestamp, "invalid timestamp"),
+                (self.empty_running_step_body, "empty running step body"),
+                (self.missing_step_body, "missing step body"),
+                (self.unnamed_tool_call, "unnamed tool call"),
+                (
+                    self.empty_running_step_has_export_content,
+                    "empty running step has export content",
+                ),
+                (self.ambiguous_export, "ambiguous export"),
+                (self.uncorroborated_export, "uncorroborated export"),
+                (self.unknown_step_status, "unknown step status"),
+                (self.no_matching_export, "no matching export"),
+            ]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}")),
+        );
+        parts.join(", ")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct NativeRead {
-    pub(super) unverified: u64,
-    pub(super) malformed: u64,
+    pub(super) unverified: UnverifiedBreakdown,
+    pub(super) malformed: MalformedBreakdown,
     pub(super) malformed_tool_metadata: u64,
     pub(super) count: u64,
     pub(super) gaps: bool,
@@ -575,20 +795,22 @@ pub(super) fn read(
         let expected = result.count;
         result.count += 1;
         let Ok(row) = NativeRow::read(row) else {
-            result.malformed += 1;
+            result.malformed.record(MalformedReason::InvalidRow);
             continue;
         };
         result.gaps |= row.index != expected;
         match Decoded::decode(&row) {
             Ok(decoded) => {
                 result.malformed_tool_metadata += u64::from(decoded.malformed_tool_metadata);
-                let (step, complete) = decoded.reconcile(logs)?;
-                result.unverified += u64::from(!complete);
+                let (step, unverified) = decoded.reconcile(logs)?;
+                if let Some(reason) = unverified {
+                    result.unverified.record(reason);
+                }
                 visit(step)?;
             }
-            Err(DecodeError::Malformed) => result.malformed += 1,
-            Err(DecodeError::Unsupported) => {
-                result.unverified += 1;
+            Err(DecodeError::Malformed(reason)) => result.malformed.record(reason),
+            Err(DecodeError::Unsupported(reason)) => {
+                result.unverified.record(reason);
                 if let Ok((stub, malformed_tool_metadata)) = row.stub() {
                     result.malformed_tool_metadata += u64::from(malformed_tool_metadata);
                     let selection =

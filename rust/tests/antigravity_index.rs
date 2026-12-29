@@ -2434,3 +2434,546 @@ fn native_parse_rejects_directory_swapped_for_link_into_listed_path() {
         "{result:?}"
     );
 }
+
+fn pb_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_field_varint(field: u32, value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_varint(u64::from(field) << 3, &mut out);
+    pb_varint(value, &mut out);
+    out
+}
+
+fn pb_field_bytes(field: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_varint((u64::from(field) << 3) | 2, &mut out);
+    pb_varint(bytes.len() as u64, &mut out);
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn pb_concat(parts: &[Vec<u8>]) -> Vec<u8> {
+    parts.iter().flatten().copied().collect()
+}
+
+fn pb_timestamp(seconds: u64, nanos: u64) -> Vec<u8> {
+    let inner = pb_concat(&[pb_field_varint(1, seconds), pb_field_varint(2, nanos)]);
+    pb_field_bytes(1, &inner)
+}
+
+fn pb_step(kind: u64, status: u64, meta: Option<&[u8]>, body: Option<(u32, &[u8])>) -> Vec<u8> {
+    let mut parts = vec![pb_field_varint(1, kind), pb_field_varint(4, status)];
+    if let Some(meta) = meta {
+        parts.push(pb_field_bytes(5, meta));
+    }
+    if let Some((field, body)) = body {
+        parts.push(pb_field_bytes(field, body));
+    }
+    pb_concat(&parts)
+}
+
+fn open_empty_native(dir: &Path) -> (DiscoveryContext, Connection) {
+    let ctx = native_context(dir);
+    let root = &ctx.roots.antigravity_data;
+    Connection::open(root.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, workspace_uris TEXT);
+             INSERT INTO conversation_summaries VALUES ('reason-test', '', NULL, '');",
+        )
+        .unwrap();
+    let path = root.join("conversations/reason-test.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);",
+    )
+    .unwrap();
+    (ctx, db)
+}
+
+fn assert_native_diagnostic(
+    ctx: &DiscoveryContext,
+    expected_code: &str,
+    default_message: &str,
+    indexing_message: &str,
+) {
+    for (mode, expected_message) in [
+        (ctx.clone(), default_message),
+        (ctx.clone().with_indexing(), indexing_message),
+    ] {
+        let read = read_session(&mode, &key("reason-test")).unwrap();
+        assert!(!read.complete, "{:?}", read.diagnostics);
+        assert_eq!(read.diagnostics.len(), 1, "{:?}", read.diagnostics);
+        assert_eq!(read.diagnostics[0].code, expected_code);
+        assert_eq!(read.diagnostics[0].message, expected_message);
+    }
+}
+
+#[test]
+fn native_malformed_reason_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 'not-an-integer', 3, NULL, NULL, NULL, 0)",
+        [],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 invalid row",
+        "Could not decode 1 malformed Antigravity native steps: 1 invalid row",
+    );
+}
+
+#[test]
+fn native_malformed_reason_invalid_protobuf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, X'ff', 0)",
+        [],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 invalid protobuf",
+        "Could not decode 1 malformed Antigravity native steps: 1 invalid protobuf",
+    );
+}
+
+#[test]
+fn native_malformed_reason_payload_header_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(15, 3, None, Some((20, &pb_field_bytes(1, b"hi"))));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 payload header mismatch",
+        "Could not decode 1 malformed Antigravity native steps: 1 payload header mismatch",
+    );
+}
+
+#[test]
+fn native_malformed_reason_missing_user_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let body = pb_field_bytes(1, b"not field 2");
+    let payload = pb_step(14, 3, None, Some((19, &body)));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 missing user prompt",
+        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt",
+    );
+}
+
+#[test]
+fn native_unverified_reason_unknown_step_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(14, 3, None, Some((19, &pb_field_bytes(2, b"hi"))));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 2)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 unknown step format (2)",
+        "Could not fully verify 1 Antigravity native steps: 1 unknown step format (2)",
+    );
+}
+
+#[test]
+fn native_unverified_reason_unknown_step_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(999, 3, None, None);
+    db.execute(
+        "INSERT INTO steps VALUES (0, 999, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 unknown step type (999)",
+        "Could not fully verify 1 Antigravity native steps: 1 unknown step type (999)",
+    );
+}
+
+#[test]
+fn native_unverified_reason_missing_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, NULL, 0)",
+        [],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 missing payload",
+        "Could not fully verify 1 Antigravity native steps: 1 missing payload",
+    );
+}
+
+#[test]
+fn native_unverified_reason_invalid_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let bad_meta = pb_timestamp(1_786_356_000, 1_000_000_000);
+    let payload = pb_step(
+        14,
+        3,
+        Some(&bad_meta),
+        Some((19, &pb_field_bytes(2, b"hi"))),
+    );
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 invalid timestamp",
+        "Could not fully verify 1 Antigravity native steps: 1 invalid timestamp",
+    );
+}
+
+#[test]
+fn native_unverified_reason_empty_running_step_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(21, 2, None, Some((28, b"")));
+    let error_details = pb_field_bytes(2, b"err");
+    db.execute(
+        "INSERT INTO steps VALUES (0, 21, 2, NULL, ?1, ?2, 0)",
+        (error_details, payload),
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 empty running step body",
+        "Could not fully verify 1 Antigravity native steps: 1 empty running step body",
+    );
+}
+
+#[test]
+fn native_unverified_reason_missing_step_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(14, 3, None, None);
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 missing step body",
+        "Could not fully verify 1 Antigravity native steps: 1 missing step body",
+    );
+}
+
+#[test]
+fn native_unverified_reason_unnamed_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let call = pb_field_bytes(3, b"{}");
+    let body = pb_field_bytes(7, &call);
+    let payload = pb_step(15, 3, None, Some((20, &body)));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 15, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 unnamed tool call",
+        "Could not fully verify 1 Antigravity native steps: 1 unnamed tool call",
+    );
+}
+
+#[test]
+fn native_unverified_reason_empty_running_step_has_export_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 21, 2, NULL, NULL, NULL, 0)",
+        [],
+    )
+    .unwrap();
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/reason-test/.system_generated/logs/transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":0,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","#,
+            r#""created_at":"2026-08-10T10:00:00Z","content":"ls output"}"#,
+            "\n"
+        ),
+    );
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 empty running step has export content",
+        "Could not fully verify 1 Antigravity native steps: 1 empty running step has export content",
+    );
+}
+
+#[test]
+fn native_unverified_reason_ambiguous_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let meta = pb_timestamp(1_786_356_000, 0);
+    let payload = pb_step(14, 3, Some(&meta), Some((19, &pb_field_bytes(2, b"hi"))));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    let logs_dir = ctx
+        .roots
+        .antigravity_data
+        .join("brain/reason-test/.system_generated/logs");
+    write(
+        &logs_dir.join("transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","#,
+            r#""created_at":"2026-08-10T10:00:00Z","content":"<USER_REQUEST>hi</USER_REQUEST><ADDITIONAL_METADATA>a</ADDITIONAL_METADATA>"}"#,
+            "\n"
+        ),
+    );
+    write(
+        &logs_dir.join("transcript.jsonl"),
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","#,
+            r#""created_at":"2026-08-10T10:00:00Z","content":"<USER_REQUEST>hi</USER_REQUEST><ADDITIONAL_METADATA>b</ADDITIONAL_METADATA>"}"#,
+            "\n"
+        ),
+    );
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 ambiguous export",
+        "Could not fully verify 1 Antigravity native steps: 1 ambiguous export",
+    );
+}
+
+#[test]
+fn native_unverified_reason_uncorroborated_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let meta = pb_timestamp(1_786_356_000, 500_000_001);
+    let payload = pb_step(14, 3, Some(&meta), Some((19, &pb_field_bytes(2, b"hi"))));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/reason-test/.system_generated/logs/transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","#,
+            r#""created_at":"2026-08-10T10:00:00.5Z","content":"<USER_REQUEST>hi</USER_REQUEST><ADDITIONAL_METADATA>a</ADDITIONAL_METADATA>"}"#,
+            "\n"
+        ),
+    );
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 uncorroborated export",
+        "Could not fully verify 1 Antigravity native steps: 1 uncorroborated export",
+    );
+}
+
+#[test]
+fn native_unverified_reason_unknown_step_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(14, 99, None, Some((19, &pb_field_bytes(2, b"hi"))));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 99, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 unknown step status",
+        "Could not fully verify 1 Antigravity native steps: 1 unknown step status",
+    );
+}
+
+#[test]
+fn native_unverified_reason_no_matching_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let payload = pb_step(5, 3, None, Some((10, b"")));
+    db.execute(
+        "INSERT INTO steps VALUES (0, 5, 3, NULL, NULL, ?1, 0)",
+        [payload],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "1 Antigravity native steps could not be fully verified: 1 no matching export",
+        "Could not fully verify 1 Antigravity native steps: 1 no matching export",
+    );
+}
+
+#[test]
+fn native_unknown_types_and_formats_bound_distinct_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let mut idx = 0_u64;
+    for kind in (500..510).chain(std::iter::once(500)) {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, 3, NULL, NULL, NULL, 0)",
+            (idx, kind),
+        )
+        .unwrap();
+        idx += 1;
+    }
+    for format in (1..11).chain(std::iter::once(1)) {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, 14, 3, NULL, NULL, NULL, ?2)",
+            (idx, format),
+        )
+        .unwrap();
+        idx += 1;
+    }
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "22 Antigravity native steps could not be fully verified: 11 unknown step format (1, 2, 3, 4, 5, 6, 7, 8, +2 more), 11 unknown step type (500, 501, 502, 503, 504, 505, 506, 507, +2 more)",
+        "Could not fully verify 22 Antigravity native steps: 11 unknown step format (1, 2, 3, 4, 5, 6, 7, 8, +2 more), 11 unknown step type (500, 501, 502, 503, 504, 505, 506, 507, +2 more)",
+    );
+}
+
+fn pb_text_step(kind: u64, status: u64, body_field: u32, text_field: u32, text: &str) -> Vec<u8> {
+    pb_step(
+        kind,
+        status,
+        None,
+        Some((body_field, &pb_field_bytes(text_field, text.as_bytes()))),
+    )
+}
+
+#[test]
+fn native_diagnostic_never_includes_session_text_from_failing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let sentinels = [
+        "SENTINEL_ROW_TEXT",
+        "SENTINEL_PROTO_TEXT",
+        "SENTINEL_MISMATCH_TEXT",
+        "SENTINEL_PROMPT_TEXT",
+        "SENTINEL_TYPE_TEXT",
+        "SENTINEL_FORMAT_TEXT",
+        "SENTINEL_TOOL_ARGS",
+        "SENTINEL_ERROR_TEXT",
+    ];
+    let mut bad_proto = sentinels[1].as_bytes().to_vec();
+    bad_proto.push(0xff);
+    let unnamed_call = pb_step(
+        15,
+        3,
+        None,
+        Some((
+            20,
+            &pb_field_bytes(7, &pb_field_bytes(3, sentinels[6].as_bytes())),
+        )),
+    );
+    let rows = [
+        (1_u64, 14_u64, None, bad_proto, 0_u64),
+        (2, 14, None, pb_text_step(15, 3, 20, 1, sentinels[2]), 0),
+        (3, 14, None, pb_text_step(14, 3, 19, 1, sentinels[3]), 0),
+        (4, 777, None, pb_text_step(777, 3, 19, 2, sentinels[4]), 0),
+        (5, 14, None, pb_text_step(14, 3, 19, 2, sentinels[5]), 7),
+        (
+            6,
+            15,
+            Some(pb_field_bytes(2, sentinels[7].as_bytes())),
+            unnamed_call,
+            0,
+        ),
+    ];
+    db.execute(
+        "INSERT INTO steps VALUES (0, ?1, 3, NULL, NULL, NULL, 0)",
+        [sentinels[0]],
+    )
+    .unwrap();
+    for (idx, kind, error, payload, format) in rows {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, 3, NULL, ?3, ?4, ?5)",
+            (idx, kind, error, payload, format),
+        )
+        .unwrap();
+    }
+    for (mode, expected_malformed, expected_unverified) in [
+        (
+            ctx.clone(),
+            "4 Antigravity native steps could not be decoded: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt",
+            "3 Antigravity native steps could not be fully verified: 1 unknown step format (7), 1 unknown step type (777), 1 unnamed tool call",
+        ),
+        (
+            ctx.with_indexing(),
+            "Could not decode 4 malformed Antigravity native steps: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt",
+            "Could not fully verify 3 Antigravity native steps: 1 unknown step format (7), 1 unknown step type (777), 1 unnamed tool call",
+        ),
+    ] {
+        let read = read_session(&mode, &key("reason-test")).unwrap();
+        assert!(!read.complete);
+        assert_eq!(read.diagnostics.len(), 2, "{:?}", read.diagnostics);
+        assert_eq!(read.diagnostics[0].code, "malformed_records");
+        assert_eq!(read.diagnostics[0].message, expected_malformed);
+        assert_eq!(read.diagnostics[1].code, "unsupported_transcript");
+        assert_eq!(read.diagnostics[1].message, expected_unverified);
+        for diagnostic in &read.diagnostics {
+            for sentinel in sentinels {
+                assert!(
+                    !diagnostic.message.contains(sentinel),
+                    "diagnostic leaked {sentinel}: {}",
+                    diagnostic.message
+                );
+            }
+        }
+    }
+}
