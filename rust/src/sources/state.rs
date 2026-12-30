@@ -1,6 +1,11 @@
 use crate::{Agent, Diagnostic, Result, Session, SessionKey};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Change-detection signature of a session's dependencies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +76,29 @@ pub struct KnownSource {
     pub fingerprint: Fingerprint,
 }
 
-/// Caller-provided knowledge that lets discovery skip work for unchanged sources.
+/// The parent and root that an Antigravity conversation's own database names.
+///
+/// [`DiscoveryLookup::save_links`] hands these out for storage in serialized form. They are facts
+/// about one state of the database and hold no exclusion verdict. Keep them in trusted storage:
+/// the fingerprint shows that the database is unchanged and cannot authenticate the links, and a
+/// record that lost its parent would show a conversation that the parent's exclusion hides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConversationLinks {
+    /// Discovery ignores links whose version is not its own.
+    pub version: u32,
+    pub key: SessionKey,
+    pub database: PathBuf,
+    /// Covers the database and its `-wal`, `-shm` and `-journal` files.
+    pub fingerprint: Fingerprint,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub parent: Option<SessionKey>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub root: Option<SessionKey>,
+}
+
+/// Caller-provided knowledge that lets discovery skip work for unchanged sources, and the
+/// receiver of what discovery learned for the next one.
 pub trait DiscoveryLookup {
     fn known(&self, source: &str) -> Option<KnownSource>;
     /// Return `true` to let discovery omit a snapshot when cached session data can be reused.
@@ -85,6 +112,21 @@ pub trait DiscoveryLookup {
     fn wants_content_verify(&self) -> bool {
         false
     }
+    /// Return the links stored for this Antigravity conversation database, unchanged. Only
+    /// Antigravity discovery with exclusions asks. It reads the database if the links do not fit.
+    fn known_links(&self, _database: &Path) -> Option<ConversationLinks> {
+        None
+    }
+    /// Return `true` to have discovery call `save_links`.
+    fn wants_links(&self) -> bool {
+        false
+    }
+    /// Receives the links of one Antigravity conversation database, to replace any stored for its
+    /// path. Called before a successful discovery with exclusions returns, once for each database
+    /// whose links `known_links` did not supply. Withheld are links that involve a hidden
+    /// conversation or one whose ancestry could not be checked, and links read within two seconds
+    /// of a write to the database.
+    fn save_links(&self, _links: ConversationLinks) {}
 }
 
 /// Device and inode of a transcript file.

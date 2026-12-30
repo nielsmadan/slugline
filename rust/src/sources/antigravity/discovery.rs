@@ -8,6 +8,7 @@ use super::{
     read_summary, session_id_from_path, snapshot_summaries, sqlite, unavailable,
     unsupported_transcript, valid_id, visible_lineage, whole_read, workspace_mapping_files,
 };
+use crate::{ExclusionMatches, sources::ConversationLinks};
 use metadata::{Workspaces, metadata_unavailable};
 use serde_json::json;
 use std::{
@@ -15,6 +16,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Component,
     sync::Mutex,
+    time::{Duration, SystemTime},
 };
 type Mappings = (Workspaces, Vec<Diagnostic>);
 
@@ -22,6 +24,7 @@ type Mappings = (Workspaces, Vec<Diagnostic>);
 struct NativeLineage {
     version: Fingerprint,
     links: Lineage,
+    settled: bool,
 }
 
 struct SharedMemo {
@@ -99,6 +102,18 @@ fn usable(path: &Path) -> bool {
         Ok(meta) => meta.is_file(),
         Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// A later write can keep the fingerprint of files this fresh where timestamps are coarse.
+fn settled(paths: &[PathBuf], read: SystemTime) -> bool {
+    paths.iter().all(
+        |path| match fs::symlink_metadata(path).and_then(|meta| meta.modified()) {
+            Ok(written) => read
+                .duration_since(written)
+                .is_ok_and(|age| age >= Duration::from_secs(2)),
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        },
+    )
 }
 
 fn changed() -> Error {
@@ -201,6 +216,8 @@ pub(super) struct Policy<'a> {
     hidden_ancestors: RefCell<BTreeMap<String, String>>,
     lineages: RefCell<BTreeMap<String, std::result::Result<Lineage, LineageError>>>,
     native: RefCell<BTreeMap<String, NativeLineage>>,
+    pub(super) lookup: Option<&'a dyn DiscoveryLookup>,
+    unsaved: RefCell<BTreeMap<String, NativeLineage>>,
     memo: &'a Mutex<Option<Memo>>,
     mappings: OnceCell<Arc<Mappings>>,
     mapping_issues: OnceCell<Vec<Diagnostic>>,
@@ -212,6 +229,7 @@ impl<'a> Policy<'a> {
         reader: &'a Antigravity,
         ctx: &'a DiscoveryContext,
         wanted: Option<&'a SessionKey>,
+        lookup: Option<&'a dyn DiscoveryLookup>,
     ) -> Result<Self> {
         if ctx.indexing && ctx.roots != reader.bound.roots {
             return Err(changed());
@@ -234,6 +252,8 @@ impl<'a> Policy<'a> {
             hidden_ancestors: RefCell::default(),
             lineages: RefCell::default(),
             native: RefCell::default(),
+            lookup,
+            unsaved: RefCell::default(),
             memo: &reader.memo,
             mappings: OnceCell::new(),
             mapping_issues: OnceCell::new(),
@@ -308,12 +328,14 @@ impl<'a> Policy<'a> {
             return Ok(indexed);
         }
         if keep.is_none()
-            && let Some(saved) = self.cached_lineage(id, &database)
+            && !self.guard.hides_any(&sqlite::dependencies(&database))
+            && let Some((read, supplied)) = self.unchanged_lineage(id, &database)
         {
-            let links = saved.links.clone();
-            self.native.borrow_mut().insert(id.to_owned(), saved);
+            let links = read.links.clone();
+            self.remember(id, read, supplied);
             return Ok(links.with_index(indexed.parent));
         }
+        let started = SystemTime::now();
         let (snapshot, version) = sqlite::guarded_snapshot(&database, self.staging, &self.guard)
             .map_err(|err| {
                 if sqlite::transient_change(&err) {
@@ -332,27 +354,79 @@ impl<'a> Policy<'a> {
         if let Some(keep) = keep {
             *keep = Some(snapshot);
         } else {
-            self.native.borrow_mut().insert(
-                id.to_owned(),
-                NativeLineage {
-                    version,
-                    links: lineage.clone(),
-                },
-            );
+            let read = NativeLineage {
+                version,
+                links: lineage.clone(),
+                settled: settled(&sqlite::dependencies(&database), started),
+            };
+            self.remember(id, read, false);
         }
         Ok(lineage.with_index(indexed.parent))
     }
 
-    fn cached_lineage(&self, id: &str, database: &Path) -> Option<NativeLineage> {
-        let saved = self
+    /// Returns the links of an unchanged database, and whether the lookup supplied them.
+    fn unchanged_lineage(&self, id: &str, database: &Path) -> Option<(NativeLineage, bool)> {
+        let known = self.lookup.and_then(|lookup| lookup.known_links(database));
+        let memo = self
             .memo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()?
-            .native
-            .get(id)
-            .cloned()?;
-        (fingerprint(&sqlite::dependencies(database)).ok()? == saved.version).then_some(saved)
+            .as_ref()
+            .and_then(|memo| memo.native.get(id).cloned());
+        if known.is_none() && memo.is_none() {
+            return None;
+        }
+        let current = fingerprint(&sqlite::dependencies(database)).ok()?;
+        let known = known.and_then(|links| Lineage::from_saved(id, database, &current, links));
+        if let Some(read) = memo.filter(|read| read.version == current) {
+            let supplied = known.is_some_and(|links| links == read.links);
+            return Some((read, supplied));
+        }
+        let read = NativeLineage {
+            version: current,
+            links: known?,
+            settled: true,
+        };
+        Some((read, true))
+    }
+
+    fn remember(&self, id: &str, read: NativeLineage, supplied: bool) {
+        if !supplied && read.settled && self.lookup.is_some_and(DiscoveryLookup::wants_links) {
+            self.unsaved
+                .borrow_mut()
+                .insert(id.to_owned(), read.clone());
+        }
+        self.native.borrow_mut().insert(id.to_owned(), read);
+    }
+
+    /// Ends a discovery with its matches and the links the lookup may save.
+    pub(super) fn into_results(self) -> (ExclusionMatches, Vec<ConversationLinks>) {
+        let matches = self.guard.met();
+        let unsaved = self.unsaved.take();
+        let involved = |id, links: &Lineage| [Some(id), links.parent.clone(), links.root.clone()];
+        let visible: BTreeSet<String> = unsaved
+            .iter()
+            .flat_map(|(id, read)| involved(id.clone(), &read.links))
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| !self.hidden(id) && matches!(self.lineage(id, None, None), Ok(Some(_))))
+            .collect();
+        self.remember_native();
+        let links = unsaved
+            .into_iter()
+            .filter(|(id, read)| {
+                involved(id.clone(), &read.links)
+                    .iter()
+                    .flatten()
+                    .all(|id| visible.contains(id))
+            })
+            .map(|(id, read)| {
+                let database = native_database(self.root, &id);
+                read.links.into_saved(id, database, read.version)
+            })
+            .collect();
+        (matches, links)
     }
 
     fn lineage(
@@ -951,7 +1025,7 @@ impl<'a> Policy<'a> {
         before: &ReadGuard,
         workspace: WorkspaceCheck<'_>,
     ) -> Result<Rechecked> {
-        let fresh = Self::new(self.reader, self.ctx, None)?;
+        let fresh = Self::new(self.reader, self.ctx, None, None)?;
         let mut deps = fresh.checked(raw)?;
         let checked_deps = fingerprint(&raw.dependencies)?;
         let shared = fresh.shared();
@@ -1354,7 +1428,6 @@ impl<'a> Policy<'a> {
         id: &str,
         shared: &[PathBuf],
         snapshot: Option<&Arc<PrivateSnapshot>>,
-        lookup: Option<&dyn DiscoveryLookup>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Option<Candidate>> {
         let mut deps = self.local(id);
@@ -1407,7 +1480,8 @@ impl<'a> Policy<'a> {
             raw.fingerprint = Self::mark(&raw, &deps)?;
         } else {
             raw.fingerprint = fingerprint(&raw.dependencies)?;
-            if !lookup
+            if !self
+                .lookup
                 .and_then(|l| l.known(&raw.source))
                 .is_some_and(|known| known.key == raw.key && known.fingerprint == raw.fingerprint)
             {
@@ -1443,7 +1517,7 @@ impl<'a> Policy<'a> {
         }))
     }
 
-    pub(super) fn discover(&mut self, lookup: Option<&dyn DiscoveryLookup>) -> Result<Discovery> {
+    pub(super) fn discover(&mut self) -> Result<Discovery> {
         let mut discovery = Discovery::default();
         let mut live = true;
         if let Some(key) = self.wanted {
@@ -1462,7 +1536,7 @@ impl<'a> Policy<'a> {
                     .push(unavailable(self.root, STORE_ENUMERATION));
             } else {
                 match check_regular_dir(self.root) {
-                    Ok(true) => self.live(lookup, &mut discovery, &mut chosen)?,
+                    Ok(true) => self.live(&mut discovery, &mut chosen)?,
                     Ok(false) => {}
                     Err(diag) => discovery.diagnostics.push(diag),
                 }
@@ -1471,13 +1545,7 @@ impl<'a> Policy<'a> {
         if let Some(archive) = self.archive
             && !self.guard.hides(archive)
         {
-            discover_archived(
-                self,
-                archive,
-                lookup,
-                &mut chosen,
-                &mut discovery.diagnostics,
-            )?;
+            discover_archived(self, archive, &mut chosen, &mut discovery.diagnostics)?;
         }
         discovery.sessions = chosen
             .into_values()
@@ -1531,7 +1599,6 @@ impl<'a> Policy<'a> {
 
     fn live(
         &mut self,
-        lookup: Option<&dyn DiscoveryLookup>,
         discovery: &mut Discovery,
         chosen: &mut BTreeMap<String, Candidate>,
     ) -> Result<()> {
@@ -1577,7 +1644,7 @@ impl<'a> Policy<'a> {
             if self.omit(id, snapshot, diagnostics)? {
                 continue;
             }
-            match self.candidate(id, &shared, snapshot, lookup, diagnostics) {
+            match self.candidate(id, &shared, snapshot, diagnostics) {
                 Ok(Some(candidate)) => {
                     chosen.insert(id.clone(), candidate);
                 }
@@ -1715,5 +1782,26 @@ impl<'a> Policy<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_settled_two_seconds_after_the_last_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("written");
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        fs::File::create(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        let paths = [path, dir.path().join("missing")];
+        let after = |millis| settled(&paths, written + Duration::from_millis(millis));
+        assert!(after(2000));
+        assert!(!after(1999));
+        assert!(!settled(&paths, written - Duration::from_secs(60)));
     }
 }
