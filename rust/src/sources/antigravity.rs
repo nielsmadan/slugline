@@ -924,7 +924,6 @@ impl Antigravity {
 fn discover_archived(
     policy: &Policy,
     archive: &Path,
-    lookup: Option<&dyn DiscoveryLookup>,
     chosen: &mut BTreeMap<String, Candidate>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<()> {
@@ -963,7 +962,8 @@ fn discover_archived(
             diagnostics.push(unavailable(&path, SESSION_METADATA));
             continue;
         };
-        let cached = lookup
+        let cached = policy
+            .lookup
             .and_then(|l| l.known(&source))
             .filter(|k| k.key.agent == Agent::Antigravity && k.key.id == id && k.fingerprint == fp);
         if cached.is_none() {
@@ -1023,12 +1023,15 @@ impl Source for Antigravity {
         lookup: Option<&dyn DiscoveryLookup>,
         key: Option<&SessionKey>,
     ) -> Result<Inventory> {
-        let mut policy = Policy::new(self, ctx, key)?;
-        let discovery = policy.discover(lookup)?;
-        Ok(Inventory {
-            discovery,
-            matches: policy.guard.met(),
-        })
+        let mut policy = Policy::new(self, ctx, key, lookup)?;
+        let discovery = policy.discover()?;
+        let (matches, links) = policy.into_results();
+        if let Some(lookup) = lookup {
+            for links in links {
+                lookup.save_links(links);
+            }
+        }
+        Ok(Inventory { discovery, matches })
     }
 
     fn parse(
@@ -1038,7 +1041,7 @@ impl Source for Antigravity {
         observer: Option<&mut dyn ParseObserver>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<ParsedSession> {
-        let policy = Policy::new(self, &self.bound, None)?;
+        let policy = Policy::new(self, &self.bound, None, None)?;
         let mut deps = policy.checked(raw)?;
         policy.check_options(options)?;
         if self.bound.indexing {
@@ -1075,7 +1078,7 @@ impl Source for Antigravity {
     }
 
     fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
-        let policy = Policy::new(self, &self.bound, None).ok()?;
+        let policy = Policy::new(self, &self.bound, None, None).ok()?;
         let mut deps = policy.checked(raw).ok()?;
         policy.check_lineage(raw, &mut deps, false).ok()?;
         if deps.lineage_failure.is_some() {
@@ -1092,7 +1095,7 @@ impl Source for Antigravity {
     }
 
     fn drifted(&self, raw: &RawSession) -> bool {
-        let Ok(policy) = Policy::new(self, &self.bound, None) else {
+        let Ok(policy) = Policy::new(self, &self.bound, None, None) else {
             return true;
         };
         let Ok(mut deps) = policy.checked(raw) else {
@@ -1130,7 +1133,7 @@ pub(crate) fn parse_file_from_offset(
         &standalone
     };
     let reader = Antigravity::new(ctx);
-    let policy = Policy::new(&reader, ctx, None)?;
+    let policy = Policy::new(&reader, ctx, None, None)?;
     let id = session_id_from_path(path);
     policy.check_options(options)?;
     if policy.skip_file(path) {
@@ -1176,6 +1179,7 @@ pub(crate) fn parse_file_from_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::ConversationLinks;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -1198,8 +1202,8 @@ mod tests {
             .unwrap();
         let staging = dir.path().join("staging");
         let reader = Antigravity::with_staging(&ctx, &staging);
-        let mut policy = Policy::new(&reader, &ctx, None).unwrap();
-        let first = policy.discover(None).unwrap();
+        let mut policy = Policy::new(&reader, &ctx, None, None).unwrap();
+        let first = policy.discover().unwrap();
         fs::create_dir(&staging).unwrap();
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
         let (_, diagnostic) = read_summary(&policy, &database, None, Some(&staging), "child");
@@ -1328,6 +1332,146 @@ mod tests {
         assert!(reader.discover(&ctx).is_err());
         assert!(sqlite::BEFORE_COPY.take().is_none());
         assert!(reader.discover(&ctx).unwrap().sessions.is_empty());
+    }
+
+    #[derive(Default)]
+    struct Links(std::cell::RefCell<Vec<ConversationLinks>>);
+
+    impl DiscoveryLookup for Links {
+        fn known(&self, _: &str) -> Option<crate::sources::KnownSource> {
+            None
+        }
+        fn known_links(&self, database: &Path) -> Option<ConversationLinks> {
+            let links = self.0.borrow();
+            links.iter().find(|l| l.database == database).cloned()
+        }
+        fn wants_links(&self) -> bool {
+            true
+        }
+        fn save_links(&self, links: ConversationLinks) {
+            self.0.borrow_mut().push(links);
+        }
+    }
+
+    impl Links {
+        fn ids(&self) -> Vec<String> {
+            let links = self.0.borrow();
+            links.iter().map(|links| links.key.id.clone()).collect()
+        }
+    }
+
+    fn settle(database: &Path) {
+        let file = fs::File::options().write(true).open(database).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+
+    fn unrelated_conversations(dir: &Path) -> DiscoveryContext {
+        let top = SessionKey {
+            agent: Agent::Antigravity,
+            id: "top".into(),
+        };
+        let ctx = DiscoveryContext::new(crate::resolve_roots(dir, &BTreeMap::new()).unwrap(), 0)
+            .with_exclusions(crate::Exclusions::new([top].into(), []).unwrap());
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        for id in ["before", "child"] {
+            let database = native_database(root, id);
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute_batch("CREATE TABLE steps(idx INTEGER);")
+                .unwrap();
+            settle(&database);
+        }
+        ctx
+    }
+
+    #[test]
+    fn stored_links_spare_the_copy_of_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = unrelated_conversations(dir.path());
+        let links = Links::default();
+        let discover = || Antigravity::new(&ctx).discover_with(&ctx, Some(&links));
+        discover().unwrap();
+        assert_eq!(links.ids(), ["before", "child"]);
+        sqlite::BEFORE_COPY.set(Some(Box::new(|| ())));
+        assert_eq!(discover().unwrap().sessions.len(), 2);
+        assert!(sqlite::BEFORE_COPY.take().is_some());
+    }
+
+    /// Discovers while the summaries gain `parent` as the parent of `child`.
+    fn discover_during_a_change(parent: &'static str, links: &Links) -> Result<Discovery> {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = unrelated_conversations(dir.path());
+        let index = ctx.roots.antigravity_data.join("conversation_summaries.db");
+        let index = rusqlite::Connection::open(index).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT);",
+            )
+            .unwrap();
+        sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+            sqlite::BEFORE_COPY.set(Some(Box::new(move || {
+                index
+                    .execute(
+                        "INSERT INTO conversation_summaries VALUES ('child', ?1)",
+                        [parent],
+                    )
+                    .unwrap();
+            })));
+        })));
+        let found = Antigravity::new(&ctx).discover_with(&ctx, Some(links));
+        assert!(sqlite::BEFORE_COPY.take().is_none());
+        found
+    }
+
+    #[test]
+    fn links_are_saved_after_a_harmless_change_during_discovery() {
+        let links = Links::default();
+        discover_during_a_change("free", &links).unwrap();
+        assert_eq!(links.ids(), ["before", "child"]);
+    }
+
+    #[test]
+    fn a_discovery_that_fails_saves_no_links() {
+        let links = Links::default();
+        assert!(discover_during_a_change("top", &links).is_err());
+        assert_eq!(links.ids(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_reader_remembers_a_root_it_read_to_check_what_may_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = unrelated_conversations(dir.path());
+        let root = &ctx.roots.antigravity_data;
+        for (id, links) in [
+            ("before", b"\x32\x03top" as &[u8]),
+            ("child", b"\x2a\x06before"),
+        ] {
+            let native = rusqlite::Connection::open(native_database(root, id)).unwrap();
+            native
+                .execute_batch("CREATE TABLE trajectory_metadata_blob(id TEXT, data BLOB);")
+                .unwrap();
+            native
+                .execute(
+                    "INSERT INTO trajectory_metadata_blob VALUES('main', ?1)",
+                    [links],
+                )
+                .unwrap();
+            drop(native);
+            settle(&native_database(root, id));
+        }
+        let reader = Antigravity::new(&ctx);
+        let links = Links::default();
+        let child = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let look_up = || reader.inventory(&ctx, Some(&links), Some(&child)).unwrap();
+        assert_eq!(look_up().discovery.sessions.len(), 1);
+        assert_eq!(links.ids(), [] as [&str; 0]);
+        sqlite::BEFORE_COPY.set(Some(Box::new(|| ())));
+        look_up();
+        assert!(sqlite::BEFORE_COPY.take().is_some());
     }
 
     #[test]
@@ -1544,7 +1688,7 @@ mod tests {
         let reader = Antigravity::new(&ctx);
         let found = reader.discover(&ctx).unwrap();
         let raw = &found.sessions[0];
-        let policy = Policy::new(&reader, &ctx, None).unwrap();
+        let policy = Policy::new(&reader, &ctx, None, None).unwrap();
         let deps = policy.checked(raw).unwrap();
         symlink(private, root.join("conversations/child.db-wal")).unwrap();
         let result = reader.parse_impl(

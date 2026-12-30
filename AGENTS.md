@@ -46,6 +46,8 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 
 - **Indexer hooks without library state** include `Source::discover_with` and `Source::inventory`,
   both with an optional `&dyn DiscoveryLookup`. `inventory` returns structured omission matches.
+  `DiscoveryLookup` also carries Antigravity parent links between processes: facts about one database
+  state, never an exclusion verdict. Links that involve a hidden session are never handed out.
   `Source::content_hashes` batches SQLite row hashing. See the [Rust guide](rust/README.md).
 - `Source::parse` accepts an optional `&mut dyn ParseObserver` and a `ResumeGuard` in `ParseOptions`.
   Verify prefixes and hash consumed bytes on the same open handle. `AppendObserver` checkpoints
@@ -59,7 +61,7 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 - **Dependency discipline:** Keep `rust/Cargo.toml` free of CLI/search dependencies (`clap`, `regex`,
   `toml`). OpenCode placeholder titles use a hand-rolled ASCII-digit matcher instead of `regex`.
 - **Stability and thread safety:** `Source: Send + Sync`. `Agent`, `Kind`, `EntryOrigin`, `Error`,
-  and `DiscoveryContext` are `#[non_exhaustive]`; unknown `EntryOrigin` values deserialize to
+  `DiscoveryContext` and `ConversationLinks` are `#[non_exhaustive]`; unknown `EntryOrigin` values deserialize to
   `EntryOrigin::Unknown`. `SessionLookup` derives `Debug` and `Clone` only (it holds
   `Option<Arc<PrivateSnapshot>>`).
 - **Python binding boundary:** `python/native/` wraps `rust/` via PyO3 (`abi3-py311`), keeping

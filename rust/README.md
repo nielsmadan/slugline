@@ -150,14 +150,70 @@ Sessions can share a snapshot. Keep the directory until the last handle is dropp
 
 Antigravity discovery without exclusions resolves native parents during parsing. With exclusions,
 it can snapshot each unlisted conversation database during discovery to check ancestry. Reuse the
-same reader for repeated searches. It retains the links from the last full inventory while each
-database and its sidecars have the same fingerprint. Each search reapplies the index and exclusions.
+same reader for repeated searches. It retains the links it read while each database and its sidecars
+have the same fingerprint. Each search reapplies the index and exclusions.
 
 Pass a `DiscoveryLookup` to `inventory` or `discover_with` to supply a `KnownSource` by source
 name. Keep its key, dependency paths and fingerprint together. Devin and OpenCode can skip
 attaching a snapshot when `reuse_snapshot` accepts a candidate. Request batch verification with
 `wants_content_verify` and compare the cached hash in `verify_content`. `Source::content_hashes`
 returns hashes keyed by source.
+
+Three more methods of `DiscoveryLookup` carry Antigravity's links into another process, so that it
+does not copy and open unchanged conversation databases again. They are used only with exclusions:
+
+- `wants_links` returns `true` to have `save_links` called.
+- `save_links` receives one `ConversationLinks` for each database for which `known_links` gave no
+  value that fits, before a successful discovery returns. Serialize it in a self-describing format
+  such as JSON and replace any value stored for its `database` path. Ancestors that yield no session
+  get a call too. Each value holds only what that database says itself, without parents from the
+  shared summaries.
+- `known_links` returns the stored value for a path. Return `None` if it does not deserialize.
+  Discovery uses it while the version, key, path and fingerprint match, and reads the database
+  otherwise.
+
+```rust
+use slugline::sources::{ConversationLinks, DiscoveryLookup, KnownSource};
+use std::{cell::RefCell, collections::BTreeMap, path::{Path, PathBuf}};
+
+struct Cache {
+    links: BTreeMap<PathBuf, ConversationLinks>,
+    new: RefCell<Vec<ConversationLinks>>,
+}
+
+impl DiscoveryLookup for Cache {
+    fn known(&self, _source: &str) -> Option<KnownSource> {
+        None
+    }
+    fn known_links(&self, database: &Path) -> Option<ConversationLinks> {
+        self.links.get(database).cloned()
+    }
+    fn wants_links(&self) -> bool {
+        true
+    }
+    fn save_links(&self, links: ConversationLinks) {
+        self.new.borrow_mut().push(links);
+    }
+}
+```
+
+Discovery calls `save_links` at most once per database, and can ask `known_links` for the same
+database again. Load the stored links before the discovery and write the new ones together after it.
+
+Links hold no exclusion verdict. Each discovery applies the current list to the whole chain, so a
+newly listed ancestor hides descendants whose links are stored. Keep links in trusted storage: the
+fingerprint covers the database, and cannot show that a stored parent was lost or altered.
+
+`save_links` never receives links that involve a hidden conversation, whether it is listed itself or
+descends from a listed one. Each new reader therefore reads descendants of a listed conversation
+again, unless their links were stored before it was listed. Excluding only the path of an archived
+copy does not hide the ID: list the ID as well. Links are also withheld when an ancestor could not
+be read, and when the database was written less than two seconds before the read. A missing call
+says nothing about a stored value.
+
+Stored links name sessions. They stay correct when the list grows, but if your storage must not
+keep excluded data, delete those that name an excluded session or belong to one of its descendants.
+Delete links whose database is gone.
 
 Reuse complete results with their diagnostics only when the reader version, policy, source and
 fingerprint still match. Build an `ExclusionMatcher` with the roots and working directory using
