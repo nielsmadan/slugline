@@ -3087,3 +3087,319 @@ fn native_diagnostic_never_includes_session_text_from_failing_rows() {
         }
     }
 }
+
+const CLEARED_AT: u64 = 1_786_356_000;
+
+fn cleared_step(db: &Connection, idx: u64, kind: u64, body: Option<(u32, &[u8])>) {
+    db.execute(
+        "INSERT INTO steps VALUES (?1, ?2, 5, NULL, NULL, ?3, 0)",
+        (
+            idx,
+            kind,
+            pb_step(kind, 5, Some(&pb_timestamp(CLEARED_AT, 0)), body),
+        ),
+    )
+    .unwrap();
+}
+
+fn prompt_items(parts: &[&str]) -> Vec<u8> {
+    let items = parts
+        .iter()
+        .map(|part| pb_field_bytes(3, &pb_field_bytes(1, part.as_bytes())))
+        .collect::<Vec<_>>();
+    pb_concat(&items)
+}
+
+fn export_step(ctx: &DiscoveryContext, line: &str) {
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/reason-test/.system_generated/logs/transcript_full.jsonl"),
+        &format!("{line}\n"),
+    );
+}
+
+fn planner_export(status: &str, extra: &str) -> String {
+    format!(
+        r#"{{"step_index":0,"type":"PLANNER_RESPONSE","source":"MODEL","status":"{status}","created_at":"2026-08-10T10:00:00Z","content":"full answer"{extra}}}"#
+    )
+}
+
+fn native_texts(ctx: &DiscoveryContext) -> (bool, Vec<String>) {
+    let read = read_session(ctx, &key("reason-test")).unwrap();
+    let entries = read.transcript.unwrap().entries;
+    (
+        read.complete,
+        entries.into_iter().map(|entry| entry.text).collect(),
+    )
+}
+
+const CLEARED: &str =
+    "1 Antigravity native steps could not be fully verified: 1 content cleared by Antigravity";
+const CLEARED_INDEXED: &str =
+    "Could not fully verify 1 Antigravity native steps: 1 content cleared by Antigravity";
+
+#[test]
+fn native_cleared_step_without_a_body_is_not_reported_as_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    cleared_step(&db, 0, 132, None);
+    assert_native_diagnostic(&ctx, "unsupported_transcript", CLEARED, CLEARED_INDEXED);
+}
+
+#[test]
+fn native_cleared_prompt_is_read_from_its_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    cleared_step(&db, 0, 14, Some((19, &prompt_items(&["first ", "second"]))));
+    assert_native_diagnostic(&ctx, "unsupported_transcript", CLEARED, CLEARED_INDEXED);
+    assert_eq!(native_texts(&ctx), (false, vec!["first second".into()]));
+}
+
+#[test]
+fn native_finished_prompt_is_read_from_text_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_step(14, 3, None, Some((19, &prompt_items(&["hello"]))))],
+    )
+    .unwrap();
+    assert_eq!(native_texts(&ctx), (true, vec!["hello".into()]));
+}
+
+#[test]
+fn native_finished_prompt_with_a_reference_item_stays_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let reference = pb_field_bytes(3, &pb_field_bytes(2, b"reference"));
+    let body = pb_concat(&[prompt_items(&["see "]), reference]);
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_step(14, 3, None, Some((19, &body)))],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 missing user prompt (status 3, body fields 3)",
+        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt (status 3, body fields 3)",
+    );
+}
+
+#[test]
+fn native_cleared_step_is_restored_from_a_finished_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    cleared_step(&db, 0, 15, None);
+    export_step(&ctx, &planner_export("DONE", ""));
+    assert_eq!(native_texts(&ctx), (true, vec!["full answer".into()]));
+}
+
+#[test]
+fn native_cleared_prompt_takes_its_context_from_the_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    cleared_step(&db, 0, 14, Some((19, &prompt_items(&["hi"]))));
+    export_step(
+        &ctx,
+        r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-08-10T10:00:00Z","content":"<USER_REQUEST>hi</USER_REQUEST><ADDITIONAL_METADATA>a</ADDITIONAL_METADATA>"}"#,
+    );
+    assert_eq!(native_texts(&ctx), (true, vec!["hi".into(), "a".into()]));
+}
+
+fn assert_cleared(name: &str, ctx: &DiscoveryContext, texts: &[&str]) {
+    for (mode, message) in [
+        (ctx.clone(), CLEARED),
+        (ctx.clone().with_indexing(), CLEARED_INDEXED),
+    ] {
+        let read = read_session(&mode, &key("reason-test")).unwrap();
+        assert!(!read.complete, "{name}");
+        assert_eq!(read.diagnostics.len(), 1, "{name}: {:?}", read.diagnostics);
+        assert_eq!(read.diagnostics[0].message, message, "{name}");
+        assert_eq!(native_texts(&mode).1, texts, "{name}");
+    }
+}
+
+#[test]
+fn native_cleared_step_keeps_the_warning_when_the_export_cannot_restore_it() {
+    let text = pb_field_bytes(1, b"other answer");
+    let thinking = pb_field_bytes(3, b"other thought");
+    let call = |name: &[u8], args: &[u8]| {
+        pb_field_bytes(
+            7,
+            &pb_concat(&[pb_field_bytes(2, name), pb_field_bytes(3, args)]),
+        )
+    };
+    let calls = r#","tool_calls":[{"name":"read","args":{"path":"export"}}]"#;
+    let done = planner_export("DONE", "");
+    for (name, body, export, texts) in [
+        (
+            "running",
+            None,
+            planner_export("RUNNING", ""),
+            vec!["full answer"],
+        ),
+        (
+            "cleared",
+            None,
+            planner_export("CLEARED", ""),
+            vec!["full answer"],
+        ),
+        (
+            "clipped",
+            None,
+            planner_export("DONE", r#","truncated_fields":["content"]"#),
+            vec![],
+        ),
+        ("other text", Some(text), done.clone(), vec!["other answer"]),
+        (
+            "other reasoning",
+            Some(thinking),
+            planner_export("DONE", r#","thinking":"a thought""#),
+            vec!["other thought"],
+        ),
+        (
+            "other call name",
+            Some(call(b"write", b"")),
+            planner_export("DONE", calls),
+            vec!["write\n"],
+        ),
+        (
+            "other call arguments",
+            Some(call(b"read", br#"{"path":"native"}"#)),
+            planner_export("DONE", calls),
+            vec!["read\n{\"path\": \"native\"}"],
+        ),
+        (
+            "other time",
+            None,
+            done.replace("10:00:00Z", "10:00:01Z"),
+            vec![],
+        ),
+        ("empty done", None, done.replace("full answer", ""), vec![]),
+        (
+            "empty error",
+            None,
+            planner_export("ERROR", "").replace("full answer", ""),
+            vec!["ERROR"],
+        ),
+        (
+            "two versions",
+            None,
+            format!("{done}\n{}", done.replace("full", "second")),
+            vec![],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, db) = open_empty_native(dir.path());
+        cleared_step(&db, 0, 15, body.as_deref().map(|body| (20, body)));
+        export_step(&ctx, &export);
+        assert_cleared(name, &ctx, &texts);
+    }
+}
+
+#[test]
+fn native_cleared_step_needs_a_second_log_when_only_the_native_time_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 15, 5, NULL, NULL, ?1, 0)",
+        [pb_step(15, 5, Some(&pb_timestamp(CLEARED_AT, 500)), None)],
+    )
+    .unwrap();
+    export_step(&ctx, &planner_export("DONE", ""));
+    assert_cleared("one log", &ctx, &[]);
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/reason-test/.system_generated/logs/transcript.jsonl"),
+        &format!("{}\n", planner_export("DONE", "")),
+    );
+    assert_eq!(native_texts(&ctx), (true, vec!["full answer".into()]));
+}
+
+#[test]
+fn native_cleared_step_emits_its_remaining_error_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 132, 5, NULL, ?1, ?2, 0)",
+        (
+            pb_field_bytes(2, b"native detail"),
+            pb_step(132, 5, Some(&pb_timestamp(CLEARED_AT, 0)), None),
+        ),
+    )
+    .unwrap();
+    assert_cleared("no export", &ctx, &["native detail"]);
+    let export = r#"{"step_index":0,"type":"GENERIC","source":"MODEL","status":"ERROR","created_at":"2026-08-10T10:00:00Z","content":"output","error":"other detail"}"#;
+    export_step(&ctx, export);
+    assert_cleared("other error", &ctx, &["native detail"]);
+    export_step(&ctx, &export.replace("other detail", "native detail"));
+    assert_eq!(
+        native_texts(&ctx),
+        (true, vec!["output\nnative detail".into()])
+    );
+}
+
+#[test]
+fn native_cleared_prompt_with_a_reference_item_stays_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let reference = pb_field_bytes(3, &pb_field_bytes(2, b"reference"));
+    let body = pb_concat(&[prompt_items(&["see"]), reference]);
+    cleared_step(&db, 0, 14, Some((19, &body)));
+    export_step(
+        &ctx,
+        r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-08-10T10:00:00Z","content":"<USER_REQUEST>see</USER_REQUEST><ADDITIONAL_METADATA>a</ADDITIONAL_METADATA>"}"#,
+    );
+    assert_cleared("reference", &ctx, &["see", "a"]);
+}
+
+#[test]
+fn transcript_warning_counts_malformed_records_by_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_text_step(14, 3, 19, 2, "hi")],
+    )
+    .unwrap();
+    let lines = [
+        r#"{"type":"USER_INPUT","content":"SENTINEL"}"#,
+        r#"{"step_index":1,"type":"","content":"SENTINEL"}"#,
+        r#"{"step_index":2,"type":"GENERIC","content":["SENTINEL"]}"#,
+        r#"{"step_index":3,"type":"GENERIC","content":["SENTINEL"]}"#,
+        r#"{"step_index":4,"type":"GENERIC","created_at":"SENTINEL"}"#,
+        r#"{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"","args":"SENTINEL"}]}"#,
+        r#"{"step_index":6,"type":"GENERIC","tool_calls":[{"name":"x"}],"truncated_fields":"SENTINEL"}"#,
+        "SENTINEL",
+    ];
+    export_step(&ctx, &lines.join("\n"));
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "Antigravity transcript contains 8 malformed records: 2 invalid content, 1 invalid field, 1 invalid step index, 1 invalid step type, 1 invalid timestamp, 1 invalid tool calls, 1 not a JSON object",
+        "Antigravity transcript contains 8 malformed records: 2 invalid content, 1 invalid field, 1 invalid step index, 1 invalid step type, 1 invalid timestamp, 1 invalid tool calls, 1 not a JSON object",
+    );
+}
+
+#[test]
+fn transcript_warning_names_an_incomplete_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, db) = open_empty_native(dir.path());
+    ctx.now_ms = i64::MAX;
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_text_step(14, 3, 19, 2, "hi")],
+    )
+    .unwrap();
+    write(
+        &ctx.roots
+            .antigravity_data
+            .join("brain/reason-test/.system_generated/logs/transcript_full.jsonl"),
+        r#"{"step_index":0"#,
+    );
+    let message = "Antigravity transcript contains 1 malformed records: 1 incomplete last line";
+    assert_native_diagnostic(&ctx, "malformed_records", message, message);
+}

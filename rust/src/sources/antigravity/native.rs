@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 const MAX_REPORTED_VALUES: usize = 8;
+const CLEARED_STATUS: u64 = 5;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PromptlessStep {
@@ -70,6 +71,7 @@ enum UnverifiedReason {
     AmbiguousExport,
     UncorroboratedExport,
     UnknownStepStatus(u64),
+    ClearedContent,
     NoMatchingExport,
 }
 
@@ -203,6 +205,7 @@ struct Decoded {
     witness: Vec<String>,
     complete: bool,
     empty_running: bool,
+    unread_items: usize,
     malformed_tool_metadata: bool,
 }
 
@@ -246,6 +249,29 @@ fn planner(body: &Message<'_>, mut step: Step) -> DecodeResult<Step> {
             .collect::<DecodeResult<Vec<_>>>()?,
     );
     Ok(step)
+}
+
+fn prompt(row: &NativeRow<'_>, body: &Message<'_>) -> DecodeResult<(Option<String>, usize)> {
+    if let Some(prompt) = body.text(2)? {
+        return Ok((Some(prompt.to_owned()), 0));
+    }
+    let items = body.messages(3)?;
+    let unread = items
+        .iter()
+        .filter(|item| item.has_other_fields(&[1]))
+        .count();
+    let texts = items
+        .iter()
+        .map(|item| item.text(1))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let text = texts.into_iter().flatten().collect::<String>();
+    if row.status == CLEARED_STATUS {
+        return Ok(((!text.is_empty()).then_some(text), unread));
+    }
+    if text.is_empty() || unread > 0 {
+        return Err(missing_user_prompt(row, body));
+    }
+    Ok((Some(text), 0))
 }
 
 fn error_text(message: &Message<'_>) -> DecodeResult<Option<String>> {
@@ -362,6 +388,7 @@ impl Decoded {
             witness: Vec::new(),
             complete: true,
             empty_running: true,
+            unread_items: 0,
             malformed_tool_metadata,
         }
     }
@@ -410,17 +437,16 @@ impl Decoded {
                 return Ok(Self::empty_running(step, malformed_tool_metadata));
             }
             Some(body) => body,
+            None if row.status == CLEARED_STATUS => Message::parse(&[])?,
             None => {
                 return Err(missing_step_body(row, &payload));
             }
         };
         let mut complete = status(row.status).is_some();
+        let mut unread_items = 0;
         let witness = match spec.name {
             USER_INPUT => {
-                let prompt = body
-                    .text(2)?
-                    .ok_or_else(|| missing_user_prompt(row, &body))?;
-                step.content = Some(prompt.to_owned());
+                (step.content, unread_items) = prompt(row, &body)?;
                 step.native_request = Some(UserMatch::Bare);
                 Vec::new()
             }
@@ -443,7 +469,7 @@ impl Decoded {
         if !matches!(spec.name, PLANNER_RESPONSE | USER_INPUT) {
             step.content = joined(&witness);
         }
-        if matches!(step.status.as_str(), ERROR | CANCELED) {
+        if row.status == CLEARED_STATUS || matches!(step.status.as_str(), ERROR | CANCELED) {
             let error = row
                 .error
                 .map(Message::parse)
@@ -458,17 +484,13 @@ impl Decoded {
             witness,
             complete,
             empty_running: false,
+            unread_items,
             malformed_tool_metadata,
         })
     }
 
     fn matches_content(&self, candidate: &Step) -> bool {
-        if self.step.error.as_ref().is_some_and(|native| {
-            candidate
-                .error
-                .as_ref()
-                .is_some_and(|export| native != export)
-        }) {
+        if self.error_conflicts(candidate) {
             return false;
         }
         match self.step.kind.as_str() {
@@ -489,11 +511,77 @@ impl Decoded {
         }
     }
 
+    fn error_conflicts(&self, candidate: &Step) -> bool {
+        matches!((&self.step.error, &candidate.error), (Some(native), Some(export)) if native != export)
+    }
+
+    fn agrees_with_remains(&self, candidate: &Step) -> bool {
+        let text = self.step.text();
+        let calls = self.step.calls();
+        !self.error_conflicts(candidate)
+            && (text.is_empty()
+                || if self.step.kind == USER_INPUT {
+                    candidate.user_match(text).is_some()
+                } else {
+                    contains_text(candidate.text(), text)
+                })
+            && contains_text(candidate.reasoning(), self.step.reasoning())
+            && (calls.is_empty()
+                || calls.len() == candidate.calls().len()
+                    && calls.iter().zip(candidate.calls()).all(|(native, export)| {
+                        native.name == export.name
+                            && (native.args.is_null()
+                                || native.args == ""
+                                || native.args == export.args)
+                    }))
+    }
+
+    fn with_export(self, export: Step) -> Step {
+        let native_request = (self.step.kind == USER_INPUT && !self.step.text().is_empty())
+            .then(|| export.user_match(self.step.text()))
+            .flatten();
+        if matches!(native_request, Some(UserMatch::Bare)) {
+            return Step {
+                error: self.step.error.or(export.error),
+                ..self.step
+            };
+        }
+        Step {
+            native_request,
+            mixed_tool: export.mixed_tool,
+            ..enrich(export, &self.step)
+        }
+    }
+
+    fn restore(self, logs: &mut Logs) -> Result<(Step, Option<UnverifiedReason>)> {
+        for finished in [true, false] {
+            let selection = select_export(logs, &self.step, |candidate| {
+                (if finished {
+                    finished_with_text(candidate)
+                } else {
+                    candidate.has_content()
+                }) && self.agrees_with_remains(candidate)
+            })?;
+            if let Some(export) = selection
+                .step
+                .filter(|_| selection.corroborated && !selection.ambiguous)
+            {
+                let restored = finished && self.unread_items == 0;
+                let reason = (!restored).then_some(UnverifiedReason::ClearedContent);
+                return Ok((self.with_export(export), reason));
+            }
+        }
+        Ok((self.step, Some(UnverifiedReason::ClearedContent)))
+    }
+
     fn reconcile(
         mut self,
         status: u64,
         logs: &mut Logs,
     ) -> Result<(Step, Option<UnverifiedReason>)> {
+        if status == CLEARED_STATUS {
+            return self.restore(logs);
+        }
         if self.empty_running {
             let mut has_export_content = false;
             logs.visit_candidates(self.step.index, &mut |candidate, _| {
@@ -558,6 +646,18 @@ impl Decoded {
         };
         Ok((self.step, Some(reason)))
     }
+}
+
+fn finished_with_text(step: &Step) -> bool {
+    matches!(step.status.as_str(), DONE | ERROR | CANCELED)
+        && (!step.calls().is_empty()
+            || [
+                step.text(),
+                step.reasoning(),
+                step.error.as_deref().unwrap_or_default(),
+            ]
+            .iter()
+            .any(|text| !text.trim().is_empty()))
 }
 
 fn contains_text(content: &str, witness: &str) -> bool {
@@ -740,6 +840,7 @@ pub(super) struct UnverifiedBreakdown {
     uncorroborated_export: u64,
     unknown_step_status: u64,
     unknown_step_statuses: BTreeSet<u64>,
+    cleared_content: u64,
     no_matching_export: u64,
 }
 
@@ -771,6 +872,7 @@ impl UnverifiedBreakdown {
                 self.unknown_step_status += 1;
                 self.unknown_step_statuses.insert(status);
             }
+            UnverifiedReason::ClearedContent => self.cleared_content += 1,
             UnverifiedReason::NoMatchingExport => self.no_matching_export += 1,
         }
     }
@@ -787,6 +889,7 @@ impl UnverifiedBreakdown {
             + self.ambiguous_export
             + self.uncorroborated_export
             + self.unknown_step_status
+            + self.cleared_content
             + self.no_matching_export
     }
 
@@ -828,6 +931,7 @@ impl UnverifiedBreakdown {
                 (self.ambiguous_export, "ambiguous export"),
                 (self.uncorroborated_export, "uncorroborated export"),
                 (self.unknown_step_status, unknown_step_status.as_str()),
+                (self.cleared_content, "content cleared by Antigravity"),
                 (self.no_matching_export, "no matching export"),
             ]
             .into_iter()
