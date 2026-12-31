@@ -1,4 +1,5 @@
 use crate::Error;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Malformed;
@@ -117,6 +118,13 @@ impl<'a> Message<'a> {
     pub(super) fn texts(&self, number: u32) -> Result<Vec<&'a str>> {
         self.bytes(number)
             .map(|value| std::str::from_utf8(value?).map_err(|_| Malformed))
+            .collect()
+    }
+
+    pub(super) fn field_numbers(&self) -> BTreeSet<u64> {
+        self.fields
+            .iter()
+            .map(|(number, _)| u64::from(*number))
             .collect()
     }
 

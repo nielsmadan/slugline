@@ -11,35 +11,68 @@ use super::{
 use crate::{Result, sources::sqlite};
 use rusqlite::{Connection, Row, types::ValueRef};
 use serde_json::Value;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 const MAX_REPORTED_VALUES: usize = 8;
 
-#[derive(Clone, Copy)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PromptlessStep {
+    status: u64,
+    body_fields: BTreeSet<u64>,
+}
+
+impl fmt::Display for PromptlessStep {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "status {}, body fields {}",
+            self.status,
+            format_values(&self.body_fields, ", ")
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct BodilessStep {
+    kind: u64,
+    status: u64,
+    payload_fields: BTreeSet<u64>,
+}
+
+impl fmt::Display for BodilessStep {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "type {}, status {}, payload fields {}",
+            self.kind,
+            self.status,
+            format_values(&self.payload_fields, ", ")
+        )
+    }
+}
+
 enum MalformedReason {
     InvalidRow,
     InvalidProtobuf,
     PayloadHeaderMismatch,
-    MissingUserPrompt,
+    MissingUserPrompt(PromptlessStep),
 }
 
-#[derive(Clone, Copy)]
 enum UnverifiedReason {
     UnknownStepFormat(u64),
     UnknownStepType(u64),
     MissingPayload,
     InvalidTimestamp,
     EmptyRunningStepBody,
-    MissingStepBody,
+    MissingStepBody(BodilessStep),
     UnnamedToolCall,
     EmptyRunningStepHasExportContent,
     AmbiguousExport,
     UncorroboratedExport,
-    UnknownStepStatus,
+    UnknownStepStatus(u64),
     NoMatchingExport,
 }
 
-#[derive(Clone, Copy)]
 enum DecodeError {
     Malformed(MalformedReason),
     Unsupported(UnverifiedReason),
@@ -307,6 +340,21 @@ fn system_text(name: &str, body: &Message<'_>) -> DecodeResult<Option<Vec<String
     }))
 }
 
+fn missing_step_body(row: &NativeRow<'_>, payload: &Message<'_>) -> DecodeError {
+    DecodeError::Unsupported(UnverifiedReason::MissingStepBody(BodilessStep {
+        kind: row.kind,
+        status: row.status,
+        payload_fields: payload.field_numbers(),
+    }))
+}
+
+fn missing_user_prompt(row: &NativeRow<'_>, body: &Message<'_>) -> DecodeError {
+    DecodeError::Malformed(MalformedReason::MissingUserPrompt(PromptlessStep {
+        status: row.status,
+        body_fields: body.field_numbers(),
+    }))
+}
+
 impl Decoded {
     const fn empty_running(step: Step, malformed_tool_metadata: bool) -> Self {
         Self {
@@ -363,7 +411,7 @@ impl Decoded {
             }
             Some(body) => body,
             None => {
-                return Err(DecodeError::Unsupported(UnverifiedReason::MissingStepBody));
+                return Err(missing_step_body(row, &payload));
             }
         };
         let mut complete = status(row.status).is_some();
@@ -371,7 +419,7 @@ impl Decoded {
             USER_INPUT => {
                 let prompt = body
                     .text(2)?
-                    .ok_or(DecodeError::Malformed(MalformedReason::MissingUserPrompt))?;
+                    .ok_or_else(|| missing_user_prompt(row, &body))?;
                 step.content = Some(prompt.to_owned());
                 step.native_request = Some(UserMatch::Bare);
                 Vec::new()
@@ -441,7 +489,11 @@ impl Decoded {
         }
     }
 
-    fn reconcile(mut self, logs: &mut Logs) -> Result<(Step, Option<UnverifiedReason>)> {
+    fn reconcile(
+        mut self,
+        status: u64,
+        logs: &mut Logs,
+    ) -> Result<(Step, Option<UnverifiedReason>)> {
         if self.empty_running {
             let mut has_export_content = false;
             logs.visit_candidates(self.step.index, &mut |candidate, _| {
@@ -467,7 +519,7 @@ impl Decoded {
         }
         let Some(export) = selection.step else {
             let reason = (!self.complete).then_some(if self.step.status.is_empty() {
-                UnverifiedReason::UnknownStepStatus
+                UnverifiedReason::UnknownStepStatus(status)
             } else {
                 UnverifiedReason::NoMatchingExport
             });
@@ -478,7 +530,7 @@ impl Decoded {
             if !matches!(matched, Some(UserMatch::Wrapped(_))) {
                 return Ok((
                     self.step,
-                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus),
+                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus(status)),
                 ));
             }
             if selection.corroborated {
@@ -486,11 +538,11 @@ impl Decoded {
                 self.step.content = export.content;
                 return Ok((
                     self.step,
-                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus),
+                    (!self.complete).then_some(UnverifiedReason::UnknownStepStatus(status)),
                 ));
             }
             let reason = if self.step.status.is_empty() {
-                UnverifiedReason::UnknownStepStatus
+                UnverifiedReason::UnknownStepStatus(status)
             } else {
                 UnverifiedReason::UncorroboratedExport
             };
@@ -500,7 +552,7 @@ impl Decoded {
             return Ok((enrich(export, &self.step), None));
         }
         let reason = if self.step.status.is_empty() {
-            UnverifiedReason::UnknownStepStatus
+            UnverifiedReason::UnknownStepStatus(status)
         } else {
             UnverifiedReason::UncorroboratedExport
         };
@@ -606,18 +658,21 @@ fn enrich(export: Step, native: &Step) -> Step {
     }
 }
 
-fn format_values(values: &BTreeSet<u64>) -> String {
+fn format_values<T: fmt::Display>(values: &BTreeSet<T>, separator: &str) -> String {
+    if values.is_empty() {
+        return "none".into();
+    }
     let mut parts = values
         .iter()
         .take(MAX_REPORTED_VALUES)
-        .map(u64::to_string)
+        .map(T::to_string)
         .collect::<Vec<_>>();
     if let Some(extra) = values.len().checked_sub(MAX_REPORTED_VALUES)
         && extra > 0
     {
         parts.push(format!("+{extra} more"));
     }
-    parts.join(", ")
+    parts.join(separator)
 }
 
 #[derive(Default)]
@@ -626,15 +681,19 @@ pub(super) struct MalformedBreakdown {
     invalid_protobuf: u64,
     payload_header_mismatch: u64,
     missing_user_prompt: u64,
+    promptless_steps: BTreeSet<PromptlessStep>,
 }
 
 impl MalformedBreakdown {
-    const fn record(&mut self, reason: MalformedReason) {
+    fn record(&mut self, reason: MalformedReason) {
         match reason {
             MalformedReason::InvalidRow => self.invalid_row += 1,
             MalformedReason::InvalidProtobuf => self.invalid_protobuf += 1,
             MalformedReason::PayloadHeaderMismatch => self.payload_header_mismatch += 1,
-            MalformedReason::MissingUserPrompt => self.missing_user_prompt += 1,
+            MalformedReason::MissingUserPrompt(step) => {
+                self.missing_user_prompt += 1;
+                self.promptless_steps.insert(step);
+            }
         }
     }
 
@@ -646,11 +705,15 @@ impl MalformedBreakdown {
     }
 
     pub(super) fn summary(&self) -> String {
+        let missing_user_prompt = format!(
+            "missing user prompt ({})",
+            format_values(&self.promptless_steps, "; ")
+        );
         [
             (self.invalid_row, "invalid row"),
             (self.invalid_protobuf, "invalid protobuf"),
             (self.payload_header_mismatch, "payload header mismatch"),
-            (self.missing_user_prompt, "missing user prompt"),
+            (self.missing_user_prompt, missing_user_prompt.as_str()),
         ]
         .into_iter()
         .filter(|(count, _)| *count > 0)
@@ -670,11 +733,13 @@ pub(super) struct UnverifiedBreakdown {
     invalid_timestamp: u64,
     empty_running_step_body: u64,
     missing_step_body: u64,
+    bodiless_steps: BTreeSet<BodilessStep>,
     unnamed_tool_call: u64,
     empty_running_step_has_export_content: u64,
     ambiguous_export: u64,
     uncorroborated_export: u64,
     unknown_step_status: u64,
+    unknown_step_statuses: BTreeSet<u64>,
     no_matching_export: u64,
 }
 
@@ -692,14 +757,20 @@ impl UnverifiedBreakdown {
             UnverifiedReason::MissingPayload => self.missing_payload += 1,
             UnverifiedReason::InvalidTimestamp => self.invalid_timestamp += 1,
             UnverifiedReason::EmptyRunningStepBody => self.empty_running_step_body += 1,
-            UnverifiedReason::MissingStepBody => self.missing_step_body += 1,
+            UnverifiedReason::MissingStepBody(step) => {
+                self.missing_step_body += 1;
+                self.bodiless_steps.insert(step);
+            }
             UnverifiedReason::UnnamedToolCall => self.unnamed_tool_call += 1,
             UnverifiedReason::EmptyRunningStepHasExportContent => {
                 self.empty_running_step_has_export_content += 1;
             }
             UnverifiedReason::AmbiguousExport => self.ambiguous_export += 1,
             UnverifiedReason::UncorroboratedExport => self.uncorroborated_export += 1,
-            UnverifiedReason::UnknownStepStatus => self.unknown_step_status += 1,
+            UnverifiedReason::UnknownStepStatus(status) => {
+                self.unknown_step_status += 1;
+                self.unknown_step_statuses.insert(status);
+            }
             UnverifiedReason::NoMatchingExport => self.no_matching_export += 1,
         }
     }
@@ -725,22 +796,30 @@ impl UnverifiedBreakdown {
             parts.push(format!(
                 "{} unknown step format ({})",
                 self.unknown_step_format,
-                format_values(&self.unknown_step_formats)
+                format_values(&self.unknown_step_formats, ", ")
             ));
         }
         if self.unknown_step_type > 0 {
             parts.push(format!(
                 "{} unknown step type ({})",
                 self.unknown_step_type,
-                format_values(&self.unknown_step_types)
+                format_values(&self.unknown_step_types, ", ")
             ));
         }
+        let missing_step_body = format!(
+            "missing step body ({})",
+            format_values(&self.bodiless_steps, "; ")
+        );
+        let unknown_step_status = format!(
+            "unknown step status ({})",
+            format_values(&self.unknown_step_statuses, ", ")
+        );
         parts.extend(
             [
                 (self.missing_payload, "missing payload"),
                 (self.invalid_timestamp, "invalid timestamp"),
                 (self.empty_running_step_body, "empty running step body"),
-                (self.missing_step_body, "missing step body"),
+                (self.missing_step_body, missing_step_body.as_str()),
                 (self.unnamed_tool_call, "unnamed tool call"),
                 (
                     self.empty_running_step_has_export_content,
@@ -748,7 +827,7 @@ impl UnverifiedBreakdown {
                 ),
                 (self.ambiguous_export, "ambiguous export"),
                 (self.uncorroborated_export, "uncorroborated export"),
-                (self.unknown_step_status, "unknown step status"),
+                (self.unknown_step_status, unknown_step_status.as_str()),
                 (self.no_matching_export, "no matching export"),
             ]
             .into_iter()
@@ -802,7 +881,7 @@ pub(super) fn read(
         match Decoded::decode(&row) {
             Ok(decoded) => {
                 result.malformed_tool_metadata += u64::from(decoded.malformed_tool_metadata);
-                let (step, unverified) = decoded.reconcile(logs)?;
+                let (step, unverified) = decoded.reconcile(row.status, logs)?;
                 if let Some(reason) = unverified {
                     result.unverified.record(reason);
                 }

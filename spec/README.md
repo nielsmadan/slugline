@@ -82,11 +82,16 @@ export prompt with no context wrappers that equals the native prompt needs no co
 non-`USER_INPUT` `RUNNING` step with no payload body, no extra payload fields, no error details and
 no content in any matching export is treated as in-flight and complete. A step that cannot be
 verified this way, conflicting export versions of one step, a gap in the native step indexes, or a
-native step count below the summary's `step_count` makes the read incomplete. Such a conversation is read whole: a resume guard is rejected and a byte offset is an
-invalid argument. A native database that cannot be read falls back to the exported transcript with a
-`source_unavailable` diagnostic; with no export the session is listed with no entries. The read asks
-for a recheck only when the database could not be copied or its metadata could not be read, not when
-it is not a regular file, not a database or has no `steps` table.
+native step count below the summary's `step_count` makes the read incomplete. The diagnostic counts
+the steps per reason. It names unknown step types, formats and statuses by number. For steps without
+their body it names each distinct combination of step type, status and payload field numbers; for a
+`USER_INPUT` without a prompt, each combination of status and body field numbers. Each list holds at
+most eight distinct values and then how many more there were. Such a conversation is read whole: a
+resume guard is rejected and a byte offset is an invalid argument. A native database that cannot be
+read falls back to the exported transcript with a `source_unavailable` diagnostic; with no export
+the session is listed with no entries. The read asks for a recheck only when the database could not
+be copied or its metadata could not be read, not when it is not a regular file, not a database or
+has no `steps` table.
 
 In the default mode, without a native database the reader uses the exported transcript. A record
 with `truncated_fields` or a number of distinct steps different from the summary's `step_count`

@@ -2588,8 +2588,8 @@ fn native_malformed_reason_missing_user_prompt() {
     assert_native_diagnostic(
         &ctx,
         "malformed_records",
-        "1 Antigravity native steps could not be decoded: 1 missing user prompt",
-        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt",
+        "1 Antigravity native steps could not be decoded: 1 missing user prompt (status 3, body fields 1)",
+        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt (status 3, body fields 1)",
     );
 }
 
@@ -2702,8 +2702,8 @@ fn native_unverified_reason_missing_step_body() {
     assert_native_diagnostic(
         &ctx,
         "unsupported_transcript",
-        "1 Antigravity native steps could not be fully verified: 1 missing step body",
-        "Could not fully verify 1 Antigravity native steps: 1 missing step body",
+        "1 Antigravity native steps could not be fully verified: 1 missing step body (type 14, status 3, payload fields 1, 4)",
+        "Could not fully verify 1 Antigravity native steps: 1 missing step body (type 14, status 3, payload fields 1, 4)",
     );
 }
 
@@ -2835,8 +2835,8 @@ fn native_unverified_reason_unknown_step_status() {
     assert_native_diagnostic(
         &ctx,
         "unsupported_transcript",
-        "1 Antigravity native steps could not be fully verified: 1 unknown step status",
-        "Could not fully verify 1 Antigravity native steps: 1 unknown step status",
+        "1 Antigravity native steps could not be fully verified: 1 unknown step status (99)",
+        "Could not fully verify 1 Antigravity native steps: 1 unknown step status (99)",
     );
 }
 
@@ -2897,6 +2897,108 @@ fn pb_text_step(kind: u64, status: u64, body_field: u32, text_field: u32, text: 
 }
 
 #[test]
+fn native_unknown_statuses_bound_distinct_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    for (idx, status) in (20_u64..30).chain(std::iter::once(20)).enumerate() {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, 14, ?2, NULL, NULL, ?3, 0)",
+            (idx, status, pb_text_step(14, status, 19, 2, "hi")),
+        )
+        .unwrap();
+    }
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "11 Antigravity native steps could not be fully verified: 11 unknown step status (20, 21, 22, 23, 24, 25, 26, 27, +2 more)",
+        "Could not fully verify 11 Antigravity native steps: 11 unknown step status (20, 21, 22, 23, 24, 25, 26, 27, +2 more)",
+    );
+}
+
+#[test]
+fn native_missing_user_prompts_bound_distinct_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    for (idx, status) in (20_u64..30).enumerate() {
+        let field = u32::try_from(idx).unwrap() + 3;
+        db.execute(
+            "INSERT INTO steps VALUES (?1, 14, ?2, NULL, NULL, ?3, 0)",
+            (idx, status, pb_text_step(14, status, 19, field, "hi")),
+        )
+        .unwrap();
+    }
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "10 Antigravity native steps could not be decoded: 10 missing user prompt (status 20, body fields 3; status 21, body fields 4; status 22, body fields 5; status 23, body fields 6; status 24, body fields 7; status 25, body fields 8; status 26, body fields 9; status 27, body fields 10; +2 more)",
+        "Could not decode 10 malformed Antigravity native steps: 10 missing user prompt (status 20, body fields 3; status 21, body fields 4; status 22, body fields 5; status 23, body fields 6; status 24, body fields 7; status 25, body fields 8; status 26, body fields 9; status 27, body fields 10; +2 more)",
+    );
+}
+
+#[test]
+fn native_missing_user_prompt_reports_an_empty_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_step(14, 3, None, Some((19, b"")))],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 missing user prompt (status 3, body fields none)",
+        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt (status 3, body fields none)",
+    );
+}
+
+#[test]
+fn native_missing_user_prompt_bounds_the_fields_of_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let fields = (3..13)
+        .map(|field| pb_field_bytes(field, b"hi"))
+        .collect::<Vec<_>>();
+    db.execute(
+        "INSERT INTO steps VALUES (0, 14, 3, NULL, NULL, ?1, 0)",
+        [pb_step(14, 3, None, Some((19, &pb_concat(&fields))))],
+    )
+    .unwrap();
+    assert_native_diagnostic(
+        &ctx,
+        "malformed_records",
+        "1 Antigravity native steps could not be decoded: 1 missing user prompt (status 3, body fields 3, 4, 5, 6, 7, 8, 9, 10, +2 more)",
+        "Could not decode 1 malformed Antigravity native steps: 1 missing user prompt (status 3, body fields 3, 4, 5, 6, 7, 8, 9, 10, +2 more)",
+    );
+}
+
+#[test]
+fn native_missing_step_bodies_bound_distinct_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, db) = open_empty_native(dir.path());
+    let kinds = [5_u64, 7, 8, 9, 14, 15, 17, 21, 23, 28];
+    for (idx, (kind, status)) in kinds.into_iter().zip(20_u64..).enumerate() {
+        let field = u32::try_from(idx).unwrap() + 200;
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, ?3, NULL, NULL, ?4, 0)",
+            (
+                idx,
+                kind,
+                status,
+                pb_text_step(kind, status, field, 1, "hi"),
+            ),
+        )
+        .unwrap();
+    }
+    assert_native_diagnostic(
+        &ctx,
+        "unsupported_transcript",
+        "10 Antigravity native steps could not be fully verified: 10 missing step body (type 5, status 20, payload fields 1, 4, 200; type 7, status 21, payload fields 1, 4, 201; type 8, status 22, payload fields 1, 4, 202; type 9, status 23, payload fields 1, 4, 203; type 14, status 24, payload fields 1, 4, 204; type 15, status 25, payload fields 1, 4, 205; type 17, status 26, payload fields 1, 4, 206; type 21, status 27, payload fields 1, 4, 207; +2 more)",
+        "Could not fully verify 10 Antigravity native steps: 10 missing step body (type 5, status 20, payload fields 1, 4, 200; type 7, status 21, payload fields 1, 4, 201; type 8, status 22, payload fields 1, 4, 202; type 9, status 23, payload fields 1, 4, 203; type 14, status 24, payload fields 1, 4, 204; type 15, status 25, payload fields 1, 4, 205; type 17, status 26, payload fields 1, 4, 206; type 21, status 27, payload fields 1, 4, 207; +2 more)",
+    );
+}
+
+#[test]
 fn native_diagnostic_never_includes_session_text_from_failing_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, db) = open_empty_native(dir.path());
@@ -2909,6 +3011,8 @@ fn native_diagnostic_never_includes_session_text_from_failing_rows() {
         "SENTINEL_FORMAT_TEXT",
         "SENTINEL_TOOL_ARGS",
         "SENTINEL_ERROR_TEXT",
+        "SENTINEL_STATUS_TEXT",
+        "SENTINEL_BODY_TEXT",
     ];
     let mut bad_proto = sentinels[1].as_bytes().to_vec();
     bad_proto.push(0xff);
@@ -2934,6 +3038,7 @@ fn native_diagnostic_never_includes_session_text_from_failing_rows() {
             unnamed_call,
             0,
         ),
+        (7, 14, None, pb_text_step(14, 3, 200, 1, sentinels[9]), 0),
     ];
     db.execute(
         "INSERT INTO steps VALUES (0, ?1, 3, NULL, NULL, NULL, 0)",
@@ -2947,16 +3052,21 @@ fn native_diagnostic_never_includes_session_text_from_failing_rows() {
         )
         .unwrap();
     }
+    db.execute(
+        "INSERT INTO steps VALUES (8, 14, 99, NULL, NULL, ?1, 0)",
+        [pb_text_step(14, 99, 19, 2, sentinels[8])],
+    )
+    .unwrap();
     for (mode, expected_malformed, expected_unverified) in [
         (
             ctx.clone(),
-            "4 Antigravity native steps could not be decoded: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt",
-            "3 Antigravity native steps could not be fully verified: 1 unknown step format (7), 1 unknown step type (777), 1 unnamed tool call",
+            "4 Antigravity native steps could not be decoded: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt (status 3, body fields 1)",
+            "5 Antigravity native steps could not be fully verified: 1 unknown step format (7), 1 unknown step type (777), 1 missing step body (type 14, status 3, payload fields 1, 4, 200), 1 unnamed tool call, 1 unknown step status (99)",
         ),
         (
             ctx.with_indexing(),
-            "Could not decode 4 malformed Antigravity native steps: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt",
-            "Could not fully verify 3 Antigravity native steps: 1 unknown step format (7), 1 unknown step type (777), 1 unnamed tool call",
+            "Could not decode 4 malformed Antigravity native steps: 1 invalid row, 1 invalid protobuf, 1 payload header mismatch, 1 missing user prompt (status 3, body fields 1)",
+            "Could not fully verify 5 Antigravity native steps: 1 unknown step format (7), 1 unknown step type (777), 1 missing step body (type 14, status 3, payload fields 1, 4, 200), 1 unnamed tool call, 1 unknown step status (99)",
         ),
     ] {
         let read = read_session(&mode, &key("reason-test")).unwrap();
