@@ -94,6 +94,169 @@ fn assert_source_changed(result: &UsageRead) {
 }
 
 #[test]
+fn codex_usage_counts_only_valid_worker_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let valid = [
+        "2026/12/20",
+        "worker-0123456789abcdef0123456789abcdef/2026/12/20",
+        "worker-fedcba9876543210fedcba9876543210/2026/12/20",
+    ];
+    let invalid = [
+        "worker-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaB/2026/12/20",
+        "worker-0123456789abcdef0123456789abcde/2026/12/20",
+        "worker-0123456789abcdef0123456789abcdef/worker-fedcba9876543210fedcba9876543210/2026/12/20",
+    ];
+    for directory in valid.iter().chain(&invalid) {
+        file(
+            &home,
+            format!("codex/sessions/{directory}/{ROLLOUT}"),
+            CONTENT,
+        );
+    }
+    file(
+        &home,
+        format!("codex/archived_sessions/{}/{ROLLOUT}", valid[1]),
+        CONTENT,
+    );
+    let (result, access) = probe(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(result.complete, "{:?}", result.coverage[0].diagnostics);
+    assert_eq!(result.facts.len(), 3);
+    let expected: BTreeSet<_> = valid
+        .iter()
+        .map(|directory| home.join(format!("codex/sessions/{directory}/{ROLLOUT}")))
+        .collect();
+    assert_eq!(
+        opened(&access),
+        expected.iter().map(PathBuf::as_path).collect()
+    );
+}
+
+#[test]
+fn codex_worker_usage_survives_archiving() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let worker = "worker-0123456789abcdef0123456789abcdef";
+    let live = file(
+        &home,
+        format!("codex/sessions/{worker}/2026/12/20/{ROLLOUT}"),
+        CONTENT,
+    );
+    let archive_dir = home.join(format!("codex/archived_sessions/{worker}"));
+    fs::create_dir_all(&archive_dir).unwrap();
+    let sources = [source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )];
+    let (before, _) = probe(&sources);
+    assert_retained_usage(&before);
+    let archived = archive_dir.join(ROLLOUT);
+    fs::rename(live, &archived).unwrap();
+    let flat = file(
+        &home,
+        "codex/archived_sessions/rollout-2026-12-20T23-58-00-22222222-2222-4222-8222-222222222222.jsonl",
+        &CONTENT.replace("native-thread", "flat-thread"),
+    );
+    for directory in [
+        "worker-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaB",
+        "worker-0123456789abcdef0123456789abcde",
+        "worker-0123456789abcdef0123456789abcdef/2026/12/20",
+        "worker-0123456789abcdef0123456789abcdef/worker-fedcba9876543210fedcba9876543210",
+    ] {
+        file(
+            &home,
+            format!("codex/archived_sessions/{directory}/{ROLLOUT}"),
+            CONTENT,
+        );
+    }
+    let (after, access) = probe(&sources);
+    assert!(after.complete, "{:?}", after.coverage[0].diagnostics);
+    assert_eq!(after.facts.len(), 2);
+    assert_eq!(
+        opened(&access),
+        [archived.as_path(), flat.as_path()].into_iter().collect()
+    );
+    let moved = after
+        .facts
+        .iter()
+        .find(|fact| fact.source == archived)
+        .unwrap();
+    let mut before_fact = serde_json::to_value(&before.facts[0]).unwrap();
+    let mut after_fact = serde_json::to_value(moved).unwrap();
+    before_fact.as_object_mut().unwrap().remove("source");
+    after_fact.as_object_mut().unwrap().remove("source");
+    assert_eq!(before_fact, after_fact);
+    assert_eq!(
+        after
+            .facts
+            .iter()
+            .map(|fact| fact.counts.input_tokens.unwrap())
+            .sum::<u64>(),
+        8
+    );
+}
+
+#[test]
+fn codex_archive_worker_directory_symlink_is_unsafe() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let archive = home.join("codex/archived_sessions");
+    fs::create_dir_all(&archive).unwrap();
+    fs::create_dir_all(home.join("codex/sessions")).unwrap();
+    let outside = home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(
+        outside,
+        archive.join("worker-0123456789abcdef0123456789abcdef"),
+    )
+    .unwrap();
+    let (result, _) = probe(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(!result.complete);
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+}
+
+#[test]
+fn codex_worker_directory_symlink_is_unsafe() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let sessions = home.join("codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let outside = home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(
+        outside,
+        sessions.join("worker-0123456789abcdef0123456789abcdef"),
+    )
+    .unwrap();
+    let (result, _) = probe(&[source(
+        Agent::Codex,
+        &home,
+        "codex",
+        UsageAdmission::Exclusive,
+    )]);
+    assert!(!result.complete);
+    assert_eq!(
+        result.coverage[0].diagnostics[0].code,
+        UsageCode::UnsafePath
+    );
+}
+
+#[test]
 fn usage_keeps_only_the_opening_prefix_when_a_rollout_grows() {
     let (_, event) = CONTENT.split_once('\n').unwrap();
     let (partial, rest) = event.split_at(event.len() - 3);

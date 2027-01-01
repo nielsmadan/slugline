@@ -46,7 +46,9 @@ enum Layout {
     ClaudeWorkflows,
     ClaudeWorkflowRun,
     ClaudeUnknownSubagents,
+    CodexRoot,
     CodexLive(u8),
+    CodexArchiveRoot,
     CodexArchived,
     PiRoot,
     PiProject,
@@ -68,6 +70,11 @@ impl Layout {
             {
                 Some(Self::ClaudeUnknownSubagents)
             }
+            Self::CodexRoot if codex_worker(name) => Some(Self::CodexLive(0)),
+            Self::CodexArchiveRoot if codex_worker(name) => Some(Self::CodexArchived),
+            Self::CodexRoot if name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(Self::CodexLive(1))
+            }
             Self::CodexLive(depth @ 0..=2)
                 if name.len() == if depth == 0 { 4 } else { 2 }
                     && name.bytes().all(|b| b.is_ascii_digit()) =>
@@ -88,7 +95,7 @@ impl Layout {
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())),
             Self::ClaudeWorkflows => stem == "step",
             Self::ClaudeWorkflowRun => stem.strip_prefix("agent-").is_some_and(|id| !id.is_empty()),
-            Self::CodexLive(3) | Self::CodexArchived => {
+            Self::CodexLive(3) | Self::CodexArchiveRoot | Self::CodexArchived => {
                 stem.strip_prefix("rollout-").is_some_and(|suffix| {
                     suffix.is_ascii() && suffix.len() > 37 && uuid(&suffix[suffix.len() - 36..])
                 })
@@ -125,6 +132,7 @@ impl Layout {
                 | Self::ClaudeWorkflowRun
                 | Self::ClaudeUnknownSubagents
                 | Self::CodexLive(3)
+                | Self::CodexArchiveRoot
                 | Self::CodexArchived
                 | Self::PiRoot
                 | Self::PiProject
@@ -148,6 +156,15 @@ const fn directory_candidate(file_type: FileType) -> bool {
         file_type,
         FileType::Directory | FileType::Unknown | FileType::Symlink
     )
+}
+
+fn codex_worker(name: &str) -> bool {
+    name.strip_prefix("worker-").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn uuid(name: &str) -> bool {
@@ -531,7 +548,7 @@ impl Walk<'_, '_> {
 
     fn codex_store(&mut self, fd: &OwnedFd, base: &Stat, root: &Path, name: &str, layout: Layout) {
         let path = root.join(name);
-        let optional = matches!(layout, Layout::CodexArchived);
+        let optional = matches!(layout, Layout::CodexArchiveRoot);
         if let Some((fd, stat)) = self.open_subdir(fd, base, name, &path, optional) {
             self.dir(&fd, &stat, &path, layout);
         }
@@ -783,8 +800,14 @@ pub(super) fn read(
         Agent::Claude => walk.project_store(fd, stat, root, Layout::ClaudeRoot),
         Agent::Pi => walk.project_store(fd, stat, root, Layout::PiRoot),
         Agent::Codex => {
-            walk.codex_store(fd, stat, root, "sessions", Layout::CodexLive(0));
-            walk.codex_store(fd, stat, root, "archived_sessions", Layout::CodexArchived);
+            walk.codex_store(fd, stat, root, "sessions", Layout::CodexRoot);
+            walk.codex_store(
+                fd,
+                stat,
+                root,
+                "archived_sessions",
+                Layout::CodexArchiveRoot,
+            );
         }
         _ => walk.note(UsageCode::UnsupportedHarness, root),
     }
