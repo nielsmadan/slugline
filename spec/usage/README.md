@@ -47,7 +47,7 @@ layouts are:
 | --- | --- | --- |
 | Antigravity | Antigravity CLI app data directory | `brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`). |
 | Claude Code | `projects` directory | `<project>/<uuid>.jsonl`, `<project>/<uuid>/subagents/agent-<hex>.jsonl`, `<project>/<uuid>/subagents/workflows/<run>/agent-*.jsonl`, and `<project>/<uuid>/subagents/workflows/step.jsonl`. |
-| Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl` and `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`. |
+| Codex | Codex home | `sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`, `sessions/worker-<id>/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`, `archived_sessions/rollout-<timestamp>-<uuid>.jsonl`, and `archived_sessions/worker-<id>/rollout-<timestamp>-<uuid>.jsonl`. A worker ID is exactly 32 lowercase hexadecimal characters; only one worker level directly under either store is read. |
 | Pi | Pi sessions directory | `<time>_<uuid>.jsonl` at the root, in project directories, and in a project's `subagents/` directory. Pi session versions 1–3 and legacy headers without a version. |
 
 Roots that use custom layouts outside this table are not covered. A Claude or Pi root that has
