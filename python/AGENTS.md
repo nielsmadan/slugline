@@ -10,8 +10,8 @@ Changes to `rust/` must keep the Python checks green.
 - `just check-package`: builds a release wheel, inspects its contents, installs it in a fresh venv,
   and runs a typed consumer probe + strict mypy against it.
 - `just format`, `just lint`, `just test`, `just build`, `just lock`.
-- `just release python --dry-run` (from repo root) previews a release. Never tag, push, or publish
-  unless asked.
+- `just release python --dry-run` (from repo root) previews a release. See the root `AGENTS.md` for
+  the release steps and who may release.
 
 ## Conventions
 

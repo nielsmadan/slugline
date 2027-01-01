@@ -19,7 +19,15 @@ must keep the Python checks green. Read `python/AGENTS.md` before changing Pytho
 - `just check-package`: packages and verifies both the Rust crate and Python wheel.
 - `just release <rust|python> --dry-run` previews a release; `just release all --dry-run` previews
   both, and without `--dry-run` confirms once, then releases each package with changes, rust first.
-  Never release, tag or push unless asked.
+  That way needs a login that may push to `main`. Where `main` only takes pull requests, release one
+  component at a time (`all` only previews there): on a new branch from `origin/main` with green CI,
+  `just release <rust|python> prepare --dry-run`, then
+  `just release <rust|python> prepare VERSION --yes`; merge that branch unchanged through a pull
+  request, with nothing else merged in between; when CI is green on the merge commit, run
+  `git fetch origin` in the same clone and
+  `just release <rust|python> finalize TAG MERGE_SHA --prepared PREPARED_SHA --yes` (both full SHAs;
+  preview with `--dry-run` in place of `--yes`). Finalize pushes the signed tag, which publishes.
+  Release or tag only when the user asks for it or you are a maintainer allowed to release.
 
 ## Invariants
 
