@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 - 2027-01-01
+
+### Features
+
+- Count Codex worker session usage (#38)
+- Antigravity steps with cleared content are restored from exports or named as cleared (#37)
+
 ## 0.9.0 - 2027-01-01
 
 ### Features
