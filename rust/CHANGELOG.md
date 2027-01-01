@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 - 2027-01-01
+
+### Features
+
+- Discovery can reuse stored Antigravity parent links across processes (#36)
+
 ## 0.8.0 - 2026-12-29
 
 ### Features
