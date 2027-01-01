@@ -356,11 +356,44 @@ fn normalize(mut step: Step) -> Option<Step> {
     Some(step)
 }
 
+fn invalid_record(value: &Value) -> &'static str {
+    let present = |field: &str| value.get(field).filter(|value| !value.is_null());
+    if value["step_index"].as_u64().is_none() {
+        return "invalid step index";
+    }
+    if value["type"].as_str().is_none_or(str::is_empty) {
+        return "invalid step type";
+    }
+    [
+        ("source", "invalid source"),
+        ("status", "invalid status"),
+        ("created_at", "invalid timestamp"),
+        ("content", "invalid content"),
+        ("thinking", "invalid thinking"),
+        ("error", "invalid error"),
+    ]
+    .into_iter()
+    .find(|(field, _)| present(field).is_some_and(|value| !value.is_string()))
+    .map_or_else(
+        || {
+            if present("tool_calls").is_some_and(|calls| {
+                Vec::<Call>::deserialize(calls)
+                    .map_or(true, |calls| calls.iter().any(|call| call.name.is_empty()))
+            }) {
+                "invalid tool calls"
+            } else {
+                "invalid field"
+            }
+        },
+        |(_, reason)| reason,
+    )
+}
+
 struct Transcript {
     path: PathBuf,
     reader: Option<BufReader<File>>,
     offsets: BTreeMap<u64, Vec<u64>>,
-    malformed: u64,
+    malformed: BTreeMap<&'static str, u64>,
     recheck: bool,
     unavailable: bool,
 }
@@ -371,7 +404,7 @@ impl Transcript {
             path: path.into(),
             reader: None,
             offsets: BTreeMap::new(),
-            malformed: 0,
+            malformed: BTreeMap::new(),
             recheck: false,
             unavailable: false,
         }
@@ -406,7 +439,7 @@ impl Transcript {
             &mut |_, offset, value, _| {
                 if let Some(step) = Step::deserialize(value).ok().and_then(normalize) {
                     if step.created_at.is_some() && step.time().is_none() {
-                        transcript.malformed += 1;
+                        transcript.reject("invalid timestamp", 1);
                     }
                     transcript
                         .offsets
@@ -414,20 +447,34 @@ impl Transcript {
                         .or_default()
                         .push(offset);
                 } else {
-                    transcript.malformed += 1;
+                    transcript.reject(invalid_record(value), 1);
                 }
                 Ok(true)
             },
         );
         match tally {
             Ok(()) => {
-                transcript.malformed += state.reported_malformed();
+                transcript.reject("not a JSON object", state.malformed);
+                transcript.reject(
+                    "incomplete last line",
+                    state.reported_malformed() - state.malformed,
+                );
                 transcript.recheck = state.recheck;
             }
             Err(_) => transcript.unavailable = true,
         }
         transcript.reader = Some(reader);
         transcript
+    }
+
+    fn reject(&mut self, reason: &'static str, count: u64) {
+        if count > 0 {
+            *self.malformed.entry(reason).or_default() += count;
+        }
+    }
+
+    fn malformed(&self) -> u64 {
+        self.malformed.values().sum()
     }
 
     fn latest(&mut self, index: u64) -> Result<Option<Step>> {
@@ -454,10 +501,17 @@ impl Transcript {
     }
 
     fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> {
-        let malformed = (self.malformed > 0).then(|| {
+        let count = self.malformed();
+        let malformed = (count > 0).then(|| {
+            let details = self
+                .malformed
+                .iter()
+                .map(|(reason, count)| format!("{count} {reason}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             malformed_records(
                 &self.path,
-                "Antigravity transcript contains malformed records",
+                &format!("Antigravity transcript contains {count} malformed records: {details}"),
             )
         });
         let unreadable = self
@@ -514,8 +568,8 @@ impl Logs {
         }
     }
 
-    pub(super) const fn malformed(&self) -> u64 {
-        self.full.malformed + self.compact.malformed
+    pub(super) fn malformed(&self) -> u64 {
+        self.full.malformed() + self.compact.malformed()
     }
 
     pub(super) fn visit_candidates(

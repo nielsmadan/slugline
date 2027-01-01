@@ -82,8 +82,30 @@ export prompt with no context wrappers that equals the native prompt needs no co
 non-`USER_INPUT` `RUNNING` step with no payload body, no extra payload fields, no error details and
 no content in any matching export is treated as in-flight and complete. A step that cannot be
 verified this way, conflicting export versions of one step, a gap in the native step indexes, or a
-native step count below the summary's `step_count` makes the read incomplete. Such a conversation is read whole: a resume guard is rejected and a byte offset is an
-invalid argument. A native database that cannot be read falls back to the exported transcript with a
+native step count below the summary's `step_count` makes the read incomplete. The diagnostic counts
+the steps per reason. It names unknown step types, formats and statuses by number. For steps without
+their body it names each distinct combination of step type, status and payload field numbers; for a
+`USER_INPUT` without a prompt, each combination of status and body field numbers. Each list holds at
+most eight distinct values and then how many more there were. Malformed lines in an export are
+counted by reason, such as `invalid content` or `not a JSON object`.
+
+A `USER_INPUT` whose body has no `user_response` (field 2) takes its prompt from the text of its
+`items` (field 3, text in 3.1), joined in order. Outside status 5 this holds only when every item is
+plain text; otherwise the prompt counts as missing.
+
+Status 5 is `CLEARED`: Antigravity has removed the step's content from the database and kept its
+type, status and metadata. It is not reported as malformed. The step is restored, and needs no
+warning, when an export record with the same step, type, source and time is `DONE`, `ERROR` or
+`CANCELED`, has text, tool calls or an error message, is not truncated, does not contradict what the
+database still holds and is corroborated as above. Otherwise the step counts as content cleared by
+Antigravity and the read is incomplete. So does a prompt with `items` that are not plain text. The
+reader then emits an export record that meets the other conditions, finished or not, or else what
+the database still holds, such as a prompt found in `items`. The names of the statuses come from
+published copies of the protobuf schema, which also list 4 as `INVALID`; the reader treats every
+status other than 2, 3, 5, 6 and 7 as unknown.
+
+A native conversation is read whole: a resume guard is rejected and a byte offset is an invalid
+argument. A native database that cannot be read falls back to the exported transcript with a
 `source_unavailable` diagnostic; with no export the session is listed with no entries. The read asks
 for a recheck only when the database could not be copied or its metadata could not be read, not when
 it is not a regular file, not a database or has no `steps` table.
