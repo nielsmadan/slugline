@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2 - 2027-01-02
+
+### Fixes
+
+- Reduce ExclusionMatcher syscalls and Antigravity FTS scans (#45)
+
 ## 0.10.1 - 2027-01-02
 
 ### Fixes
