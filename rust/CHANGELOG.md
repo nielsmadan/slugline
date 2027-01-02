@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 - 2027-01-02
+
+### Fixes
+
+- Set recheck on Antigravity lineage failures under exclusions (#42)
+
 ## 0.10.0 - 2027-01-01
 
 ### Features
