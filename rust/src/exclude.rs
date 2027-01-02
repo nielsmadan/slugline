@@ -12,7 +12,7 @@ use serde_json::error::Category;
 use std::{
     borrow::Cow,
     cell::{Ref, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::ErrorKind::{NotADirectory, NotFound},
@@ -206,7 +206,11 @@ fn identify(path: &Path) -> Result<Option<Inode>> {
 }
 
 // `physical` resolves symlinks before each `..`, as the kernel would.
-fn collapse(path: &Path, physical: bool) -> Result<PathBuf> {
+fn collapse_with(
+    path: &Path,
+    physical: bool,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf> {
     let mut collapsed = PathBuf::new();
     for component in path.components() {
         if component != Component::ParentDir {
@@ -214,7 +218,7 @@ fn collapse(path: &Path, physical: bool) -> Result<PathBuf> {
             continue;
         }
         if physical {
-            match fs::canonicalize(&collapsed) {
+            match canonicalize(&collapsed) {
                 Ok(real) => collapsed = without_data_volume(real),
                 Err(err) if matches!(err.kind(), NotFound | NotADirectory) => (),
                 Err(err) => return Err(io(&collapsed, err)),
@@ -223,6 +227,10 @@ fn collapse(path: &Path, physical: bool) -> Result<PathBuf> {
         collapsed.pop();
     }
     Ok(collapsed)
+}
+
+fn collapse(path: &Path, physical: bool) -> Result<PathBuf> {
+    collapse_with(path, physical, |p| fs::canonicalize(p))
 }
 
 /// Resolves symlinks in the longest existing prefix, failing on errors such as `PermissionDenied`.
@@ -242,12 +250,19 @@ fn canonical_prefix(path: &Path) -> Result<PathBuf> {
     Ok(without_data_volume(path.to_path_buf()))
 }
 
-fn canonical_best_effort(path: &Path) -> Option<PathBuf> {
+fn canonical_best_effort_with(
+    path: &Path,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
     path.ancestors().find_map(|ancestor| {
-        let real = fs::canonicalize(ancestor).ok()?;
+        let real = canonicalize(ancestor).ok()?;
         let rest = path.strip_prefix(ancestor).ok()?;
         Some(without_data_volume(join_suffix(real, rest)))
     })
+}
+
+fn canonical_best_effort(path: &Path) -> Option<PathBuf> {
+    canonical_best_effort_with(path, |p| fs::canonicalize(p))
 }
 
 fn record_identity(
@@ -839,6 +854,31 @@ enum StoreKind {
     Antigravity,
 }
 
+fn fold_ascii_path(path: &Path) -> Cow<'_, [u8]> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if cfg!(target_os = "macos") && bytes.iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(bytes.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
+
+fn ascii_prefix_before_non_ascii(path: &Path) -> Option<Vec<u8>> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        if !component.as_os_str().as_encoded_bytes().is_ascii() {
+            return Some(fold_ascii_path(&prefix).into_owned());
+        }
+        prefix.push(component);
+    }
+    None
+}
+
+fn has_path_prefix(path: &[u8], prefix: &[u8]) -> bool {
+    path.starts_with(prefix)
+        && (prefix == b"/" || path.len() == prefix.len() || path.get(prefix.len()) == Some(&b'/'))
+}
+
 #[derive(Clone, Copy)]
 struct FolderFlags(u8);
 
@@ -847,17 +887,43 @@ impl FolderFlags {
     const IN_ANTIGRAVITY: u8 = 1 << 1;
     const UNDER_ROOT: u8 = 1 << 2;
     const HAS_LISTED_CHILDREN: u8 = 1 << 3;
+    const HAS_LISTED_DESCENDANTS: u8 = 1 << 4;
 
     const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
 }
 
+enum ParentState {
+    Absent,
+    Statted { stat: Stat, can_have_children: bool },
+    Unprobed,
+}
+
+impl ParentState {
+    const fn can_have_children(&self) -> bool {
+        match *self {
+            Self::Absent => false,
+            Self::Statted {
+                can_have_children, ..
+            } => can_have_children,
+            Self::Unprobed => true,
+        }
+    }
+}
+
 struct FolderInfo {
     resolved: PathBuf,
     flags: FolderFlags,
+    can_have_children: bool,
     sessions: Vec<SessionKey>,
     paths: Vec<PathBuf>,
+}
+
+struct ResolvedParent {
+    path: PathBuf,
+    state: ParentState,
+    inherited: Option<Vec<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -911,17 +977,24 @@ struct MatcherStats {
     cache_misses: usize,
     leaf_lstat_calls: usize,
     total_lstat_calls: usize,
+    realpath_calls: usize,
+    companion_cache_hits: usize,
+    companion_cache_misses: usize,
 }
 
 /// A reusable view of an exclusion list for checking cached session dependencies.
 ///
 /// Create a new matcher when store roots, directory symlinks, directory locations,
-/// checked files, file symlinks, or file identities change.
+/// newly created directories or companion files under store/archive roots, checked files,
+/// file symlinks, or file identities change.
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
     aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
     path_identities: BTreeMap<&'a Path, Vec<Inode>>,
     leaf_children: HashMap<&'a Path, Vec<&'a OsStr>>,
+    listed_ancestors: HashSet<Vec<u8>>,
+    non_ascii_ancestor_prefixes: Vec<Vec<u8>>,
+    archive_companion_sessions: Vec<SessionKey>,
     antigravity: Option<Store>,
     archive: Option<Store>,
     cwd: PathBuf,
@@ -929,6 +1002,7 @@ pub struct ExclusionMatcher<'a> {
     chats: PathBuf,
     folders: RefCell<HashMap<PathBuf, FolderInfo>>,
     paths: RefCell<HashMap<OsString, CachedPath>>,
+    companions: RefCell<HashMap<String, CachedMatch>>,
     #[cfg(test)]
     stats: std::cell::Cell<MatcherStats>,
 }
@@ -951,14 +1025,24 @@ impl Store {
     }
 }
 
-fn resolved(path: &Path) -> PathBuf {
+fn resolved_with(
+    path: &Path,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> PathBuf {
     let clean = normalize_components(path);
-    collapse(&clean, true).ok().map_or_else(
-        || without_data_volume(clean),
-        |physical| {
-            canonical_best_effort(&physical).unwrap_or_else(|| without_data_volume(physical))
-        },
-    )
+    collapse_with(&clean, true, &mut canonicalize)
+        .ok()
+        .map_or_else(
+            || without_data_volume(clean),
+            |physical| {
+                canonical_best_effort_with(&physical, &mut canonicalize)
+                    .unwrap_or_else(|| without_data_volume(physical))
+            },
+        )
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    resolved_with(path, |p| fs::canonicalize(p))
 }
 
 impl<'a> ExclusionMatcher<'a> {
@@ -968,6 +1052,9 @@ impl<'a> ExclusionMatcher<'a> {
             aliases: BTreeMap::new(),
             path_identities: BTreeMap::new(),
             leaf_children: HashMap::new(),
+            listed_ancestors: HashSet::new(),
+            non_ascii_ancestor_prefixes: Vec::new(),
+            archive_companion_sessions: Vec::new(),
             antigravity: None,
             archive: None,
             cwd: cwd.into(),
@@ -975,19 +1062,16 @@ impl<'a> ExclusionMatcher<'a> {
             chats: PathBuf::new(),
             folders: RefCell::default(),
             paths: RefCell::default(),
+            companions: RefCell::default(),
             #[cfg(test)]
             stats: std::cell::Cell::default(),
         };
         for (target, alias) in &exclusions.aliases {
             matcher.aliases.entry(alias).or_default().push(target);
-            if let (Some(parent), Some(name)) = (alias.parent(), alias.file_name()) {
-                matcher.leaf_children.entry(parent).or_default().push(name);
-            }
+            matcher.index_listed_path(alias);
         }
         for path in &exclusions.paths {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                matcher.leaf_children.entry(parent).or_default().push(name);
-            }
+            matcher.index_listed_path(path);
         }
         for (inode, targets) in &exclusions.identities {
             for target in targets {
@@ -1023,11 +1107,148 @@ impl<'a> ExclusionMatcher<'a> {
             .map(|root| cwd.join(root))
             .flat_map(|root| [resolved(&root), root])
             .collect();
+            let mut companion_sessions = BTreeSet::new();
+            for name in std::iter::once(PathBuf::from("meta.json"))
+                .chain(sqlite::dependencies(Path::new("store.db")))
+            {
+                matching_in_name(
+                    &exclusions.sessions,
+                    name.as_os_str(),
+                    &mut companion_sessions,
+                );
+            }
+            matcher.archive_companion_sessions = companion_sessions.into_iter().collect();
         }
         if !exclusions.paths.is_empty() {
             matcher.chats = resolved(&cwd.join(&roots.cursor_chats));
         }
         matcher
+    }
+
+    fn index_listed_path(&mut self, path: &'a Path) {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            self.leaf_children.entry(parent).or_default().push(name);
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if cfg!(target_os = "macos")
+                && let Some(prefix) = ascii_prefix_before_non_ascii(ancestor)
+            {
+                if !self.non_ascii_ancestor_prefixes.contains(&prefix) {
+                    self.non_ascii_ancestor_prefixes.push(prefix);
+                }
+            } else {
+                self.listed_ancestors
+                    .insert(fold_ascii_path(ancestor).into_owned());
+            }
+        }
+    }
+
+    fn may_have_listed_descendants(&self, dir: &Path) -> bool {
+        if self.listed_ancestors.is_empty() && self.non_ascii_ancestor_prefixes.is_empty() {
+            return false;
+        }
+        let folded = fold_ascii_path(dir);
+        if self
+            .non_ascii_ancestor_prefixes
+            .iter()
+            .any(|prefix| has_path_prefix(folded.as_ref(), prefix))
+        {
+            return true;
+        }
+        if self.listed_ancestors.is_empty() {
+            return false;
+        }
+        if cfg!(target_os = "macos") && !dir.as_os_str().as_encoded_bytes().is_ascii() {
+            return true;
+        }
+        self.listed_ancestors.contains(folded.as_ref())
+    }
+
+    #[allow(clippy::unused_self)]
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        self.update_stats(|stats| stats.realpath_calls += 1);
+        fs::canonicalize(path)
+    }
+
+    fn resolved(&self, path: &Path) -> PathBuf {
+        resolved_with(path, |candidate| self.canonicalize(candidate))
+    }
+
+    fn resolve_existing_parent(
+        &self,
+        parent: &Path,
+        candidate: PathBuf,
+        stat: Stat,
+    ) -> (PathBuf, bool) {
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if file_type != FileType::Symlink {
+            let path = if cfg!(target_os = "macos") {
+                self.canonicalize(parent)
+                    .map_or(candidate, without_data_volume)
+            } else {
+                candidate
+            };
+            return (path, file_type == FileType::Directory);
+        }
+        match self.canonicalize(parent) {
+            Ok(real) => (without_data_volume(real), true),
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => (candidate, false),
+            Err(_) => (candidate, true),
+        }
+    }
+
+    fn resolve_parent(&self, parent: &Path) -> ResolvedParent {
+        if needs_slow_path(parent) {
+            return ResolvedParent {
+                path: self.resolved(parent),
+                state: ParentState::Unprobed,
+                inherited: None,
+            };
+        }
+        let (Some(grandparent), Some(name)) = (parent.parent(), parent.file_name()) else {
+            return ResolvedParent {
+                path: self.resolved(parent),
+                state: ParentState::Unprobed,
+                inherited: None,
+            };
+        };
+        let (gp_resolved, gp_can_have_children, gp_paths) = {
+            let info = &self.folders.borrow()[grandparent];
+            (
+                info.resolved.clone(),
+                info.can_have_children,
+                info.paths.clone(),
+            )
+        };
+        let candidate = without_data_volume(gp_resolved.join(name));
+        let (path, state) = if gp_can_have_children {
+            #[cfg(test)]
+            self.record_lstat(false);
+            match rfs::lstat(parent) {
+                Err(Errno::NOENT | Errno::NOTDIR) => (candidate, ParentState::Absent),
+                Ok(stat) => {
+                    let (path, can_have_children) =
+                        self.resolve_existing_parent(parent, candidate, stat);
+                    (
+                        path,
+                        ParentState::Statted {
+                            stat,
+                            can_have_children,
+                        },
+                    )
+                }
+                Err(_) => (candidate, ParentState::Unprobed),
+            }
+        } else {
+            (candidate, ParentState::Absent)
+        };
+        let inherited = (path.parent() == Some(gp_resolved.as_path())).then_some(gp_paths);
+        ResolvedParent {
+            path,
+            state,
+            inherited,
+        }
     }
 
     fn absolute<'p>(&self, path: &'p Path) -> Cow<'p, Path> {
@@ -1040,14 +1261,31 @@ impl<'a> ExclusionMatcher<'a> {
 
     fn folder_info(&self, parent: &Path) -> Ref<'_, FolderInfo> {
         if !self.folders.borrow().contains_key(parent) {
-            let info = self.compute_folder_info(parent);
-            self.folders.borrow_mut().insert(parent.to_path_buf(), info);
+            let mut missing = Vec::new();
+            let mut cursor = parent;
+            while !self.folders.borrow().contains_key(cursor) {
+                missing.push(cursor);
+                if needs_slow_path(cursor) || cursor.file_name().is_none() {
+                    break;
+                }
+                let Some(next) = cursor.parent() else {
+                    break;
+                };
+                cursor = next;
+            }
+            for dir in missing.into_iter().rev() {
+                if !self.folders.borrow().contains_key(dir) {
+                    let info = self.compute_folder_info(dir);
+                    self.folders.borrow_mut().insert(dir.to_path_buf(), info);
+                }
+            }
         }
         Ref::map(self.folders.borrow(), |folders| &folders[parent])
     }
 
     fn compute_folder_info(&self, parent: &Path) -> FolderInfo {
-        let resolved_parent = resolved(parent);
+        let resolved_info = self.resolve_parent(parent);
+        let resolved_parent = resolved_info.path;
         let in_store = |store: Option<&Store>| {
             store.is_some_and(|store| {
                 parent.starts_with(&store.path) || resolved_parent.starts_with(&store.resolved)
@@ -1084,21 +1322,27 @@ impl<'a> ExclusionMatcher<'a> {
                 .into_iter()
                 .flatten()
                 .any(|dir| self.leaf_children.contains_key(dir));
+        let has_listed_descendants = spellings
+            .into_iter()
+            .flatten()
+            .any(|dir| self.may_have_listed_descendants(dir));
         if !self.exclusions.paths.is_empty() {
-            let inherited = parent
-                .parent()
-                .filter(|_| !needs_slow_path(parent))
-                .and_then(|grandparent| {
-                    let info = self.folder_info(grandparent);
-                    (resolved_parent.parent() == Some(info.resolved.as_path()))
-                        .then(|| info.paths.clone())
-                });
-            if let Some(paths) = inherited {
+            if let Some(paths) = resolved_info.inherited {
                 matched_paths.extend(paths);
                 for spelling in spellings.into_iter().flatten() {
                     self.match_path_into(spelling, &mut matched_paths);
-                    if !self.exclusions.identities.is_empty() {
-                        self.match_identity_paths(spelling, &mut matched_paths);
+                }
+                if !self.exclusions.identities.is_empty() {
+                    match resolved_info.state {
+                        ParentState::Absent => {}
+                        ParentState::Statted { stat, .. } => {
+                            self.match_stat_identity(parent, stat, &mut matched_paths);
+                        }
+                        ParentState::Unprobed => {
+                            for spelling in spellings.into_iter().flatten() {
+                                self.match_identity_paths(spelling, &mut matched_paths);
+                            }
+                        }
                     }
                 }
             } else {
@@ -1128,9 +1372,13 @@ impl<'a> ExclusionMatcher<'a> {
         if has_listed_children {
             flags |= FolderFlags::HAS_LISTED_CHILDREN;
         }
+        if has_listed_descendants {
+            flags |= FolderFlags::HAS_LISTED_DESCENDANTS;
+        }
         FolderInfo {
             resolved: resolved_parent,
             flags: FolderFlags(flags),
+            can_have_children: resolved_info.state.can_have_children(),
             sessions: matched_sessions.into_iter().collect(),
             paths: matched_paths.into_iter().collect(),
         }
@@ -1138,7 +1386,7 @@ impl<'a> ExclusionMatcher<'a> {
 
     fn with_resolved_parent(&self, path: &Path) -> PathBuf {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return resolved(path);
+            return self.resolved(path);
         };
         self.folder_info(parent).resolved.join(name)
     }
@@ -1146,7 +1394,7 @@ impl<'a> ExclusionMatcher<'a> {
     fn spellings(&self, path: &Path) -> Vec<PathBuf> {
         let absolute = self.absolute(path).into_owned();
         let parent_resolved = self.with_resolved_parent(&absolute);
-        let canonical = fs::canonicalize(&absolute).ok().map(without_data_volume);
+        let canonical = self.canonicalize(&absolute).ok().map(without_data_volume);
         let mut spellings = Vec::with_capacity(3);
         spellings.push(absolute);
         if parent_resolved.as_os_str() != spellings[0].as_os_str() {
@@ -1175,22 +1423,26 @@ impl<'a> ExclusionMatcher<'a> {
         self.match_path_into(path, &mut matched.paths);
     }
 
+    fn match_stat_identity(&self, path: &Path, stat: Stat, paths: &mut BTreeSet<PathBuf>) {
+        if let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat)) {
+            paths.extend(targets.iter().cloned());
+        }
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+            && let Ok(target_stat) = rfs::stat(path)
+            && let Some(targets) = self
+                .exclusions
+                .identities
+                .get(&Inode::from_stat(&target_stat))
+        {
+            paths.extend(targets.iter().cloned());
+        }
+    }
+
     fn match_identity_paths(&self, path: &Path, paths: &mut BTreeSet<PathBuf>) {
         #[cfg(test)]
         self.record_lstat(false);
         if let Ok(stat) = rfs::lstat(path) {
-            if let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat)) {
-                paths.extend(targets.iter().cloned());
-            }
-            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
-                && let Ok(target_stat) = rfs::stat(path)
-                && let Some(targets) = self
-                    .exclusions
-                    .identities
-                    .get(&Inode::from_stat(&target_stat))
-            {
-                paths.extend(targets.iter().cloned());
-            }
+            self.match_stat_identity(path, stat, paths);
         }
     }
 
@@ -1246,22 +1498,100 @@ impl<'a> ExclusionMatcher<'a> {
             .map_or_else(Vec::new, |store| antigravity::local_paths(&store.path, id))
     }
 
-    // A listed Antigravity folder covers the live store, not archived copies outside it.
-    fn listed_companions(&self, id: &str) -> Exclusions {
-        if self.exclusions.paths.is_empty() || self.antigravity.is_none() || !valid_id(id) {
-            return Exclusions::empty();
-        }
-        let mut matched = Exclusions::empty();
-        for path in self.antigravity_companions(id) {
-            for spelling in &self.spellings(&path) {
-                self.match_path(spelling, &mut matched);
+    fn match_companion_leaf(&self, absolute: &Path, matched: &mut Exclusions) {
+        if needs_slow_path(absolute) {
+            for spelling in &self.spellings(absolute) {
+                self.match_path(spelling, matched);
             }
             if !self.exclusions.identities.is_empty() {
-                self.match_identity(&path, &mut matched);
+                self.match_identity(absolute, matched);
+            }
+            return;
+        }
+        let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+            return;
+        };
+        let folder = self.folder_info(parent);
+        let may_match = folder.flags.has(FolderFlags::HAS_LISTED_CHILDREN)
+            && self.may_match_listed_child(parent, &folder.resolved, name);
+        if may_match {
+            self.match_path(absolute, matched);
+            if folder.resolved.as_os_str() != parent.as_os_str() {
+                self.match_path(&folder.resolved.join(name), matched);
+            }
+        }
+        if !folder.can_have_children {
+            return;
+        }
+        #[cfg(test)]
+        self.record_lstat(true);
+        let Ok(stat) = rfs::lstat(absolute) else {
+            return;
+        };
+        if !self.exclusions.identities.is_empty() {
+            self.match_stat_identity(absolute, stat, &mut matched.paths);
+        }
+        if (FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+            || (cfg!(target_os = "macos") && may_match))
+            && let Ok(canonical) = self.canonicalize(absolute).map(without_data_volume)
+        {
+            self.match_path(&canonical, matched);
+        }
+    }
+
+    // A listed Antigravity folder covers the live store, not archived copies outside it.
+    fn listed_companions(&self, id: &str) -> Exclusions {
+        if self.exclusions.paths.is_empty() || !valid_id(id) {
+            return Exclusions::empty();
+        }
+        let Some(store) = self.antigravity.as_ref() else {
+            return Exclusions::empty();
+        };
+        if let Some(cached) = self.companions.borrow().get(id) {
+            #[cfg(test)]
+            self.update_stats(|stats| stats.companion_cache_hits += 1);
+            return cached.to_exclusions();
+        }
+        #[cfg(test)]
+        self.update_stats(|stats| stats.companion_cache_misses += 1);
+        let mut matched = Exclusions::empty();
+        let skip_transcripts = !needs_slow_path(&store.path) && {
+            let folder = self.folder_info(&antigravity::brain_dir(&store.path, id));
+            !folder.can_have_children && !folder.flags.has(FolderFlags::HAS_LISTED_DESCENDANTS)
+        };
+        for path in antigravity::top_level_paths(&store.path, id) {
+            self.match_companion_leaf(&path, &mut matched);
+        }
+        if !skip_transcripts {
+            for path in antigravity::export_paths(&store.path, id) {
+                self.match_companion_leaf(&path, &mut matched);
             }
         }
         self.restore_metadata(&mut matched);
+        self.companions
+            .borrow_mut()
+            .insert(id.to_owned(), CachedMatch::from_exclusions(&matched));
         matched
+    }
+
+    fn apply_skipped_chat_folder(&self, chat_abs: &Path, matched: &mut Exclusions) -> bool {
+        if needs_slow_path(chat_abs) {
+            return false;
+        }
+        let folder = self.folder_info(chat_abs);
+        if folder.can_have_children || folder.flags.has(FolderFlags::HAS_LISTED_CHILDREN) {
+            return false;
+        }
+        matched.sessions.extend(folder.sessions.iter().cloned());
+        if folder.flags.has(FolderFlags::UNDER_ROOT) {
+            matched
+                .sessions
+                .extend(self.archive_companion_sessions.iter().cloned());
+        }
+        matched.paths.extend(folder.paths.iter().cloned());
+        drop(folder);
+        self.restore_metadata(matched);
+        true
     }
 
     // Archive format detection opens files before it knows which reader owns them.
@@ -1272,11 +1602,14 @@ impl<'a> ExclusionMatcher<'a> {
         } else {
             self.listed_companions(&antigravity::session_id_from_path(path))
         };
-        for companion in [path.with_extension("settings.json"), chat.join("meta.json")]
-            .into_iter()
-            .chain(sqlite::dependencies(&chat.join("store.db")))
-        {
-            matched.extend(self.matching_path(&companion));
+        matched.extend(self.matching_path(&path.with_extension("settings.json")));
+        let chat_abs = self.absolute(&chat);
+        if !self.apply_skipped_chat_folder(&chat_abs, &mut matched) {
+            for companion in std::iter::once(chat.join("meta.json"))
+                .chain(sqlite::dependencies(&chat.join("store.db")))
+            {
+                matched.extend(self.matching_path(&companion));
+            }
         }
         matched
     }
@@ -1345,6 +1678,7 @@ impl<'a> ExclusionMatcher<'a> {
     fn refresh_paths(&self) {
         self.folders.borrow_mut().clear();
         self.paths.borrow_mut().clear();
+        self.companions.borrow_mut().clear();
     }
 
     fn compute_matching_path(&self, absolute: &Path, kind: LeafKind) -> Exclusions {
@@ -1354,7 +1688,9 @@ impl<'a> ExclusionMatcher<'a> {
         let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
             return self.matching_path_slow(absolute);
         };
-        let stat = if matches!(kind, LeafKind::NonSymlink) && self.exclusions.identities.is_empty()
+        let folder = self.folder_info(parent);
+        let stat = if !folder.can_have_children
+            || (matches!(kind, LeafKind::NonSymlink) && self.exclusions.identities.is_empty())
         {
             None
         } else {
@@ -1362,6 +1698,7 @@ impl<'a> ExclusionMatcher<'a> {
             self.record_lstat(true);
             match rfs::lstat(absolute) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    drop(folder);
                     return self.matching_path_slow(absolute);
                 }
                 Ok(stat) => Some(stat),
@@ -1369,7 +1706,6 @@ impl<'a> ExclusionMatcher<'a> {
             }
         };
 
-        let folder = self.folder_info(parent);
         let mut matched = Exclusions::empty();
         if !folder.sessions.is_empty() {
             matched.sessions.extend(folder.sessions.iter().cloned());
@@ -1395,8 +1731,9 @@ impl<'a> ExclusionMatcher<'a> {
             }
             // APFS may store a different case or Unicode form than the candidate spelling.
             if cfg!(target_os = "macos")
+                && folder.can_have_children
                 && (stat.is_some() || matches!(kind, LeafKind::NonSymlink))
-                && let Ok(canonical) = fs::canonicalize(absolute).map(without_data_volume)
+                && let Ok(canonical) = self.canonicalize(absolute).map(without_data_volume)
             {
                 self.match_leaf_with_twin(&canonical, &mut matched);
             }
@@ -1598,6 +1935,13 @@ impl<'a> Guard<'a> {
 
     pub(crate) fn refresh_paths(&self) {
         self.matcher.refresh_paths();
+    }
+
+    pub(crate) fn without_recording<R>(&self, f: impl FnOnce() -> R) -> R {
+        let saved = self.met.take();
+        let result = f();
+        self.met.replace(saved);
+        result
     }
 
     pub(crate) fn excluded(&self) -> Error {
@@ -2741,5 +3085,290 @@ mod tests {
             no_id_cached.matching_path_checked(&fx.open_file, LeafKind::NonSymlink),
             no_id_fresh.matching_path(&fx.open_file)
         );
+    }
+
+    #[test]
+    fn missing_nested_dirs_and_archive_companions_avoid_redundant_syscalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let archive = dir.path().join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        roots.archive = Some(archive.clone());
+        let ag = &roots.antigravity_data;
+        fs::create_dir_all(ag.join("brain")).unwrap();
+        let held = dir.path().join("held");
+        fs::write(&held, b"secret").unwrap();
+        let listed_chat = archive.join("listed-chat");
+        let listed_meta = archive.join("meta-chat/meta.json");
+        let exclusions = list(
+            &["codex:meta"],
+            &[held, listed_chat.clone(), listed_meta.clone()],
+        );
+        let matcher = exclusions.matcher(&roots, dir.path());
+
+        // Warm up live root folders so the assertion measures only the missing nested path.
+        let _ = matcher.folder_info(&ag.join("brain"));
+        let _ = matcher.folder_info(&archive);
+        let before = matcher.stats.get();
+        let deep_missing = ag.join("brain/missing-id/.system_generated/logs/transcript.jsonl");
+        assert!(matcher.matching_path(&deep_missing).is_empty());
+        let after_deep = matcher.stats.get();
+        assert_eq!(
+            after_deep.total_lstat_calls - before.total_lstat_calls,
+            1,
+            "only brain/missing-id should be stat'd when missing"
+        );
+        assert_eq!(after_deep.leaf_lstat_calls, before.leaf_lstat_calls);
+        assert_eq!(
+            after_deep.realpath_calls, before.realpath_calls,
+            "nested missing path must not call realpath: {after_deep:?}"
+        );
+
+        let missing_archive = archive.join("plain.jsonl");
+        for sub in ["conversations", "annotations", "brain"] {
+            let _ = matcher.folder_info(&ag.join(sub));
+        }
+        let before_arch = matcher.stats.get();
+        let plain_matches = matcher.archive_companions(&missing_archive);
+        let after_arch = matcher.stats.get();
+        assert_eq!(
+            plain_matches.sessions,
+            BTreeSet::from(["codex:meta".parse().unwrap()])
+        );
+        assert!(plain_matches.paths.is_empty());
+        assert_eq!(after_arch.realpath_calls, before_arch.realpath_calls);
+        assert_eq!(
+            after_arch.total_lstat_calls - before_arch.total_lstat_calls,
+            // brain/plain + plain.settings.json + plain folder; meta.json & store.db* skipped.
+            3
+        );
+
+        assert_eq!(
+            matcher
+                .archive_companions(&archive.join("listed-chat.jsonl"))
+                .paths,
+            BTreeSet::from([resolved(&listed_chat)])
+        );
+        assert_eq!(
+            matcher
+                .archive_companions(&archive.join("meta-chat.jsonl"))
+                .paths,
+            BTreeSet::from([resolved(&listed_meta)])
+        );
+
+        let path_only_file = archive.join("file-chat");
+        fs::write(&path_only_file, b"not-a-dir").unwrap();
+        let path_only = list(&[], std::slice::from_ref(&path_only_file));
+        assert!(!path_only.identities.is_empty());
+        let path_only_matcher = path_only.matcher(&roots, dir.path());
+        assert_eq!(
+            path_only_matcher.archive_companions(&archive.join("file-chat.jsonl")),
+            path_only
+        );
+        assert!(path_only_matcher.paths.borrow().len() <= 1);
+    }
+
+    #[test]
+    fn listed_companions_cache_per_id_catch_links_inodes_and_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let ag = &roots.antigravity_data;
+        fs::create_dir_all(ag.join("conversations")).unwrap();
+        fs::create_dir_all(ag.join("annotations")).unwrap();
+        fs::create_dir_all(ag.join("brain")).unwrap();
+
+        let held = dir.path().join("held.db");
+        fs::write(&held, b"secret").unwrap();
+        let held_link = dir.path().join("held-link.db");
+        symlink(&held, &held_link).unwrap();
+        let held_expected = list(&[], std::slice::from_ref(&held_link));
+        let late_held = dir.path().join("late-held.db");
+        let missing_id = "00000000-0000-4000-8000-0000000000c1";
+        let missing_transcript = ag
+            .join("brain")
+            .join(missing_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        let missing_expected = list(&[], std::slice::from_ref(&missing_transcript));
+        let late_expected = list(&[], std::slice::from_ref(&late_held));
+        assert!(late_expected.identities.is_empty());
+        let exclusions = list(&[], &[held_link, missing_transcript, late_held.clone()]);
+        let matcher = exclusions.matcher(&roots, dir.path());
+
+        // Warm up existing live directories once; checking missing companions must not call realpath.
+        for sub in ["conversations", "annotations", "brain"] {
+            let _ = matcher.folder_info(&ag.join(sub));
+        }
+        let absent_id = "00000000-0000-4000-8000-0000000000c2";
+        let before_first = matcher.stats.get();
+        let first = matcher.listed_companions(absent_id);
+        assert!(first.is_empty());
+        let after_first = matcher.stats.get();
+        assert_eq!(after_first.companion_cache_misses, 1);
+        assert_eq!(after_first.companion_cache_hits, 0);
+        assert_eq!(after_first.realpath_calls, before_first.realpath_calls);
+
+        assert!(matcher.listed_companions(absent_id).is_empty());
+        let after_second = matcher.stats.get();
+        assert_eq!(after_second.companion_cache_misses, 1);
+        assert_eq!(after_second.companion_cache_hits, 1);
+        assert_eq!(
+            after_second.total_lstat_calls,
+            after_first.total_lstat_calls
+        );
+        assert_eq!(after_second.realpath_calls, after_first.realpath_calls);
+
+        assert_eq!(matcher.listed_companions(missing_id), missing_expected);
+        let misses_before_matched_hit = matcher.stats.get().companion_cache_misses;
+        let hits_before_matched_hit = matcher.stats.get().companion_cache_hits;
+        assert_eq!(matcher.listed_companions(missing_id), missing_expected);
+        assert_eq!(
+            matcher.stats.get().companion_cache_misses,
+            misses_before_matched_hit
+        );
+        assert_eq!(
+            matcher.stats.get().companion_cache_hits,
+            hits_before_matched_hit + 1
+        );
+
+        let db_link = ag.join("conversations").join(format!("{absent_id}.db"));
+        symlink(&held, &db_link).unwrap();
+        matcher.refresh_paths();
+        assert_eq!(matcher.listed_companions(absent_id), held_expected);
+        assert_eq!(matcher.stats.get().companion_cache_misses, 3);
+        fs::remove_file(&db_link).unwrap();
+
+        fs::write(&late_held, b"late").unwrap();
+        let late_id = "00000000-0000-4000-8000-0000000000c5";
+        let late_link = ag.join("conversations").join(format!("{late_id}.db"));
+        symlink(&late_held, &late_link).unwrap();
+        matcher.refresh_paths();
+        assert_eq!(matcher.listed_companions(late_id), late_expected);
+
+        let wal_id = "00000000-0000-4000-8000-0000000000c3";
+        let wal_hardlink = ag.join("conversations").join(format!("{wal_id}.db-wal"));
+        fs::hard_link(&held, &wal_hardlink).unwrap();
+        matcher.refresh_paths();
+        assert_eq!(matcher.listed_companions(wal_id), held_expected);
+
+        let nested_id = "00000000-0000-4000-8000-0000000000c4";
+        let nested_log = ag
+            .join("brain")
+            .join(nested_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(nested_log.parent().unwrap()).unwrap();
+        symlink(&held, &nested_log).unwrap();
+        matcher.refresh_paths();
+        assert_eq!(matcher.listed_companions(nested_id), held_expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn listed_companions_handle_macos_case_and_non_ascii_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let ag = &roots.antigravity_data;
+        fs::create_dir_all(ag.join("conversations")).unwrap();
+        fs::create_dir_all(ag.join("brain")).unwrap();
+
+        let id = "00000000-0000-4000-8000-0000000000ab";
+        let listed_upper = ag
+            .join("brain")
+            .join(id.to_ascii_uppercase())
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(listed_upper.parent().unwrap()).unwrap();
+        fs::write(&listed_upper, b"{}").unwrap();
+        let existing_cap = ag.join("conversations").join("CapCase.db");
+        fs::write(&existing_cap, b"db").unwrap();
+        let non_ascii_ancestor = dir.path().join("other/caf\u{00e9}/notes.txt");
+        let missing_upper_id = "00000000-0000-4000-8000-0000000000AD";
+        let missing_upper_path = ag
+            .join("brain")
+            .join(missing_upper_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        let exclusions = list(
+            &[],
+            &[
+                listed_upper.clone(),
+                existing_cap.clone(),
+                non_ascii_ancestor,
+                missing_upper_path,
+            ],
+        );
+        let matcher = exclusions.matcher(&roots, dir.path());
+        assert_eq!(
+            matcher.listed_companions(id).entries(),
+            vec![resolved(&listed_upper).display().to_string()]
+        );
+        assert_eq!(
+            matcher.listed_companions("capcase").entries(),
+            vec![resolved(&existing_cap).display().to_string()]
+        );
+        let missing_brain_lower = ag.join("brain").join(missing_upper_id.to_ascii_lowercase());
+        assert!(
+            matcher
+                .folder_info(&missing_brain_lower)
+                .flags
+                .has(FolderFlags::HAS_LISTED_DESCENDANTS)
+        );
+        let unrelated_brain = ag.join("brain/00000000-0000-4000-8000-0000000000ae");
+        assert!(
+            !matcher
+                .folder_info(&unrelated_brain)
+                .flags
+                .has(FolderFlags::HAS_LISTED_DESCENDANTS)
+        );
+        let under_non_ascii = dir.path().join("other/cafe\u{0301}");
+        assert!(
+            matcher
+                .folder_info(&under_non_ascii)
+                .flags
+                .has(FolderFlags::HAS_LISTED_DESCENDANTS)
+        );
+    }
+
+    #[test]
+    fn regular_file_and_dangling_symlink_parents_match_slow_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let file_parent = dir.path().join("regular");
+        let held = dir.path().join("held");
+        let gone_target = dir.path().join("gone-target");
+        let dangling = dir.path().join("dangling");
+        let dangling_moved = dir.path().join("dangling-moved");
+        fs::write(&file_parent, b"file").unwrap();
+        fs::write(&held, b"held").unwrap();
+        fs::write(&gone_target, b"temp").unwrap();
+        symlink(&gone_target, &dangling).unwrap();
+        let hard = dir.path().join("hard");
+        fs::hard_link(&held, &hard).unwrap();
+        let exclusions = list(&[], &[file_parent.clone(), held, dangling.clone()]);
+        fs::remove_file(&gone_target).unwrap();
+        fs::rename(&dangling, &dangling_moved).unwrap();
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let oracle = exclusions.matcher(&roots, dir.path());
+        for path in [
+            file_parent.join("child"),
+            hard.join("child"),
+            dangling_moved.join("child"),
+        ] {
+            let fast = matcher.matching_path(&path);
+            let slow = oracle.matching_path_slow(&path);
+            assert_eq!(fast, slow, "{}", path.display());
+            assert!(!fast.is_empty(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn folder_info_handles_deep_paths_iteratively() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let exclusions = list(&["codex:secret"], &[]);
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..500 {
+            deep.push("d");
+        }
+        deep.push("leaf.jsonl");
+        assert!(matcher.matching_path(&deep).is_empty());
     }
 }
