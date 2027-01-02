@@ -25,8 +25,8 @@ use crate::{
     Timestamp, TitleOrigin,
 };
 use crate::{exclude::Guard, sources::Inventory};
-pub(crate) use discovery::local_paths;
 use discovery::{Policy, ReadGuard, legacy};
+pub(crate) use discovery::{brain_dir, export_paths, local_paths, top_level_paths};
 pub(crate) use lineage::{Lineage, visible_lineage};
 use metadata::{
     Annotation, Summary, malformed_metadata, needs_recheck, read_annotation, read_summary,
@@ -155,16 +155,17 @@ fn walk_archive(policy: &Policy, root: &Path, files: &mut Vec<PathBuf>) -> Resul
         for entry in fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
             let entry = entry.map_err(|e| io(&dir, e))?;
             let path = entry.path();
-            if policy.guard.hides(&path)
-                | (path.extension().is_some_and(|ext| ext == "jsonl") && policy.skip_file(&path))
-            {
+            if policy.guard.hides(&path) {
                 continue;
             }
-            let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
+            let ty = entry.file_type().map_err(|e| io(&path, e))?;
             if ty.is_dir() {
-                dirs.push(entry.path());
-            } else if ty.is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl") {
-                files.push(entry.path());
+                dirs.push(path);
+            } else if ty.is_file()
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && !policy.skip_file(&path)
+            {
+                files.push(path);
             }
         }
     }
@@ -1079,18 +1080,20 @@ impl Source for Antigravity {
     fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
         let policy = Policy::new(self, &self.bound, None, None).ok()?;
         let mut deps = policy.checked(raw).ok()?;
+        let path = deps.transcript.as_deref()?;
+        let found = raw
+            .dependencies
+            .iter()
+            .map(PathBuf::as_path)
+            .find(|p| *p == path)?;
+        if !self.bound.indexing && !matches!(native_state(&deps), Native::Absent) {
+            return None;
+        }
         policy.check_lineage(raw, &mut deps, false).ok()?;
         if deps.lineage_failure.is_some() {
             return None;
         }
-        if !self.bound.indexing && !matches!(native_state(&deps), Native::Absent) {
-            return None;
-        }
-        let path = deps.transcript.as_deref()?;
-        raw.dependencies
-            .iter()
-            .map(PathBuf::as_path)
-            .find(|p| *p == path)
+        Some(found)
     }
 
     fn drifted(&self, raw: &RawSession) -> bool {
@@ -1864,5 +1867,689 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)));
+    }
+
+    fn setup_fts_store(dir: &Path, ids: &[&str]) -> (DiscoveryContext, rusqlite::Connection) {
+        let ctx = DiscoveryContext::new(crate::resolve_roots(dir, &BTreeMap::new()).unwrap(), 0)
+            .with_indexing()
+            .with_exclusions(
+                crate::Exclusions::new(
+                    BTreeSet::from([SessionKey {
+                        agent: Agent::Antigravity,
+                        id: "top".into(),
+                    }]),
+                    [],
+                )
+                .unwrap(),
+            );
+        let root = &ctx.roots.antigravity_data;
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        let index = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(
+                     conversation_id TEXT,
+                     title TEXT,
+                     workspace_uris TEXT,
+                     parent_conversation_id TEXT,
+                     step_count INTEGER
+                 );
+                 CREATE TABLE conversation_parents(
+                     conversation_id TEXT,
+                     parent_id TEXT
+                 );
+                 CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                     conversation_id,
+                     chunk_index,
+                     title,
+                     archived,
+                     workspace
+                 );",
+            )
+            .unwrap();
+        for id in ids {
+            let native = rusqlite::Connection::open(native_database(root, id)).unwrap();
+            native
+                .execute_batch(
+                    "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
+                     INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
+                )
+                .unwrap();
+        }
+        (ctx, index)
+    }
+
+    #[test]
+    fn indexed_parent_queries_links_without_scanning_conversations_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, index) = setup_fts_store(dir.path(), &[]);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('primary', NULL, NULL, 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('secondary', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_parents VALUES ('secondary', 'parent-from-table');
+                 INSERT INTO conversation_summaries VALUES ('plain', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('dup', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('dup', NULL, NULL, 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('blob-dup', NULL, NULL, 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('blob-dup', NULL, NULL, CAST('blob-dup' AS BLOB), 1);
+                 INSERT INTO conversation_parents VALUES ('primary', 'ignored-secondary');
+                 INSERT INTO conversation_summaries VALUES ('bad', NULL, NULL, X'0102', 1);
+                 INSERT INTO conversations_fts VALUES ('plain', -1, 'FTS', 1, 'file:///ws');",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let policy = Policy::new(&reader, &ctx, None, None).unwrap();
+        let db = ctx.roots.antigravity_data.join("conversation_summaries.db");
+        let (snap, _) = snapshot_summaries(&policy, &db, None)
+            .ok()
+            .unwrap()
+            .unwrap();
+
+        metadata::FTS_SCANS.set(0);
+        assert_eq!(
+            metadata::indexed_parent(&policy, &db, Some(&snap), "primary")
+                .unwrap()
+                .as_deref(),
+            Some("top")
+        );
+        assert_eq!(
+            metadata::indexed_parent(&policy, &db, Some(&snap), "secondary")
+                .unwrap()
+                .as_deref(),
+            Some("parent-from-table")
+        );
+        assert_eq!(
+            metadata::indexed_parent(&policy, &db, Some(&snap), "plain").unwrap(),
+            None
+        );
+        assert_eq!(
+            metadata::indexed_parent(&policy, &db, Some(&snap), "dup")
+                .unwrap()
+                .as_deref(),
+            Some("top")
+        );
+        assert!(metadata::indexed_parent(&policy, &db, Some(&snap), "blob-dup").is_err());
+        assert!(metadata::indexed_parent(&policy, &db, Some(&snap), "bad").is_err());
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+    }
+
+    #[test]
+    fn transcript_skips_lineage_and_fts_for_native_only_and_checks_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, index) = setup_fts_store(dir.path(), &["native-only", "dual"]);
+        let root = &ctx.roots.antigravity_data;
+        let exp_logs = export_logs(root, "export-only");
+        fs::create_dir_all(&exp_logs).unwrap();
+        fs::write(
+            exp_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+        let dual_logs = export_logs(root, "dual");
+        fs::create_dir_all(&dual_logs).unwrap();
+        fs::write(
+            dual_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+        let sub_logs = export_logs(root, "hidden-export");
+        fs::create_dir_all(&sub_logs).unwrap();
+        fs::write(
+            sub_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('native-only', 'N', 'file:///n', NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('dual', 'D', 'file:///d', NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('export-only', 'E', 'file:///e', NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('hidden-export', 'H', 'file:///h', NULL, 1);
+                 INSERT INTO conversations_fts VALUES ('native-only', -1, 'N', 0, 'file:///n');",
+            )
+            .unwrap();
+        let found = Antigravity::new(&ctx).discover(&ctx).unwrap();
+        let raw_native = found
+            .sessions
+            .iter()
+            .find(|s| s.key.id == "native-only")
+            .unwrap();
+        let raw_export = found
+            .sessions
+            .iter()
+            .find(|s| s.key.id == "export-only")
+            .unwrap();
+        let raw_hidden = found
+            .sessions
+            .iter()
+            .find(|s| s.key.id == "hidden-export")
+            .unwrap();
+
+        let fresh_reader = Antigravity::new(&ctx);
+        metadata::FTS_SCANS.set(0);
+        sqlite::BEFORE_COPY.set(Some(Box::new(|| {
+            panic!("native-only transcript() must not snapshot databases")
+        })));
+        assert_eq!(fresh_reader.transcript(raw_native), None);
+        assert!(sqlite::BEFORE_COPY.take().is_some());
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+
+        let non_indexing_ctx =
+            DiscoveryContext::new(ctx.roots.clone(), 0).with_exclusions(ctx.exclusions().clone());
+        let non_indexing = Antigravity::new(&non_indexing_ctx);
+        let non_found = non_indexing.discover(&non_indexing_ctx).unwrap();
+        let non_raw_dual = non_found
+            .sessions
+            .iter()
+            .find(|s| s.key.id == "dual")
+            .unwrap();
+        sqlite::BEFORE_COPY.set(Some(Box::new(|| {
+            panic!("non-indexing dual transcript() must not snapshot databases")
+        })));
+        assert_eq!(non_indexing.transcript(non_raw_dual), None);
+        assert!(sqlite::BEFORE_COPY.take().is_some());
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+
+        assert_eq!(
+            fresh_reader.transcript(raw_export),
+            Some(exp_logs.join("transcript.jsonl").as_path())
+        );
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+
+        index
+            .execute(
+                "UPDATE conversation_summaries SET parent_conversation_id='top' WHERE conversation_id='hidden-export'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(fresh_reader.transcript(raw_hidden), None);
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+    }
+
+    #[test]
+    fn strict_parse_scans_fts_once_after_summaries_change_and_preserves_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, index) = setup_fts_store(dir.path(), &["s1", "s2", "s3", "dup"]);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('s1', NULL, NULL, NULL, 0);
+                 INSERT INTO conversation_summaries VALUES ('s2', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('s3', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('dup', NULL, NULL, NULL, 1);
+                 INSERT INTO conversations_fts VALUES ('s1', -1, 'Title 1', 1, 'file:///ws1');
+                 INSERT INTO conversations_fts VALUES ('s2', -1, 'Title 2', 0, 'file:///ws2');
+                 INSERT INTO conversations_fts VALUES ('s3', -1, 'Title 3', 1, 'file:///ws3');
+                 INSERT INTO conversations_fts VALUES ('dup', -1, 'A', 0, 'file:///a');
+                 INSERT INTO conversations_fts VALUES ('dup', -1, 'B', 1, 'file:///b');",
+            )
+            .unwrap();
+        let history = ctx.roots.antigravity_data.join("history.jsonl");
+        fs::write(&history, "").unwrap();
+        let reader = Antigravity::new(&ctx);
+        metadata::FTS_SCANS.set(0);
+        let found = reader.discover(&ctx).unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 1);
+        metadata::FTS_SCANS.set(0);
+        let _ = reader.discover(&ctx).unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+        let by_id = |id: &str| found.sessions.iter().find(|s| s.key.id == id).unwrap();
+        fs::write(&history, "{}\n").unwrap();
+        metadata::FTS_SCANS.set(0);
+        let _ = reader.discover(&ctx).unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+        let parsed_s1 = reader
+            .parse(by_id("s1"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+        assert_eq!(parsed_s1.session.title.as_deref(), Some("Title 1"));
+        assert!(parsed_s1.session.archived);
+        assert_eq!(parsed_s1.session.cwd.as_deref(), Some(Path::new("/ws1")));
+
+        index
+            .execute(
+                "UPDATE conversation_summaries SET step_count=1 WHERE conversation_id='s1'",
+                [],
+            )
+            .unwrap();
+        metadata::FTS_SCANS.set(0);
+        let p1 = reader
+            .parse(by_id("s1"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        let p2 = reader
+            .parse(by_id("s2"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        let p3 = reader
+            .parse(by_id("s3"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        let pdup = reader
+            .parse(
+                by_id("dup"),
+                &ParseOptions::default(),
+                None,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 1);
+        assert_eq!(p1.session.title.as_deref(), Some("Title 1"));
+        assert!(p1.session.archived);
+        assert_eq!(p1.session.cwd.as_deref(), Some(Path::new("/ws1")));
+        assert_eq!(p2.session.title.as_deref(), Some("Title 2"));
+        assert!(!p2.session.archived);
+        assert_eq!(p2.session.cwd.as_deref(), Some(Path::new("/ws2")));
+        assert_eq!(p3.session.title.as_deref(), Some("Title 3"));
+        assert!(p3.session.archived);
+        assert_eq!(p3.session.cwd.as_deref(), Some(Path::new("/ws3")));
+        assert!(
+            pdup.diagnostics
+                .iter()
+                .any(|d| d.code == "malformed_metadata")
+        );
+
+        index
+            .execute(
+                "UPDATE conversation_summaries SET parent_conversation_id='top' WHERE conversation_id='s2'",
+                [],
+            )
+            .unwrap();
+        let hidden = reader.parse(by_id("s2"), &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after listed parent appeared")
+        });
+        assert!(matches!(hidden, Err(Error::Excluded(ref entries)) if entries == ctx.exclusions()));
+    }
+
+    #[test]
+    fn parse_does_not_leak_unrelated_exclusions_and_reuses_catalog_without_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_ctx, index) = setup_fts_store(dir.path(), &["s1", "s2"]);
+        let top_only = crate::Exclusions::new(
+            BTreeSet::from([SessionKey {
+                agent: Agent::Antigravity,
+                id: "top".into(),
+            }]),
+            [],
+        )
+        .unwrap();
+        let with_unrelated = crate::Exclusions::new(
+            BTreeSet::from([
+                SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top".into(),
+                },
+                SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "unrelated".into(),
+                },
+            ]),
+            [],
+        )
+        .unwrap();
+        let ctx = DiscoveryContext::new(base_ctx.roots.clone(), 0)
+            .with_indexing()
+            .with_exclusions(with_unrelated);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('s1', NULL, NULL, NULL, 0);
+                 INSERT INTO conversation_summaries VALUES ('s2', NULL, NULL, NULL, 1);
+                 INSERT INTO conversations_fts VALUES ('s1', -1, 'T1', 0, 'file:///ws1');
+                 INSERT INTO conversations_fts VALUES ('s2', -1, 'T2', 0, 'file:///ws2');",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let by_id = |id: &str| found.sessions.iter().find(|s| s.key.id == id).unwrap();
+        index
+            .execute(
+                "UPDATE conversation_summaries SET parent_conversation_id='top' WHERE conversation_id='s2'",
+                [],
+            )
+            .unwrap();
+        let hidden = reader.parse(by_id("s2"), &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after listed parent appeared")
+        });
+        assert!(matches!(hidden, Err(Error::Excluded(ref entries)) if entries == &top_only));
+
+        let open_ctx = DiscoveryContext::new(base_ctx.roots, 0).with_indexing();
+        let open_reader = Antigravity::new(&open_ctx);
+        let open_found = open_reader.discover(&open_ctx).unwrap();
+        let open_by_id = |id: &str| open_found.sessions.iter().find(|s| s.key.id == id).unwrap();
+        index
+            .execute(
+                "UPDATE conversation_summaries SET step_count=1 WHERE conversation_id='s1'",
+                [],
+            )
+            .unwrap();
+        metadata::FTS_SCANS.set(0);
+        let _ = open_reader
+            .parse(
+                open_by_id("s1"),
+                &ParseOptions::default(),
+                None,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let _ = open_reader
+            .parse(
+                open_by_id("s2"),
+                &ParseOptions::default(),
+                None,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 1);
+    }
+
+    #[test]
+    fn populate_summaries_bails_out_cleanly_on_invalid_id_and_recovers_after_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, index) = setup_fts_store(dir.path(), &["s1", "s2"]);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('s1', NULL, NULL, NULL, 0);
+                 INSERT INTO conversation_summaries VALUES ('s2', NULL, NULL, NULL, 1);
+                 INSERT INTO conversations_fts VALUES ('s1', -1, 'T1', 0, 'file:///ws1');
+                 INSERT INTO conversations_fts VALUES ('s2', -1, 'T2', 0, 'file:///ws2');",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let by_id = |id: &str| found.sessions.iter().find(|s| s.key.id == id).unwrap();
+
+        index
+            .execute(
+                "INSERT INTO conversation_summaries VALUES ('bad/id', NULL, NULL, NULL, 0)",
+                [],
+            )
+            .unwrap();
+        metadata::FTS_SCANS.set(0);
+        let _ = reader
+            .parse(by_id("s1"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        let _ = reader
+            .parse(by_id("s2"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 2);
+
+        index
+            .execute(
+                "DELETE FROM conversation_summaries WHERE conversation_id='bad/id'",
+                [],
+            )
+            .unwrap();
+        metadata::FTS_SCANS.set(0);
+        let _ = reader
+            .parse(by_id("s1"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        let _ = reader
+            .parse(by_id("s2"), &ParseOptions::default(), None, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(metadata::FTS_SCANS.get(), 1);
+    }
+
+    #[test]
+    fn catalog_memo_rechecks_hidden_ancestor_visibility_without_blocking_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_ctx, index) = setup_fts_store(dir.path(), &["child", "sibling"]);
+        let secret = dir.path().join("secret.pbtxt");
+        fs::write(&secret, "title: \"mid\"\n").unwrap();
+        let mid_ann = base_ctx
+            .roots
+            .antigravity_data
+            .join("annotations/mid.pbtxt");
+        fs::create_dir_all(mid_ann.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &mid_ann).unwrap();
+        let top_only = crate::Exclusions::new(
+            BTreeSet::from([SessionKey {
+                agent: Agent::Antigravity,
+                id: "top".into(),
+            }]),
+            [],
+        )
+        .unwrap();
+        let exclusions = crate::Exclusions::new(
+            BTreeSet::from([SessionKey {
+                agent: Agent::Antigravity,
+                id: "top".into(),
+            }]),
+            [secret],
+        )
+        .unwrap();
+        let ctx = DiscoveryContext::new(base_ctx.roots, 0)
+            .with_indexing()
+            .with_exclusions(exclusions);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('mid', 'Mid', 'file:///m', 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('child', 'Child', 'file:///c', 'mid', 1);
+                 INSERT INTO conversation_summaries VALUES ('sibling', 'Sibling', 'file:///s', NULL, 1);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let by_id = |id: &str| found.sessions.iter().find(|s| s.key.id == id).unwrap();
+
+        fs::remove_file(&mid_ann).unwrap();
+        metadata::FTS_SCANS.set(0);
+        let hidden = reader.parse(by_id("child"), &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after hidden intermediate ancestor reopened")
+        });
+        assert!(matches!(hidden, Err(Error::Excluded(ref entries)) if entries == &top_only));
+        let sibling = reader
+            .parse(
+                by_id("sibling"),
+                &ParseOptions::default(),
+                None,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(sibling.session.title.as_deref(), Some("Sibling"));
+        assert_eq!(metadata::FTS_SCANS.get(), 0);
+    }
+
+    #[test]
+    fn native_link_to_reopened_hidden_ancestor_rechecks_summary_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_ctx, index) = setup_fts_store(dir.path(), &["child"]);
+        let child_db =
+            rusqlite::Connection::open(native_database(&base_ctx.roots.antigravity_data, "child"))
+                .unwrap();
+        child_db
+            .execute_batch(
+                "CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);
+                 INSERT INTO trajectory_metadata_blob VALUES ('main', X'32036d6964');",
+            )
+            .unwrap();
+        let secret = dir.path().join("secret.pbtxt");
+        fs::write(&secret, "title: \"mid\"\n").unwrap();
+        let mid_ann = base_ctx
+            .roots
+            .antigravity_data
+            .join("annotations/mid.pbtxt");
+        fs::create_dir_all(mid_ann.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &mid_ann).unwrap();
+        let top_only = crate::Exclusions::new(
+            BTreeSet::from([SessionKey {
+                agent: Agent::Antigravity,
+                id: "top".into(),
+            }]),
+            [],
+        )
+        .unwrap();
+        let exclusions = crate::Exclusions::new(
+            BTreeSet::from([SessionKey {
+                agent: Agent::Antigravity,
+                id: "top".into(),
+            }]),
+            [secret],
+        )
+        .unwrap();
+        let ctx = DiscoveryContext::new(base_ctx.roots, 0)
+            .with_indexing()
+            .with_exclusions(exclusions);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('mid', 'Mid', 'file:///m', 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('child', 'Child', 'file:///c', NULL, 1);",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let found = reader.discover(&ctx).unwrap();
+        let raw_child = found.sessions.iter().find(|s| s.key.id == "child").unwrap();
+
+        fs::remove_file(&mid_ann).unwrap();
+        let hidden = reader.parse(raw_child, &ParseOptions::default(), None, &mut |_| {
+            panic!("emitted after native-linked hidden ancestor reopened")
+        });
+        assert!(matches!(hidden, Err(Error::Excluded(ref entries)) if entries == &top_only));
+        assert_eq!(reader.transcript(raw_child), None);
+        assert!(reader.drifted(raw_child));
+    }
+
+    #[test]
+    fn catalog_and_indexed_parent_agree_on_duplicate_parent_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, index) = setup_fts_store(dir.path(), &["dup"]);
+        index
+            .execute_batch(
+                "INSERT INTO conversation_summaries VALUES ('dup', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_summaries VALUES ('dup', NULL, NULL, 'top', 1);
+                 INSERT INTO conversation_summaries VALUES ('blob-dup', NULL, NULL, 'visible', 1);
+                 INSERT INTO conversation_summaries VALUES ('blob-dup', NULL, NULL, CAST('blob-dup' AS BLOB), 1);
+                 INSERT INTO conversation_summaries VALUES ('cp-dup', NULL, NULL, NULL, 1);
+                 INSERT INTO conversation_parents VALUES ('cp-dup', 'visible');
+                 INSERT INTO conversation_parents VALUES ('cp-dup', X'0102');",
+            )
+            .unwrap();
+        let reader = Antigravity::new(&ctx);
+        let strict_found = reader.discover(&ctx).unwrap();
+        assert!(strict_found.sessions.iter().all(|s| s.key.id != "dup"));
+
+        let open_ctx =
+            DiscoveryContext::new(ctx.roots.clone(), 0).with_exclusions(ctx.exclusions().clone());
+        let non_strict_found = Antigravity::new(&open_ctx).discover(&open_ctx).unwrap();
+        assert!(non_strict_found.sessions.iter().all(|s| s.key.id != "dup"));
+
+        let policy = Policy::new(&reader, &ctx, None, None).unwrap();
+        let db = ctx.roots.antigravity_data.join("conversation_summaries.db");
+        let (snap, _) = snapshot_summaries(&policy, &db, None)
+            .ok()
+            .unwrap()
+            .unwrap();
+        let conn = sqlite::open(&snap).unwrap();
+        let ids = serde_json::json!(["dup", "blob-dup", "cp-dup"]).to_string();
+        let (catalog, status) = metadata::catalog_with_status(&conn, &ids, true).unwrap();
+        assert!(!status.any_failed());
+        assert_eq!(catalog["dup"].parent.as_deref(), Some("top"));
+        assert!(catalog["blob-dup"].parent.is_some());
+        assert!(catalog["cp-dup"].parent.is_some());
+        assert!(metadata::indexed_parent(&policy, &db, Some(&snap), "blob-dup").is_err());
+        assert!(metadata::indexed_parent(&policy, &db, Some(&snap), "cp-dup").is_err());
+        let no_excl_ctx = DiscoveryContext::new(ctx.roots.clone(), 0).with_indexing();
+        let no_excl_reader = Antigravity::new(&no_excl_ctx);
+        let policy_with_catalog = Policy::new(&no_excl_reader, &no_excl_ctx, None, None).unwrap();
+        let mut diagnostics = Vec::new();
+        let version = fingerprint(&sqlite::dependencies(&db)).unwrap();
+        policy_with_catalog
+            .summary_ids(&snap, &version, &mut diagnostics)
+            .unwrap();
+        assert_eq!(
+            metadata::indexed_parent(&policy_with_catalog, &db, Some(&snap), "dup")
+                .unwrap()
+                .as_deref(),
+            Some("top")
+        );
+        assert!(
+            metadata::indexed_parent(&policy_with_catalog, &db, Some(&snap), "blob-dup").is_err()
+        );
+        assert!(
+            metadata::indexed_parent(&policy_with_catalog, &db, Some(&snap), "cp-dup").is_err()
+        );
+    }
+
+    #[test]
+    fn targeted_archive_discovery_skips_unrelated_companions_and_keeps_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = fs::canonicalize(dir.path()).unwrap().join("archive");
+        let blocked_dir = archive.join("blocked-dir");
+        let jsonl_dir = archive.join("batch.jsonl");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        let line = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"prompt\"}\n";
+        fs::write(archive.join("target.jsonl"), line).unwrap();
+        fs::write(archive.join("unrelated.jsonl"), line).unwrap();
+        fs::write(blocked_dir.join("target.jsonl"), line).unwrap();
+
+        let mut roots = crate::resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        roots.archive = Some(archive.clone());
+        let ag = &roots.antigravity_data;
+        let unrelated_db = ag.join("conversations/unrelated.db");
+        let unrelated_meta = archive.join("unrelated/meta.json");
+        let unrelated_settings = archive.join("unrelated.settings.json");
+        let target_key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "target".into(),
+        };
+        let base_exclusions = crate::Exclusions::new(
+            BTreeSet::new(),
+            [
+                blocked_dir.clone(),
+                unrelated_db,
+                unrelated_meta,
+                unrelated_settings,
+            ],
+        )
+        .unwrap();
+        let ctx = DiscoveryContext::new(roots.clone(), 0).with_exclusions(base_exclusions);
+        let found = Antigravity::new(&ctx)
+            .inventory(&ctx, None, Some(&target_key))
+            .unwrap();
+        assert_eq!(found.discovery.sessions.len(), 1);
+        assert_eq!(
+            found.discovery.sessions[0].source,
+            archive.join("target.jsonl").to_string_lossy()
+        );
+        let blocked_exclusions =
+            crate::Exclusions::new(BTreeSet::new(), [blocked_dir.clone()]).unwrap();
+        assert_eq!(found.matches.entries, blocked_exclusions);
+
+        fs::remove_file(archive.join("target.jsonl")).unwrap();
+        fs::create_dir_all(&jsonl_dir).unwrap();
+        fs::write(jsonl_dir.join("target.jsonl"), line).unwrap();
+        let nested_found = Antigravity::new(&ctx)
+            .inventory(&ctx, None, Some(&target_key))
+            .unwrap();
+        assert_eq!(nested_found.discovery.sessions.len(), 1);
+        assert_eq!(
+            nested_found.discovery.sessions[0].source,
+            jsonl_dir.join("target.jsonl").to_string_lossy()
+        );
+        assert_eq!(nested_found.matches.entries, blocked_exclusions);
+
+        fs::remove_dir_all(&jsonl_dir).unwrap();
+        fs::write(archive.join("target.jsonl"), line).unwrap();
+
+        let target_meta = archive.join("target/meta.json");
+        let target_exclusions =
+            crate::Exclusions::new(BTreeSet::new(), [blocked_dir, target_meta]).unwrap();
+        let target_ctx =
+            DiscoveryContext::new(roots.clone(), 0).with_exclusions(target_exclusions.clone());
+        let blocked_target = Antigravity::new(&target_ctx)
+            .inventory(&target_ctx, None, Some(&target_key))
+            .unwrap();
+        assert!(blocked_target.discovery.sessions.is_empty());
+        assert_eq!(blocked_target.matches.entries, target_exclusions);
+
+        let root_ctx = DiscoveryContext::new(roots, 0)
+            .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [archive.clone()]).unwrap());
+        let blocked_root = Antigravity::new(&root_ctx)
+            .inventory(&root_ctx, None, Some(&target_key))
+            .unwrap();
+        assert!(blocked_root.discovery.sessions.is_empty());
+        assert!(
+            blocked_root
+                .matches
+                .entries
+                .entries()
+                .contains(&archive.display().to_string())
+        );
     }
 }

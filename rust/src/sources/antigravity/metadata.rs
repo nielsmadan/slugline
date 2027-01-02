@@ -433,12 +433,28 @@ fn decode(row: &rusqlite::Row, id: &str, strict: bool) -> Summary {
     }
 }
 
-pub(super) fn catalog(
+#[cfg(test)]
+thread_local! {
+    pub(super) static FTS_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct CatalogStatus {
+    pub(super) parents_failed: bool,
+    pub(super) fts_failed: bool,
+}
+
+impl CatalogStatus {
+    pub(super) const fn any_failed(self) -> bool {
+        self.parents_failed || self.fts_failed
+    }
+}
+
+pub(super) fn catalog_with_status(
     conn: &rusqlite::Connection,
     ids: &str,
-    policy: &Policy,
-) -> crate::Result<Catalog> {
-    let strict = policy.strict;
+    strict: bool,
+) -> crate::Result<(Catalog, CatalogStatus)> {
     let mut catalog = Catalog::new();
     let cols = index_columns(conn, "conversation_summaries")?;
     if strict {
@@ -468,7 +484,19 @@ pub(super) fn catalog(
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let summary = decode(row, &id, strict);
-            catalog.entry(id).or_insert(summary);
+            match catalog.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(summary);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let existing = slot.get_mut();
+                    existing.errors.parent |= summary.errors.parent;
+                    if existing.parent.is_none() {
+                        existing.parent = summary.parent;
+                        existing.subagent = existing.subagent.or(summary.subagent);
+                    }
+                }
+            }
         }
     }
     let parents = supplement_parents(conn, ids, &mut catalog);
@@ -477,10 +505,23 @@ pub(super) fn catalog(
     } else {
         Ok(())
     };
-    if parents.is_err() {
+    let status = CatalogStatus {
+        parents_failed: parents.is_err(),
+        fts_failed: fts.is_err(),
+    };
+    Ok((catalog, status))
+}
+
+pub(super) fn catalog(
+    conn: &rusqlite::Connection,
+    ids: &str,
+    policy: &Policy,
+) -> crate::Result<Catalog> {
+    let (catalog, status) = catalog_with_status(conn, ids, policy.strict)?;
+    if status.parents_failed {
         policy.parents_failed.set(true);
     }
-    if parents.is_err() || fts.is_err() {
+    if status.any_failed() {
         policy.supplement_failed.set(true);
     }
     Ok(catalog)
@@ -563,15 +604,23 @@ fn supplement_parents(
     catalog: &mut Catalog,
 ) -> crate::Result<()> {
     if !index_columns(conn, "conversation_parents")?.is_empty() {
+        let from_summaries: BTreeSet<String> = catalog
+            .iter()
+            .filter(|(_, summary)| summary.parent.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
         parent_rows(
             conn,
             ids,
             "conversation_parents",
             "parent_id",
             |id, parent| {
+                if from_summaries.contains(&id) {
+                    return;
+                }
                 let summary = catalog.entry(id).or_default();
+                summary.errors.parent |= parent.is_err();
                 if summary.parent.is_none() {
-                    summary.errors.parent |= parent.is_err();
                     summary.parent = parent.unwrap_or_default();
                 }
             },
@@ -672,6 +721,48 @@ pub(crate) fn indexed_parents(
     parents
 }
 
+fn summary_parent(
+    conn: &rusqlite::Connection,
+    id: &str,
+    strict: bool,
+) -> crate::Result<Option<rusqlite::Result<Option<String>>>> {
+    let cols = index_columns(conn, "conversation_summaries")?;
+    if strict {
+        sqlite::require(
+            &cols,
+            &["conversation_id"],
+            "Antigravity conversation summary",
+        )?;
+    }
+    if !cols.contains("conversation_id") {
+        return Ok(None);
+    }
+    let column = if cols.contains("parent_conversation_id") {
+        "parent_conversation_id"
+    } else {
+        "NULL"
+    };
+    let ids = serde_json::json!([id]).to_string();
+    let mut found: Option<rusqlite::Result<Option<String>>> = None;
+    parent_rows(
+        conn,
+        &ids,
+        "conversation_summaries",
+        column,
+        |_row_id, value| {
+            found = match found.take() {
+                None | Some(Ok(None)) => Some(value),
+                Some(Err(err)) => Some(Err(err)),
+                Some(Ok(Some(existing))) => match value {
+                    Err(err) => Some(Err(err)),
+                    Ok(_) => Some(Ok(Some(existing))),
+                },
+            };
+        },
+    )?;
+    Ok(found)
+}
+
 pub(super) fn indexed_parent(
     policy: &Policy,
     database: &Path,
@@ -681,17 +772,18 @@ pub(super) fn indexed_parent(
     if let Some(failure) = policy.summary_failure.get() {
         return Err(failure.clone());
     }
-    let parent = |summary: Option<&Summary>| {
-        let parent = summary.and_then(|row| row.parent.clone());
-        if summary.is_some_and(|row| row.errors.parent)
-            || (parent.is_none() && policy.parents_failed.get())
-        {
+    let check_parent = |found: Option<String>, parent_err: bool| {
+        if parent_err || (found.is_none() && policy.parents_failed.get()) {
             return Err(invalid_summary(database));
         }
-        Ok(parent)
+        Ok(found)
     };
-    if let Some(catalog) = policy.summaries.get() {
-        return parent(catalog.get(id));
+    if let Some(catalog) = policy.summaries() {
+        let row = catalog.get(id);
+        return check_parent(
+            row.and_then(|s| s.parent.clone()),
+            row.is_some_and(|s| s.errors.parent),
+        );
     }
     let Some(snapshot) = snapshot else {
         return Ok(None);
@@ -702,13 +794,27 @@ pub(super) fn indexed_parent(
             "Antigravity summaries database could not be opened",
         )
     })?;
-    let summary = catalog(&connection, &serde_json::json!([id]).to_string(), policy)
+    let (found, parent_err) = match summary_parent(&connection, id, policy.strict)
         .map_err(|_| invalid_summary(database))?
-        .remove(id)
-        .unwrap_or_default();
-    let result = parent(Some(&summary));
-    policy.queried.borrow_mut().insert(id.to_owned(), summary);
-    result
+    {
+        Some(Ok(parent)) => (parent, false),
+        Some(Err(_)) => (None, true),
+        None => (None, false),
+    };
+    if found.is_some() {
+        return check_parent(found, parent_err);
+    }
+    let ids = serde_json::json!([id]).to_string();
+    let mut parents = Catalog::new();
+    if supplement_parents(&connection, &ids, &mut parents).is_err() {
+        policy.parents_failed.set(true);
+        policy.supplement_failed.set(true);
+    }
+    let row = parents.get(id);
+    check_parent(
+        row.and_then(|s| s.parent.clone()),
+        parent_err || row.is_some_and(|s| s.errors.parent),
+    )
 }
 
 fn supplement_fts(
@@ -720,6 +826,8 @@ fn supplement_fts(
     if !cols.contains("conversation_id") || !cols.contains("chunk_index") {
         return Ok(());
     }
+    #[cfg(test)]
+    FTS_SCANS.set(FTS_SCANS.get() + 1);
     let sql = format!(
         "SELECT conversation_id,{},{},{} FROM conversations_fts WHERE {FILTER} AND chunk_index=-1 ORDER BY rowid DESC",
         sqlite::optional(&cols, "archived"),
@@ -797,7 +905,7 @@ pub(super) fn read_summary(
     if let Some(failure) = policy.summary_failure.get() {
         return (Summary::default(), Some(failure.clone()));
     }
-    if let Some(catalog) = policy.summaries.get() {
+    if let Some(catalog) = policy.summaries() {
         return lineage(policy, database, id, |key| {
             query_conversation(
                 policy,
@@ -851,9 +959,6 @@ pub(super) fn read_summary(
         );
     };
     lineage(policy, database, id, |key| {
-        if let Some(summary) = policy.queried.borrow_mut().remove(key) {
-            return query_conversation(policy, Some(&tx), database, key, summary);
-        }
         catalog(&tx, &serde_json::json!([key]).to_string(), policy).map_or_else(
             |_| (Summary::default(), Some(invalid_summary(database))),
             |mut rows| {
