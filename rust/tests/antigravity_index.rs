@@ -3403,3 +3403,138 @@ fn transcript_warning_names_an_incomplete_last_line() {
     let message = "Antigravity transcript contains 1 malformed records: 1 incomplete last line";
     assert_native_diagnostic(&ctx, "malformed_records", message, message);
 }
+
+fn excluded_native_context(home: &Path) -> DiscoveryContext {
+    native_context(home).with_exclusions(
+        Exclusions::new(BTreeSet::from([key("unrelated")]), BTreeSet::new()).unwrap(),
+    )
+}
+
+fn set_trajectory_data(root: &Path, id: &str, data: &[u8]) {
+    let path = root.join("conversations").join(format!("{id}.db"));
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = 'main'",
+        [data],
+    )
+    .unwrap();
+    drop(db);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(2))
+        .unwrap();
+}
+
+fn parse_entries(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<String>) {
+    let mut texts = Vec::new();
+    let parsed = source
+        .parse(raw, &ParseOptions::default(), None, &mut |entry| {
+            texts.push(entry.text);
+            Ok(())
+        })
+        .unwrap();
+    (parsed, texts)
+}
+
+#[test]
+fn lineage_cycle_under_exclusions_sets_recheck_and_recovers_after_repair() {
+    for case in ["native-pair", "summary-and-native", "three-node"] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = excluded_native_context(dir.path());
+        let root = &ctx.roots.antigravity_data;
+        match case {
+            "native-pair" => {
+                trajectory(root, "conv-a", b"\x32\x06conv-b");
+                trajectory(root, "conv-b", b"\x32\x06conv-a");
+            }
+            "summary-and-native" => {
+                native(root, "conv-a");
+                trajectory(root, "conv-b", b"\x32\x06conv-a");
+                Connection::open(root.join("conversation_summaries.db"))
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER);
+                         INSERT INTO conversation_summaries VALUES ('conv-a', 'A', 1), ('conv-b', 'B', 1);
+                         CREATE TABLE conversation_parents(conversation_id TEXT, parent_id TEXT);
+                         INSERT INTO conversation_parents VALUES ('conv-a', 'conv-b');",
+                    )
+                    .unwrap();
+            }
+            "three-node" => {
+                trajectory(root, "conv-a", b"\x32\x06conv-b");
+                trajectory(root, "conv-b", b"\x32\x06conv-c");
+                trajectory(root, "conv-c", b"\x32\x06conv-a");
+            }
+            _ => unreachable!(),
+        }
+
+        let source = source_for(&ctx, AGENT).unwrap();
+        let found = source.discover(&ctx).unwrap();
+        let raw_a = find(&found, "conv-a");
+        let (broken, broken_texts) = parse_entries(source.as_ref(), raw_a);
+        assert!(!broken.complete, "{case}");
+        assert!(broken.recheck, "{case}");
+        assert_eq!(broken_texts, Vec::<String>::new(), "{case}");
+        assert!(
+            broken
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "malformed_metadata"),
+            "{case}: {:?}",
+            broken.diagnostics
+        );
+
+        let repaired = if case == "three-node" {
+            "conv-c"
+        } else {
+            "conv-b"
+        };
+        set_trajectory_data(root, repaired, b"");
+
+        let refreshed = source.discover(&ctx).unwrap();
+        let raw_a_after = find(&refreshed, "conv-a");
+        assert_eq!(raw_a_after.fingerprint, raw_a.fingerprint, "{case}");
+        let (recovered, recovered_texts) = parse_entries(source.as_ref(), raw_a_after);
+        assert!(recovered.complete, "{case}: {:?}", recovered.diagnostics);
+        assert!(!recovered.recheck, "{case}");
+        assert_eq!(recovered_texts, vec!["native prompt".to_string()], "{case}");
+    }
+}
+
+#[test]
+fn malformed_ancestor_under_exclusions_sets_recheck_and_recovers_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = excluded_native_context(dir.path());
+    let root = &ctx.roots.antigravity_data;
+    trajectory(root, "conv-a", b"\x32\x06conv-b");
+    trajectory(root, "conv-b", b"\xff");
+
+    let source = source_for(&ctx, AGENT).unwrap();
+    let found = source.discover(&ctx).unwrap();
+    let raw_a = find(&found, "conv-a");
+    let (broken, broken_texts) = parse_entries(source.as_ref(), raw_a);
+    assert!(!broken.complete);
+    assert!(broken.recheck);
+    assert_eq!(broken_texts, Vec::<String>::new());
+    assert!(
+        broken
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "malformed_metadata"),
+        "{:?}",
+        broken.diagnostics
+    );
+
+    set_trajectory_data(root, "conv-b", b"");
+
+    let refreshed = source.discover(&ctx).unwrap();
+    let raw_a_after = find(&refreshed, "conv-a");
+    assert_eq!(raw_a_after.fingerprint, raw_a.fingerprint);
+    let (recovered, recovered_texts) = parse_entries(source.as_ref(), raw_a_after);
+    assert!(recovered.complete, "{:?}", recovered.diagnostics);
+    assert!(!recovered.recheck);
+    assert_eq!(recovered_texts, vec!["native prompt".to_string()]);
+}
