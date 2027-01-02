@@ -699,10 +699,11 @@ impl FileReader {
             return Ok((false, None));
         }
         let settings = path.with_extension("settings.json");
-        if let Some(guard) = guard
-            && guard.hides(&settings)
-        {
-            return Err(Error::Excluded(guard.met().entries));
+        if let Some(guard) = guard {
+            guard.refresh_paths();
+            if guard.hides(&settings) {
+                return Err(Error::Excluded(guard.met().entries));
+            }
         }
         fingerprint(std::slice::from_ref(&settings))?;
         Ok(match open_regular(&settings) {
@@ -913,16 +914,17 @@ impl FileReader {
         };
         let mut diagnostics: Vec<_> = settings.into_iter().collect();
         let mut recheck = state.recheck;
-        if let (Some(names), Some(guard)) = (&self.names, &guard)
-            && !guard.hides(names.path())
-        {
-            let lookup = names.lookup(&session.key.id, guard);
-            if let Some(title) = lookup.title {
-                session.title = Some(title);
-                session.title_origin = Some(TitleOrigin::Native);
+        if let (Some(names), Some(guard)) = (&self.names, &guard) {
+            guard.refresh_paths();
+            if !guard.hides(names.path()) {
+                let lookup = names.lookup(&session.key.id, guard);
+                if let Some(title) = lookup.title {
+                    session.title = Some(title);
+                    session.title_origin = Some(TitleOrigin::Native);
+                }
+                diagnostics.extend(lookup.diagnostics);
+                recheck |= lookup.recheck;
             }
-            diagnostics.extend(lookup.diagnostics);
-            recheck |= lookup.recheck;
         }
         let malformed = state.reported_malformed();
         if malformed > 0 {
@@ -1817,5 +1819,28 @@ mod guarded_tests {
             assert!(opened.contains(&neighbor));
             assert!(!opened.contains(&hidden));
         }
+    }
+
+    #[test]
+    fn droid_settings_rechecks_after_inode_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let droid = home.path().join("session.jsonl");
+        let settings = home.path().join("session.settings.json");
+        let held = home.path().join("held.json");
+        fs::write(&droid, b"{}\n").unwrap();
+        fs::write(&settings, b"{}\n").unwrap();
+        fs::write(&held, b"{}\n").unwrap();
+
+        let exclusions = Exclusions::new(BTreeSet::new(), [held.clone()]).unwrap();
+        let ctx = DiscoveryContext::new(resolve_roots(home.path(), &BTreeMap::new()).unwrap(), 0)
+            .with_exclusions(exclusions.clone());
+        let guard = Guard::new(&ctx).unwrap();
+        assert!(!guard.hides(&settings));
+
+        fs::rename(&held, &settings).unwrap();
+        assert!(matches!(
+            FileReader::new(Agent::Droid, &ctx).settings(&droid, Some(&guard)),
+            Err(Error::Excluded(entries)) if entries == exclusions
+        ));
     }
 }
