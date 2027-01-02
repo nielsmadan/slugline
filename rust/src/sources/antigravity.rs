@@ -1052,14 +1052,13 @@ impl Source for Antigravity {
         }
         let mut before = policy.prepare_read(raw, &mut deps, true)?;
         if let Some(diagnostic) = deps.lineage_failure.take() {
-            let transient = diagnostic.code == "metadata_unavailable";
             return Ok(self.unreadable(
                 raw,
                 &deps,
                 &raw.key.id,
                 NativeFailure {
                     diagnostic,
-                    transient,
+                    transient: true,
                 },
             ));
         }
