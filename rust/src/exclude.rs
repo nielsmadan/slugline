@@ -13,7 +13,7 @@ use std::{
     borrow::Cow,
     cell::{Ref, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::ErrorKind::{NotADirectory, NotFound},
     path::{Component, Path, PathBuf},
@@ -860,8 +860,63 @@ struct FolderInfo {
     paths: Vec<PathBuf>,
 }
 
+#[derive(Default)]
+struct CachedPath {
+    unknown: Option<CachedMatch>,
+    non_symlink: Option<CachedMatch>,
+}
+
+enum CachedMatch {
+    Empty,
+    Matched(Box<Exclusions>),
+}
+
+impl CachedMatch {
+    fn from_exclusions(entries: &Exclusions) -> Self {
+        if entries.is_empty() {
+            Self::Empty
+        } else {
+            Self::Matched(Box::new(entries.clone()))
+        }
+    }
+
+    fn to_exclusions(&self) -> Exclusions {
+        match self {
+            Self::Empty => Exclusions::empty(),
+            Self::Matched(entries) => (**entries).clone(),
+        }
+    }
+}
+
+impl CachedPath {
+    const fn get(&self, kind: LeafKind) -> Option<&CachedMatch> {
+        match kind {
+            LeafKind::Unknown => self.unknown.as_ref(),
+            LeafKind::NonSymlink => self.non_symlink.as_ref(),
+        }
+    }
+
+    fn set(&mut self, kind: LeafKind, value: CachedMatch) {
+        match kind {
+            LeafKind::Unknown => self.unknown = Some(value),
+            LeafKind::NonSymlink => self.non_symlink = Some(value),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct MatcherStats {
+    cache_hits: usize,
+    cache_misses: usize,
+    leaf_lstat_calls: usize,
+    total_lstat_calls: usize,
+}
+
 /// A reusable view of an exclusion list for checking cached session dependencies.
-/// Create a new matcher when store roots, directory symlinks, or directory locations change.
+///
+/// Create a new matcher when store roots, directory symlinks, directory locations,
+/// checked files, file symlinks, or file identities change.
 pub struct ExclusionMatcher<'a> {
     exclusions: &'a Exclusions,
     aliases: BTreeMap<&'a Path, Vec<&'a Path>>,
@@ -873,6 +928,9 @@ pub struct ExclusionMatcher<'a> {
     roots: BTreeSet<PathBuf>,
     chats: PathBuf,
     folders: RefCell<HashMap<PathBuf, FolderInfo>>,
+    paths: RefCell<HashMap<OsString, CachedPath>>,
+    #[cfg(test)]
+    stats: std::cell::Cell<MatcherStats>,
 }
 
 struct Store {
@@ -916,6 +974,9 @@ impl<'a> ExclusionMatcher<'a> {
             roots: BTreeSet::new(),
             chats: PathBuf::new(),
             folders: RefCell::default(),
+            paths: RefCell::default(),
+            #[cfg(test)]
+            stats: std::cell::Cell::default(),
         };
         for (target, alias) in &exclusions.aliases {
             matcher.aliases.entry(alias).or_default().push(target);
@@ -1115,6 +1176,8 @@ impl<'a> ExclusionMatcher<'a> {
     }
 
     fn match_identity_paths(&self, path: &Path, paths: &mut BTreeSet<PathBuf>) {
+        #[cfg(test)]
+        self.record_lstat(false);
         if let Ok(stat) = rfs::lstat(path) {
             if let Some(targets) = self.exclusions.identities.get(&Inode::from_stat(&stat)) {
                 paths.extend(targets.iter().cloned());
@@ -1262,24 +1325,44 @@ impl<'a> ExclusionMatcher<'a> {
             || (resolved_parent.as_os_str() != parent.as_os_str() && matches(resolved_parent))
     }
 
-    fn matching_path_checked(&self, path: &Path, kind: LeafKind) -> Exclusions {
-        if self.exclusions.is_empty() {
-            return Exclusions::empty();
-        }
-        let absolute = self.absolute(path);
-        if needs_slow_path(&absolute) {
-            return self.matching_path_slow(&absolute);
+    #[cfg(test)]
+    fn update_stats(&self, update: impl FnOnce(&mut MatcherStats)) {
+        let mut stats = self.stats.get();
+        update(&mut stats);
+        self.stats.set(stats);
+    }
+
+    #[cfg(test)]
+    fn record_lstat(&self, leaf: bool) {
+        self.update_stats(|stats| {
+            stats.total_lstat_calls += 1;
+            if leaf {
+                stats.leaf_lstat_calls += 1;
+            }
+        });
+    }
+
+    fn refresh_paths(&self) {
+        self.folders.borrow_mut().clear();
+        self.paths.borrow_mut().clear();
+    }
+
+    fn compute_matching_path(&self, absolute: &Path, kind: LeafKind) -> Exclusions {
+        if needs_slow_path(absolute) {
+            return self.matching_path_slow(absolute);
         }
         let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
-            return self.matching_path_slow(&absolute);
+            return self.matching_path_slow(absolute);
         };
         let stat = if matches!(kind, LeafKind::NonSymlink) && self.exclusions.identities.is_empty()
         {
             None
         } else {
-            match rfs::lstat(absolute.as_ref()) {
+            #[cfg(test)]
+            self.record_lstat(true);
+            match rfs::lstat(absolute) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
-                    return self.matching_path_slow(&absolute);
+                    return self.matching_path_slow(absolute);
                 }
                 Ok(stat) => Some(stat),
                 Err(_) => None,
@@ -1305,7 +1388,7 @@ impl<'a> ExclusionMatcher<'a> {
         if folder.flags.has(FolderFlags::HAS_LISTED_CHILDREN)
             && self.may_match_listed_child(parent, &folder.resolved, name)
         {
-            self.match_leaf_with_twin(absolute.as_ref(), &mut matched);
+            self.match_leaf_with_twin(absolute, &mut matched);
             if folder.resolved.as_os_str() != parent.as_os_str() {
                 let resolved_leaf = folder.resolved.join(name);
                 self.match_leaf_with_twin(&resolved_leaf, &mut matched);
@@ -1313,12 +1396,42 @@ impl<'a> ExclusionMatcher<'a> {
             // APFS may store a different case or Unicode form than the candidate spelling.
             if cfg!(target_os = "macos")
                 && (stat.is_some() || matches!(kind, LeafKind::NonSymlink))
-                && let Ok(canonical) = fs::canonicalize(absolute.as_ref()).map(without_data_volume)
+                && let Ok(canonical) = fs::canonicalize(absolute).map(without_data_volume)
             {
                 self.match_leaf_with_twin(&canonical, &mut matched);
             }
         }
         self.restore_metadata(&mut matched);
+        matched
+    }
+
+    fn matching_path_checked(&self, path: &Path, kind: LeafKind) -> Exclusions {
+        if self.exclusions.is_empty() {
+            return Exclusions::empty();
+        }
+        let absolute = self.absolute(path);
+        if let Some(cached) = self
+            .paths
+            .borrow()
+            .get(absolute.as_os_str())
+            .and_then(|entry| entry.get(kind))
+        {
+            #[cfg(test)]
+            self.update_stats(|stats| stats.cache_hits += 1);
+            return cached.to_exclusions();
+        }
+        #[cfg(test)]
+        self.update_stats(|stats| stats.cache_misses += 1);
+        let matched = self.compute_matching_path(absolute.as_ref(), kind);
+        let cached = CachedMatch::from_exclusions(&matched);
+        let mut paths = self.paths.borrow_mut();
+        if let Some(entry) = paths.get_mut(absolute.as_os_str()) {
+            entry.set(kind, cached);
+        } else {
+            let mut entry = CachedPath::default();
+            entry.set(kind, cached);
+            paths.insert(absolute.into_owned().into_os_string(), entry);
+        }
         matched
     }
 
@@ -1388,11 +1501,12 @@ impl<'a> ExclusionMatcher<'a> {
             matched.extend(self.archive_companions(path));
         }
         if key.agent == Agent::Antigravity {
-            matched.extend(self.listed_companions(&key.id));
             if source.is_none_or(|path| self.within(path, StoreKind::Antigravity)) {
                 for path in self.antigravity_companions(&key.id) {
                     matched.extend(self.matching_path(&path));
                 }
+            } else {
+                matched.extend(self.listed_companions(&key.id));
             }
         }
         if key.agent == Agent::Cursor && !self.exclusions.paths.is_empty() {
@@ -1483,7 +1597,7 @@ impl<'a> Guard<'a> {
     }
 
     pub(crate) fn refresh_paths(&self) {
-        self.matcher.folders.borrow_mut().clear();
+        self.matcher.refresh_paths();
     }
 
     pub(crate) fn excluded(&self) -> Error {
@@ -2199,5 +2313,433 @@ mod tests {
         let guard = Guard::new(&ctx).unwrap();
         assert!(guard.hides_identity(meta.dev(), meta.ino()));
         assert_eq!(guard.met().entries, exclusions);
+    }
+
+    #[test]
+    fn repeated_shared_path_calls_reuse_cache_and_preserve_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let ag = &roots.antigravity_data;
+        fs::create_dir_all(ag.join("cache")).unwrap();
+        fs::create_dir_all(ag.join("conversations")).unwrap();
+        fs::create_dir_all(ag.join("annotations")).unwrap();
+
+        let shared = [
+            ag.join("conversation_summaries.db"),
+            ag.join("conversation_summaries.db-wal"),
+            ag.join("conversation_summaries.db-shm"),
+            ag.join("conversation_summaries.db-journal"),
+            ag.join("history.jsonl"),
+            ag.join("cache/last_conversations.json"),
+        ];
+        fs::write(&shared[0], b"db").unwrap();
+        fs::write(&shared[4], b"{}\n").unwrap();
+        fs::write(&shared[5], b"{}\n").unwrap();
+
+        let link = dir.path().join("shared-link.db");
+        symlink(&shared[0], &link).unwrap();
+        let exclusions = list(&[], std::slice::from_ref(&link));
+        assert!(!exclusions.aliases.is_empty());
+        assert!(!exclusions.identities.is_empty());
+
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let repeats = 3;
+        for _ in 0..repeats {
+            assert_eq!(matcher.matching_path(&shared[0]), exclusions);
+            for path in &shared[1..] {
+                assert!(matcher.matching_path(path).is_empty());
+            }
+        }
+        let stats = matcher.stats.get();
+        assert_eq!(stats.cache_misses, shared.len());
+        assert_eq!(stats.cache_hits, (repeats - 1) * shared.len());
+        assert_eq!(stats.leaf_lstat_calls, shared.len());
+        let after_first = stats.total_lstat_calls;
+        for path in &shared {
+            let _ = matcher.matching_path(path);
+        }
+        assert_eq!(matcher.stats.get().total_lstat_calls, after_first);
+
+        let ag_matcher = exclusions.matcher(&roots, dir.path());
+        let session_count = 5;
+        let companion_count =
+            antigravity::local_paths(ag, "00000000-0000-4000-8000-000000000000").len();
+        let mut pairs = Vec::with_capacity(session_count);
+        for i in 0..session_count {
+            let id = format!("00000000-0000-4000-8000-{i:012x}");
+            let mut deps = antigravity::local_paths(ag, &id);
+            deps.extend(shared.iter().cloned());
+            let key = SessionKey {
+                agent: Agent::Antigravity,
+                id,
+            };
+            assert_eq!(ag_matcher.matching(&key, &deps), exclusions);
+            pairs.push((key, deps));
+        }
+        let ag_stats = ag_matcher.stats.get();
+        assert_eq!(
+            ag_stats.cache_misses,
+            shared.len() + session_count * companion_count
+        );
+        assert_eq!(
+            ag_stats.cache_hits,
+            (session_count - 1) * shared.len() + session_count * companion_count
+        );
+        let lstats_after_pass = ag_stats.total_lstat_calls;
+        for (key, deps) in &pairs {
+            assert_eq!(ag_matcher.matching(key, deps), exclusions);
+        }
+        assert_eq!(ag_matcher.stats.get().total_lstat_calls, lstats_after_pass);
+    }
+
+    #[test]
+    fn guard_refresh_paths_invalidates_cached_file_symlink_and_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let open = dir.path().join("open.jsonl");
+        let held = dir.path().join("held.jsonl");
+        let alias = dir.path().join("alias.jsonl");
+        let candidate = dir.path().join("candidate.jsonl");
+        let replacement = dir.path().join("replacement.jsonl");
+        fs::write(&open, b"open").unwrap();
+        fs::write(&held, b"held").unwrap();
+        fs::write(&candidate, b"cand").unwrap();
+        fs::write(&replacement, b"repl").unwrap();
+        symlink(&open, &alias).unwrap();
+
+        let exclusions = list(&[], std::slice::from_ref(&held));
+        let ctx = DiscoveryContext::new(roots, 1).with_exclusions(exclusions.clone());
+        let guard = Guard::new(&ctx).unwrap();
+
+        assert!(!guard.hides(&alias));
+        fs::remove_file(&alias).unwrap();
+        symlink(&held, &alias).unwrap();
+        guard.refresh_paths();
+        assert!(guard.hides(&alias));
+        assert_eq!(guard.met().entries, exclusions);
+
+        let ty = fs::symlink_metadata(&candidate).unwrap().file_type();
+        assert!(!guard.hides(&candidate));
+        assert!(!guard.hides_known(&candidate, ty));
+        fs::rename(&held, &candidate).unwrap();
+        guard.refresh_paths();
+        assert!(guard.hides(&candidate));
+        assert_eq!(guard.met().entries, exclusions);
+        assert!(guard.hides_known(&candidate, ty));
+        assert_eq!(guard.met().entries, exclusions);
+
+        fs::rename(&replacement, &candidate).unwrap();
+        guard.refresh_paths();
+        assert!(!guard.hides(&candidate));
+        assert!(!guard.hides_known(&candidate, ty));
+    }
+
+    #[test]
+    fn leaf_kind_cache_entries_do_not_poison_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let missing_held = dir.path().join("missing-held");
+        let exclusions = list(&[], std::slice::from_ref(&missing_held));
+        assert!(exclusions.identities.is_empty());
+
+        fs::create_dir_all(&missing_held).unwrap();
+        let secret = missing_held.join("secret.jsonl");
+        fs::write(&secret, b"secret").unwrap();
+        let link = dir.path().join("link.jsonl");
+        symlink(&secret, &link).unwrap();
+
+        let matcher = exclusions.matcher(&roots, dir.path());
+        assert!(
+            matcher
+                .matching_path_checked(&link, LeafKind::NonSymlink)
+                .is_empty()
+        );
+        assert_eq!(matcher.matching_path(&link), exclusions);
+        assert_eq!(matcher.stats.get().cache_misses, 2);
+        assert_eq!(matcher.stats.get().cache_hits, 0);
+
+        assert!(
+            matcher
+                .matching_path_checked(&link, LeafKind::NonSymlink)
+                .is_empty()
+        );
+        assert_eq!(matcher.matching_path(&link), exclusions);
+        assert_eq!(matcher.stats.get().cache_misses, 2);
+        assert_eq!(matcher.stats.get().cache_hits, 2);
+    }
+
+    #[test]
+    fn trailing_slash_cache_entry_does_not_poison_clean_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let future_held = dir.path().join("future-held");
+        let exclusions = list(&[], std::slice::from_ref(&future_held));
+        assert!(exclusions.identities.is_empty());
+
+        fs::create_dir_all(&future_held).unwrap();
+        let secret = future_held.join("secret.jsonl");
+        fs::write(&secret, b"secret").unwrap();
+        let link = dir.path().join("file-link.jsonl");
+        symlink(&secret, &link).unwrap();
+
+        let mut with_slash = link.as_os_str().to_os_string();
+        with_slash.push("/");
+        let slash_path = PathBuf::from(with_slash);
+
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let slash_result = matcher.matching_path(&slash_path);
+        let clean_result = matcher.matching_path(&link);
+        assert_eq!(clean_result, exclusions);
+        assert_eq!(matcher.stats.get().cache_misses, 2);
+        let uncached = exclusions.matcher(&roots, dir.path());
+        assert_eq!(
+            slash_result,
+            uncached.compute_matching_path(&slash_path, LeafKind::Unknown)
+        );
+    }
+
+    #[test]
+    fn antigravity_matching_handles_live_companions_and_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let archive = dir.path().join("archive");
+        roots.archive = Some(archive);
+        let ag = &roots.antigravity_data;
+        let id = "00000000-0000-4000-8000-0000000000aa";
+        let companions = antigravity::local_paths(ag, id);
+        let live_db = &companions[0];
+        let live_log = ag
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript.jsonl");
+        let outside_copy = dir.path().join("outside/renamed.jsonl");
+        for path in [live_db, &live_log, &outside_copy] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"data").unwrap();
+        }
+        let db_link = dir.path().join("db-link.db");
+        symlink(live_db, &db_link).unwrap();
+
+        let exclusions = list(&[], std::slice::from_ref(&db_link));
+        let matcher = exclusions.matcher(&roots, dir.path());
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: id.into(),
+        };
+        assert_eq!(matcher.matching(&key, &[]), exclusions);
+        assert_eq!(
+            matcher.matching(&key, std::slice::from_ref(&live_log)),
+            exclusions
+        );
+        assert_eq!(
+            matcher.matching(&key, std::slice::from_ref(&outside_copy)),
+            exclusions
+        );
+
+        let folder_exclusions = list(&[], std::slice::from_ref(&ag.join("conversations")));
+        let folder_matcher = folder_exclusions.matcher(&roots, dir.path());
+        assert_eq!(
+            folder_matcher.matching(&key, std::slice::from_ref(&live_log)),
+            folder_exclusions
+        );
+        assert!(
+            folder_matcher
+                .matching(&key, std::slice::from_ref(&outside_copy))
+                .is_empty()
+        );
+    }
+
+    struct DiffFixture {
+        dir: tempfile::TempDir,
+        roots: Roots,
+        exclusions: Exclusions,
+        paths: Vec<PathBuf>,
+        open_file: PathBuf,
+        held_file: PathBuf,
+        future_dir: PathBuf,
+        file_link: PathBuf,
+        dir_link: PathBuf,
+        id_a: &'static str,
+        id_b: &'static str,
+    }
+
+    fn diff_fixture() -> DiffFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = resolve_roots(dir.path(), &BTreeMap::new()).unwrap();
+        let archive = dir.path().join("archive");
+        roots.archive = Some(archive.clone());
+        let ag = &roots.antigravity_data;
+        let claude = &roots.claude_projects;
+        let open_dir = dir.path().join("open");
+        let held_dir = dir.path().join("held");
+        let future_dir = dir.path().join("future");
+        let id_a = "00000000-0000-4000-8000-000000000001";
+        let id_b = "00000000-0000-4000-8000-000000000002";
+
+        let open_file = open_dir.join("a.jsonl");
+        let held_file = held_dir.join("b.jsonl");
+        let twin_file = claude.join("twin.jsonl");
+        let id_file = claude.join("roll-SECRET.jsonl");
+        let ag_log_a = ag
+            .join("brain")
+            .join(id_a)
+            .join(".system_generated/logs/transcript.jsonl");
+        let ag_log_b = ag
+            .join("brain")
+            .join(id_b)
+            .join(".system_generated/logs/transcript.jsonl");
+        let ag_db_a = antigravity::local_paths(ag, id_a).remove(0);
+        let ag_db_link = dir.path().join("ag-db-link.db");
+        let archived_a = archive.join(format!("{id_a}.jsonl"));
+        for path in [
+            &open_file,
+            &held_file,
+            &twin_file,
+            &id_file,
+            &ag_log_a,
+            &ag_log_b,
+            &ag_db_a,
+            &archived_a,
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        symlink(&ag_db_a, &ag_db_link).unwrap();
+        let hard_link = claude.join("hard.jsonl");
+        fs::hard_link(&held_file, &hard_link).unwrap();
+        let file_link = dir.path().join("file-link.jsonl");
+        symlink(&open_file, &file_link).unwrap();
+        let dir_link = dir.path().join("dir-link");
+        symlink(&open_dir, &dir_link).unwrap();
+        let dangling = dir.path().join("dangling.jsonl");
+        symlink(dir.path().join("nonexistent"), &dangling).unwrap();
+        let held_link = dir.path().join("held-link.jsonl");
+        symlink(&held_file, &held_link).unwrap();
+
+        let exclusions = list(
+            &["codex:secret", &format!("antigravity:{id_b}")],
+            &[
+                held_link,
+                ag_db_link,
+                claude.join("twin.jsonl.zst"),
+                future_dir.clone(),
+            ],
+        );
+        fs::create_dir_all(&future_dir).unwrap();
+        let future_file = future_dir.join("c.jsonl");
+        fs::write(&future_file, b"f").unwrap();
+
+        let paths = vec![
+            open_file.clone(),
+            held_file.clone(),
+            twin_file,
+            id_file,
+            ag_log_a,
+            ag_log_b,
+            archived_a,
+            hard_link,
+            file_link.clone(),
+            dir_link.join("a.jsonl"),
+            dangling,
+            future_file,
+            open_dir.join("../open/a.jsonl"),
+            PathBuf::from("file-link.jsonl"),
+            dir.path().join("missing.jsonl"),
+        ];
+        DiffFixture {
+            dir,
+            roots,
+            exclusions,
+            paths,
+            open_file,
+            held_file,
+            future_dir,
+            file_link,
+            dir_link,
+            id_a,
+            id_b,
+        }
+    }
+
+    fn assert_cached_matches_fresh(
+        cached: &ExclusionMatcher<'_>,
+        fx: &DiffFixture,
+        keys: &[SessionKey],
+        phase: &str,
+    ) {
+        let fresh = fx.exclusions.matcher(&fx.roots, fx.dir.path());
+        for pass in 0..2 {
+            for path in &fx.paths {
+                assert_eq!(
+                    cached.matching_path(path),
+                    fresh.matching_path(path),
+                    "{phase} pass {pass} path {}",
+                    path.display()
+                );
+                let abs = cached.absolute(path);
+                if fs::symlink_metadata(abs.as_ref()).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    assert_eq!(
+                        cached.matching_path_checked(path, LeafKind::NonSymlink),
+                        fresh.matching_path(path),
+                        "{phase} pass {pass} nonsymlink {}",
+                        path.display()
+                    );
+                }
+                for key in keys {
+                    let deps = std::slice::from_ref(path);
+                    assert_eq!(
+                        cached.matching(key, deps),
+                        fresh.matching(key, deps),
+                        "{phase} pass {pass} matching {key:?} {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_matching_matches_uncached_across_mutations() {
+        let fx = diff_fixture();
+        let cached = fx.exclusions.matcher(&fx.roots, fx.dir.path());
+        let keys = [
+            SessionKey {
+                agent: Agent::Antigravity,
+                id: fx.id_a.into(),
+            },
+            SessionKey {
+                agent: Agent::Antigravity,
+                id: fx.id_b.into(),
+            },
+            SessionKey {
+                agent: Agent::Claude,
+                id: "other".into(),
+            },
+        ];
+
+        assert_cached_matches_fresh(&cached, &fx, &keys, "initial");
+
+        fs::remove_file(&fx.file_link).unwrap();
+        symlink(&fx.held_file, &fx.file_link).unwrap();
+        cached.refresh_paths();
+        assert_cached_matches_fresh(&cached, &fx, &keys, "file_symlink_swap");
+
+        fs::remove_file(&fx.dir_link).unwrap();
+        symlink(&fx.future_dir, &fx.dir_link).unwrap();
+        cached.refresh_paths();
+        assert_cached_matches_fresh(&cached, &fx, &keys, "dir_symlink_swap");
+
+        fs::rename(&fx.held_file, &fx.open_file).unwrap();
+        cached.refresh_paths();
+        assert_cached_matches_fresh(&cached, &fx, &keys, "inode_rename");
+
+        let no_id_exclusions = list(&[], &[fx.dir.path().join("future-no-id")]);
+        assert!(no_id_exclusions.identities.is_empty());
+        let no_id_cached = no_id_exclusions.matcher(&fx.roots, fx.dir.path());
+        let no_id_fresh = no_id_exclusions.matcher(&fx.roots, fx.dir.path());
+        assert_eq!(
+            no_id_cached.matching_path_checked(&fx.open_file, LeafKind::NonSymlink),
+            no_id_fresh.matching_path(&fx.open_file)
+        );
     }
 }
